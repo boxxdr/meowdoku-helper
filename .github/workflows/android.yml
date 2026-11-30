@@ -1,0 +1,250 @@
+
+name: Build Meowdoku Helper
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Create Android project
+        run: |
+          mkdir -p app/src/main/java/com/meowdoku/helper
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "MeowdokuHelper"
+          include(":app")
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.7.3' apply false
+          }
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.meowdoku.helper'
+              compileSdk 35
+
+              defaultConfig {
+                  applicationId 'com.meowdoku.helper'
+                  minSdk 26
+                  targetSdk 28
+                  versionCode 1
+                  versionName '0.1'
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <application
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar"
+                  android:label="Meowdoku Helper">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".CatOverlayService"
+                      android:exported="false"/>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/meowdoku/helper/MainActivity.java <<'EOF'
+          package com.meowdoku.helper;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+
+          public class MainActivity extends Activity {
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+
+                  LinearLayout layout = new LinearLayout(this);
+                  layout.setOrientation(LinearLayout.VERTICAL);
+                  layout.setPadding(36, 60, 36, 36);
+
+                  TextView title = new TextView(this);
+                  title.setText("Meowdoku Helper 🐱");
+                  title.setTextSize(26);
+                  layout.addView(title);
+
+                  TextView info = new TextView(this);
+                  info.setText("Your floating cat button will appear over your game. First, allow it to display over other apps.");
+                  info.setTextSize(17);
+                  layout.addView(info);
+
+                  Button button = new Button(this);
+                  button.setText("Enable floating cat");
+                  layout.addView(button);
+
+                  button.setOnClickListener(v -> {
+                      if (!Settings.canDrawOverlays(this)) {
+                          Intent intent = new Intent(
+                              Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                              Uri.parse("package:" + getPackageName())
+                          );
+                          startActivity(intent);
+                      } else {
+                          startService(new Intent(this, CatOverlayService.class));
+                          info.setText("Your cat button is ready! 🐱");
+                      }
+                  });
+
+                  setContentView(layout);
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/meowdoku/helper/CatOverlayService.java <<'EOF'
+          package com.meowdoku.helper;
+
+          import android.app.Service;
+          import android.content.Intent;
+          import android.graphics.PixelFormat;
+          import android.os.IBinder;
+          import android.view.Gravity;
+          import android.view.MotionEvent;
+          import android.view.WindowManager;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          public class CatOverlayService extends Service {
+              private WindowManager manager;
+              private TextView cat;
+              private WindowManager.LayoutParams params;
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  manager = (WindowManager) getSystemService(WINDOW_SERVICE);
+                  cat = new TextView(this);
+                  cat.setText("🐱");
+                  cat.setTextSize(38);
+                  cat.setGravity(Gravity.CENTER);
+                  cat.setBackgroundColor(0xAAFFFFFF);
+
+                  params = new WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                      PixelFormat.TRANSLUCENT
+                  );
+                  params.gravity = Gravity.TOP | Gravity.START;
+                  params.x = 40;
+                  params.y = 300;
+
+                  cat.setOnTouchListener(new android.view.View.OnTouchListener() {
+                      private int startX, startY;
+                      private float touchX, touchY;
+                      private long downTime;
+
+                      @Override
+                      public boolean onTouch(android.view.View view, MotionEvent event) {
+                          switch (event.getAction()) {
+                              case MotionEvent.ACTION_DOWN:
+                                  startX = params.x;
+                                  startY = params.y;
+                                  touchX = event.getRawX();
+                                  touchY = event.getRawY();
+                                  downTime = System.currentTimeMillis();
+                                  return true;
+                              case MotionEvent.ACTION_MOVE:
+                                  params.x = startX + (int)(event.getRawX() - touchX);
+                                  params.y = startY + (int)(event.getRawY() - touchY);
+                                  manager.updateViewLayout(cat, params);
+                                  return true;
+                              case MotionEvent.ACTION_UP:
+                                  if (System.currentTimeMillis() - downTime < 250) {
+                                      Toast.makeText(CatOverlayService.this,
+                                          "Meowdoku scanner is coming in a later update!",
+                                          Toast.LENGTH_SHORT).show();
+                                  }
+                                  return true;
+                          }
+                          return true;
+                      }
+                  });
+                  manager.addView(cat, params);
+              }
+
+              @Override
+              public void onDestroy() {
+                  if (cat != null) manager.removeView(cat);
+                  super.onDestroy();
+              }
+
+              @Override
+              public IBinder onBind(Intent intent) {
+                  return null;
+              }
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          EOF
+
+      - name: Build APK
+        run: |
+          mkdir -p "$ANDROID_HOME"
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+          gradle --version || true
+          gradle wrapper --gradle-version 8.9
+          ./gradlew assembleDebug
+
+      - name: Save APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: meowdoku-helper-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
