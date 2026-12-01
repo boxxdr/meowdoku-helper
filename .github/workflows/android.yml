@@ -204,7 +204,7 @@ jobs:
                                   manager.updateViewLayout(cat, params);
                                   return true;
                               case MotionEvent.ACTION_UP:
-                                  if (System.currentTimeMillis() - downTime < 250) {
+                                  if (Math.abs(event.getRawX() - touchX) < 30 && Math.abs(event.getRawY() - touchY) < 30 && System.currentTimeMillis() - downTime < 1500) {
                                       Toast.makeText(CatOverlayService.this,
                                           "Meowdoku scanner is coming in a later update!",
                                           Toast.LENGTH_SHORT).show();
