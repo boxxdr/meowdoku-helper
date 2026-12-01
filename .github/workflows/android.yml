@@ -64,8 +64,8 @@ jobs:
                   applicationId 'com.meowdoku.helper'
                   minSdk 26
                   targetSdk 28
-                  versionCode 1
-                  versionName '0.2'
+                  versionCode 2
+                  versionName '0.3'
               }
           }
           EOF
@@ -169,22 +169,32 @@ jobs:
           import android.app.Service;
           import android.content.Intent;
           import android.graphics.PixelFormat;
+          import android.graphics.Color;
+          import android.graphics.drawable.GradientDrawable;
+          import android.os.Handler;
           import android.os.IBinder;
+          import android.os.Looper;
           import android.view.Gravity;
           import android.view.MotionEvent;
           import android.view.WindowManager;
           import android.widget.TextView;
-          import android.widget.Toast;
 
           public class CatOverlayService extends Service {
               private WindowManager manager;
               private TextView cat;
+              private TextView bubble;
               private WindowManager.LayoutParams params;
+              private WindowManager.LayoutParams bubbleParams;
+              private Handler handler;
+              private Runnable hideBubble;
 
               @Override
               public void onCreate() {
                   super.onCreate();
+
                   manager = (WindowManager) getSystemService(WINDOW_SERVICE);
+                  handler = new Handler(Looper.getMainLooper());
+
                   cat = new TextView(this);
                   cat.setText("🐱");
                   cat.setTextSize(38);
@@ -198,9 +208,12 @@ jobs:
                       WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
                       PixelFormat.TRANSLUCENT
                   );
+
                   params.gravity = Gravity.TOP | Gravity.START;
                   params.x = 40;
                   params.y = 300;
+
+                  createBubble();
 
                   cat.setOnTouchListener(new android.view.View.OnTouchListener() {
                       private int startX, startY;
@@ -217,18 +230,19 @@ jobs:
                                   touchY = event.getRawY();
                                   downTime = System.currentTimeMillis();
                                   return true;
+
                               case MotionEvent.ACTION_MOVE:
                                   params.x = startX + (int)(event.getRawX() - touchX);
                                   params.y = startY + (int)(event.getRawY() - touchY);
                                   manager.updateViewLayout(cat, params);
+                                  positionBubble();
                                   return true;
+
                               case MotionEvent.ACTION_UP:
                                   if (Math.abs(event.getRawX() - touchX) < 30
                                       && Math.abs(event.getRawY() - touchY) < 30
                                       && System.currentTimeMillis() - downTime < 1500) {
-                                      Toast.makeText(CatOverlayService.this,
-                                          "Meowdoku scanner is coming in a later update!",
-                                          Toast.LENGTH_SHORT).show();
+                                      showBubble();
                                   }
                                   return true;
                           }
@@ -239,11 +253,71 @@ jobs:
                   manager.addView(cat, params);
               }
 
+              private void createBubble() {
+                  bubble = new TextView(this);
+                  bubble.setTextColor(Color.WHITE);
+                  bubble.setTextSize(15);
+                  bubble.setPadding(24, 16, 24, 16);
+                  bubble.setText("Meowdoku scanner is coming soon!");
+
+                  GradientDrawable background = new GradientDrawable();
+                  background.setColor(0xEE333333);
+                  background.setCornerRadius(28);
+                  bubble.setBackground(background);
+
+                  bubbleParams = new WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                          | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                      PixelFormat.TRANSLUCENT
+                  );
+
+                  bubbleParams.gravity = Gravity.TOP | Gravity.START;
+                  bubbleParams.x = params.x + 60;
+                  bubbleParams.y = params.y + 70;
+              }
+
+              private void positionBubble() {
+                  if (bubble != null && bubble.isAttachedToWindow()) {
+                      bubbleParams.x = params.x + 60;
+                      bubbleParams.y = params.y + 70;
+                      manager.updateViewLayout(bubble, bubbleParams);
+                  }
+              }
+
+              private void showBubble() {
+                  handler.removeCallbacks(hideBubble);
+
+                  if (!bubble.isAttachedToWindow()) {
+                      positionBubble();
+                      manager.addView(bubble, bubbleParams);
+                  }
+
+                  hideBubble = () -> {
+                      if (bubble != null && bubble.isAttachedToWindow()) {
+                          manager.removeView(bubble);
+                      }
+                  };
+
+                  handler.postDelayed(hideBubble, 3500);
+              }
+
               @Override
               public void onDestroy() {
+                  if (handler != null) {
+                      handler.removeCallbacksAndMessages(null);
+                  }
+
+                  if (bubble != null && bubble.isAttachedToWindow()) {
+                      manager.removeView(bubble);
+                  }
+
                   if (cat != null && cat.isAttachedToWindow()) {
                       manager.removeView(cat);
                   }
+
                   super.onDestroy();
               }
 
