@@ -63,9 +63,9 @@ jobs:
               defaultConfig {
                   applicationId 'com.meowdoku.helper'
                   minSdk 26
-                  targetSdk 28
-                  versionCode 3
-                  versionName '0.4'
+                  targetSdk 35
+                  versionCode 4
+                  versionName '0.5'
               }
           }
           EOF
@@ -75,7 +75,6 @@ jobs:
               <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
-              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
 
               <application
                   android:theme="@android:style/Theme.Material.Light.NoActionBar"
@@ -93,7 +92,6 @@ jobs:
                   <activity
                       android:name=".CapturePermissionActivity"
                       android:exported="false"
-                      android:theme="@android:style/Theme.Material.Light.NoActionBar"
                       android:excludeFromRecents="true"/>
 
                   <service
@@ -137,45 +135,45 @@ jobs:
                   layout.addView(title);
 
                   info = new TextView(this);
-                  info.setText("Tap the floating cat to request a single screen capture.");
                   info.setTextSize(17);
+                  info.setText("Enable the floating cat, open Meowdoku, and tap the cat to solve a puzzle.");
                   layout.addView(info);
 
-                  Button startButton = new Button(this);
-                  startButton.setText("Enable floating cat");
-                  layout.addView(startButton);
+                  Button start = new Button(this);
+                  start.setText("Enable floating cat");
+                  layout.addView(start);
 
-                  startButton.setOnClickListener(v -> {
+                  start.setOnClickListener(v -> {
                       if (!Settings.canDrawOverlays(this)) {
-                          Intent intent = new Intent(
+                          Intent permission = new Intent(
                               Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                              Uri.parse("package:" + getPackageName())
-                          );
-                          startActivity(intent);
+                              Uri.parse("package:" + getPackageName()));
+                          startActivity(permission);
                       } else {
                           startService(new Intent(this, CatOverlayService.class));
-                          info.setText("Your floating cat is ready! Tap it to scan.");
+                          info.setText("Cat is ready. Open Meowdoku and tap it to scan.");
                       }
                   });
 
-                  Button stopButton = new Button(this);
-                  stopButton.setText("Stop floating cat");
-                  layout.addView(stopButton);
+                  Button hide = new Button(this);
+                  hide.setText("Hide solution");
+                  layout.addView(hide);
+                  hide.setOnClickListener(v ->
+                      sendCommand("com.meowdoku.helper.TOGGLE_SOLUTION"));
 
-                  stopButton.setOnClickListener(v -> {
-                      stopService(new Intent(this, CatOverlayService.class));
-                      info.setText("The floating cat has been stopped.");
-                  });
+                  Button stop = new Button(this);
+                  stop.setText("Stop floating cat");
+                  layout.addView(stop);
+                  stop.setOnClickListener(v ->
+                      stopService(new Intent(this, CatOverlayService.class)));
 
                   setContentView(layout);
               }
 
-              @Override
-              protected void onResume() {
-                  super.onResume();
-                  if (info != null && Settings.canDrawOverlays(this)) {
-                      info.setText("Ready. Tap the cat for a single screen capture.");
-                  }
+              private void sendCommand(String action) {
+                  Intent intent = new Intent(action);
+                  intent.setPackage(getPackageName());
+                  sendBroadcast(intent);
               }
           }
           EOF
@@ -193,36 +191,39 @@ jobs:
               private static final int REQUEST_CAPTURE = 501;
 
               @Override
-              protected void onCreate(Bundle savedInstanceState) {
-                  super.onCreate(savedInstanceState);
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
 
                   MediaProjectionManager manager =
                       (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
 
-                  Intent captureIntent = manager.createScreenCaptureIntent();
-                  startActivityForResult(captureIntent, REQUEST_CAPTURE);
+                  startActivityForResult(
+                      manager.createScreenCaptureIntent(), REQUEST_CAPTURE);
               }
 
               @Override
-              protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-                  super.onActivityResult(requestCode, resultCode, data);
+              protected void onActivityResult(int request, int result, Intent data) {
+                  super.onActivityResult(request, result, data);
 
-                  if (requestCode == REQUEST_CAPTURE) {
-                      if (resultCode == RESULT_OK && data != null) {
-                          Intent service = new Intent(this, ScreenCaptureService.class);
-                          service.putExtra("resultCode", resultCode);
-                          service.putExtra("captureData", data);
+                  if (request != REQUEST_CAPTURE) return;
 
-                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                              startForegroundService(service);
-                          } else {
-                              startService(service);
-                          }
+                  if (result == RESULT_OK && data != null) {
+                      Intent service = new Intent(this, ScreenCaptureService.class);
+                      service.putExtra("resultCode", result);
+                      service.putExtra("captureData", data);
+
+                      if (Build.VERSION.SDK_INT >= 26) {
+                          startForegroundService(service);
                       } else {
-                          sendStatus("Screen capture cancelled.");
+                          startService(service);
                       }
-                      finish();
+
+                      moveTaskToBack(true);
+                  } else {
+                      sendStatus("Screen capture cancelled.");
                   }
+
+                  finish();
               }
 
               private void sendStatus(String message) {
@@ -230,6 +231,194 @@ jobs:
                   status.setPackage(getPackageName());
                   status.putExtra("message", message);
                   sendBroadcast(status);
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java <<'EOF'
+          package com.meowdoku.helper;
+
+          import android.graphics.Bitmap;
+          import android.graphics.Color;
+
+          import java.util.ArrayList;
+
+          public class BoardAnalyzer {
+              public static class Result {
+                  public int size;
+                  public int[] regions;
+                  public int[] solution;
+                  public String message;
+              }
+
+              private static class Cluster {
+                  double r, g, b;
+                  int count;
+
+                  Cluster(int color) {
+                      r = Color.red(color);
+                      g = Color.green(color);
+                      b = Color.blue(color);
+                      count = 1;
+                  }
+
+                  void add(int color) {
+                      count++;
+                      r += (Color.red(color) - r) / count;
+                      g += (Color.green(color) - g) / count;
+                      b += (Color.blue(color) - b) / count;
+                  }
+
+                  double distance(int color) {
+                      double dr = r - Color.red(color);
+                      double dg = g - Color.green(color);
+                      double db = b - Color.blue(color);
+                      return Math.sqrt(dr * dr + dg * dg + db * db);
+                  }
+              }
+
+              public static Result analyze(Bitmap bitmap) {
+                  Result result = new Result();
+
+                  int width = bitmap.getWidth();
+                  int height = bitmap.getHeight();
+
+                  // Board position estimated from the supplied game screenshots.
+                  double left = width * 0.03;
+                  double top = height * 0.332;
+                  double side = width * 0.94;
+
+                  if (top + side > height) {
+                      result.message = "Screen dimensions do not match the expected board layout.";
+                      return result;
+                  }
+
+                  int bestSize = 0;
+                  int[] bestRegions = null;
+                  int bestScore = Integer.MAX_VALUE;
+
+                  for (int n : new int[]{8, 10}) {
+                      int[] regions = new int[n * n];
+                      ArrayList<Cluster> clusters = new ArrayList<>();
+
+                      for (int row = 0; row < n; row++) {
+                          for (int col = 0; col < n; col++) {
+                              double cx = left + (col + 0.5) * side / n;
+                              double cy = top + (row + 0.5) * side / n;
+                              int color = sampleCell(bitmap, cx, cy, side / n);
+
+                              int region = -1;
+                              for (int k = 0; k < clusters.size(); k++) {
+                                  if (clusters.get(k).distance(color) < 55) {
+                                      region = k;
+                                      clusters.get(k).add(color);
+                                      break;
+                                  }
+                              }
+
+                              if (region == -1) {
+                                  region = clusters.size();
+                                  clusters.add(new Cluster(color));
+                              }
+
+                              regions[row * n + col] = region;
+                          }
+                      }
+
+                      int score = Math.abs(clusters.size() - n) * 100;
+
+                      if (clusters.size() == n && score < bestScore) {
+                          bestScore = score;
+                          bestSize = n;
+                          bestRegions = regions;
+                      }
+                  }
+
+                  if (bestSize == 0) {
+                      result.message = "I couldn't confidently identify the grid colours. Please try another scan with the whole board visible.";
+                      return result;
+                  }
+
+                  result.size = bestSize;
+                  result.regions = bestRegions;
+
+                  int[] solution = solve(bestSize, bestRegions);
+
+                  if (solution == null) {
+                      result.message = "The board was detected, but no valid solution was found. The colour reading may need adjustment.";
+                      return result;
+                  }
+
+                  result.solution = solution;
+                  result.message = "Solved! " + bestSize + " by " + bestSize + " board.";
+                  return result;
+              }
+
+              private static int sampleCell(Bitmap bitmap, double cx, double cy, double step) {
+                  int totalR = 0, totalG = 0, totalB = 0;
+                  int count = 0;
+
+                  for (double dx : new double[]{-0.22, 0.22}) {
+                      for (double dy : new double[]{-0.22, 0.22}) {
+                          int x = Math.max(0, Math.min(bitmap.getWidth() - 1,
+                              (int)(cx + dx * step)));
+                          int y = Math.max(0, Math.min(bitmap.getHeight() - 1,
+                              (int)(cy + dy * step)));
+
+                          int color = bitmap.getPixel(x, y);
+                          totalR += Color.red(color);
+                          totalG += Color.green(color);
+                          totalB += Color.blue(color);
+                          count++;
+                      }
+                  }
+
+                  return Color.rgb(totalR / count, totalG / count, totalB / count);
+              }
+
+              private static int[] solve(int n, int[] regions) {
+                  int[] solution = new int[n];
+                  boolean[] usedColumns = new boolean[n];
+                  boolean[] usedRegions = new boolean[n];
+
+                  if (search(0, n, regions, solution, usedColumns, usedRegions)) {
+                      return solution;
+                  }
+                  return null;
+              }
+
+              private static boolean search(
+                  int row, int n, int[] regions, int[] solution,
+                  boolean[] usedColumns, boolean[] usedRegions) {
+
+                  if (row == n) return true;
+
+                  for (int col = 0; col < n; col++) {
+                      if (usedColumns[col]) continue;
+
+                      if (row > 0 && Math.abs(col - solution[row - 1]) <= 1) {
+                          continue;
+                      }
+
+                      int region = regions[row * n + col];
+                      if (region < 0 || region >= n || usedRegions[region]) {
+                          continue;
+                      }
+
+                      solution[row] = col;
+                      usedColumns[col] = true;
+                      usedRegions[region] = true;
+
+                      if (search(row + 1, n, regions, solution,
+                          usedColumns, usedRegions)) {
+                          return true;
+                      }
+
+                      usedColumns[col] = false;
+                      usedRegions[region] = false;
+                  }
+
+                  return false;
               }
           }
           EOF
@@ -257,51 +446,49 @@ jobs:
           import android.os.Looper;
           import android.util.DisplayMetrics;
           import android.view.WindowManager;
-          import android.view.Display;
-          import android.content.res.Resources;
-          import java.io.File;
-          import java.io.FileOutputStream;
+
           import java.nio.ByteBuffer;
 
           public class ScreenCaptureService extends Service {
               private MediaProjection projection;
               private VirtualDisplay display;
-              private ImageReader imageReader;
+              private ImageReader reader;
               private Handler handler;
+              private boolean finished = false;
               private int attempts = 0;
 
               @Override
               public void onCreate() {
                   super.onCreate();
                   handler = new Handler(Looper.getMainLooper());
-                  createNotificationChannel();
+                  createChannel();
               }
 
               @Override
-              public int onStartCommand(Intent intent, int flags, int startId) {
-                  if (intent == null) {
-                      stopSelf();
-                      return START_NOT_STICKY;
-                  }
-
-                  Notification notification = new Notification.Builder(this, "capture_channel")
+              public int onStartCommand(Intent intent, int flags, int id) {
+                  Notification notification = new Notification.Builder(this, "meow_capture")
                       .setContentTitle("Meowdoku Helper")
-                      .setContentText("Capturing one screenshot...")
+                      .setContentText("Preparing one-time puzzle scan...")
                       .setSmallIcon(android.R.drawable.ic_menu_camera)
                       .build();
 
-                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                  if (Build.VERSION.SDK_INT >= 29) {
                       startForeground(1, notification,
                           android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
                   } else {
                       startForeground(1, notification);
                   }
 
-                  int resultCode = intent.getIntExtra("resultCode", ActivityResultCode.RESULT_CANCELED);
-                  Intent data = getCaptureData(intent);
+                  if (intent == null) {
+                      finish("No capture request received.");
+                      return START_NOT_STICKY;
+                  }
 
-                  if (data == null || resultCode != ActivityResultCode.RESULT_OK) {
-                      finishCapture("Screen capture permission was not received.");
+                  int result = intent.getIntExtra("resultCode", 0);
+                  Intent data = getData(intent);
+
+                  if (data == null || result != -1) {
+                      finish("Screen capture permission was not received.");
                       return START_NOT_STICKY;
                   }
 
@@ -309,64 +496,77 @@ jobs:
                       MediaProjectionManager manager =
                           (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
 
-                      projection = manager.getMediaProjection(resultCode, data);
-
-                      DisplayMetrics metrics = Resources.getSystem().getDisplayMetrics();
-                      int width = metrics.widthPixels;
-                      int height = metrics.heightPixels;
-                      int density = metrics.densityDpi;
-
-                      imageReader = ImageReader.newInstance(
-                          width, height, PixelFormat.RGBA_8888, 2);
+                      projection = manager.getMediaProjection(result, data);
 
                       projection.registerCallback(new MediaProjection.Callback() {
                           @Override
                           public void onStop() {
-                              finishCapture("Screen capture session ended.");
+                              if (!finished) finish("Screen capture stopped.");
                           }
                       }, handler);
 
-                      display = projection.createVirtualDisplay(
-                          "MeowdokuSingleCapture",
-                          width,
-                          height,
-                          density,
-                          DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                          imageReader.getSurface(),
-                          null,
-                          handler
-                      );
-
-                      handler.postDelayed(this::readScreenshot, 700);
+                      // Wait for the permission activity to leave the screen.
+                      handler.postDelayed(this::beginCapture, 1400);
 
                   } catch (Exception e) {
-                      finishCapture("Capture error: " + e.getMessage());
+                      finish("Capture could not start: " + e.getMessage());
                   }
 
                   return START_NOT_STICKY;
               }
 
-              private Intent getCaptureData(Intent intent) {
+              private Intent getData(Intent intent) {
                   if (Build.VERSION.SDK_INT >= 33) {
                       return intent.getParcelableExtra("captureData", Intent.class);
                   }
                   return intent.getParcelableExtra("captureData");
               }
 
-              private void readScreenshot() {
-                  if (imageReader == null) return;
+              private void beginCapture() {
+                  if (finished || projection == null) return;
+
+                  try {
+                      WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+                      DisplayMetrics metrics = new DisplayMetrics();
+                      wm.getDefaultDisplay().getRealMetrics(metrics);
+
+                      int width = metrics.widthPixels;
+                      int height = metrics.heightPixels;
+
+                      reader = ImageReader.newInstance(
+                          width, height, PixelFormat.RGBA_8888, 2);
+
+                      display = projection.createVirtualDisplay(
+                          "MeowdokuScan",
+                          width,
+                          height,
+                          metrics.densityDpi,
+                          DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                          reader.getSurface(),
+                          null,
+                          handler);
+
+                      handler.postDelayed(this::readImage, 350);
+
+                  } catch (Exception e) {
+                      finish("Could not start screen scan: " + e.getMessage());
+                  }
+              }
+
+              private void readImage() {
+                  if (finished || reader == null) return;
 
                   Image image = null;
 
                   try {
-                      image = imageReader.acquireLatestImage();
+                      image = reader.acquireLatestImage();
 
                       if (image == null) {
                           attempts++;
-                          if (attempts < 10) {
-                              handler.postDelayed(this::readScreenshot, 250);
+                          if (attempts < 12) {
+                              handler.postDelayed(this::readImage, 250);
                           } else {
-                              finishCapture("No screenshot image was received. Please try again.");
+                              finish("No screen image received. Please try again.");
                           }
                           return;
                       }
@@ -375,77 +575,79 @@ jobs:
                       ByteBuffer buffer = plane.getBuffer();
                       int pixelStride = plane.getPixelStride();
                       int rowStride = plane.getRowStride();
-                      int rowPadding = rowStride - pixelStride * image.getWidth();
+                      int padding = rowStride - pixelStride * image.getWidth();
 
                       Bitmap padded = Bitmap.createBitmap(
-                          image.getWidth() + rowPadding / pixelStride,
+                          image.getWidth() + padding / pixelStride,
                           image.getHeight(),
-                          Bitmap.Config.ARGB_8888
-                      );
+                          Bitmap.Config.ARGB_8888);
 
                       padded.copyPixelsFromBuffer(buffer);
 
                       Bitmap screenshot = Bitmap.createBitmap(
                           padded, 0, 0, image.getWidth(), image.getHeight());
 
-                      File file = new File(getFilesDir(), "latest-meowdoku-screen.png");
-
-                      try (FileOutputStream output = new FileOutputStream(file)) {
-                          screenshot.compress(Bitmap.CompressFormat.PNG, 100, output);
-                      }
-
                       padded.recycle();
+
+                      BoardAnalyzer.Result result = BoardAnalyzer.analyze(screenshot);
                       screenshot.recycle();
 
-                      finishCapture("Screenshot captured successfully! 🐱");
+                      if (result.solution == null) {
+                          finish(result.message);
+                      } else {
+                          Intent solution = new Intent("com.meowdoku.helper.SOLUTION");
+                          solution.setPackage(getPackageName());
+                          solution.putExtra("size", result.size);
+                          solution.putExtra("columns", result.solution);
+                          sendBroadcast(solution);
+                          finish(result.message);
+                      }
 
                   } catch (Exception e) {
-                      finishCapture("Could not save screenshot: " + e.getMessage());
+                      finish("Puzzle scan failed: " + e.getMessage());
                   } finally {
                       if (image != null) image.close();
                   }
               }
 
-              private void finishCapture(String message) {
-                  sendStatus(message);
+              private void finish(String message) {
+                  if (finished) return;
+                  finished = true;
+
+                  Intent status = new Intent("com.meowdoku.helper.CAPTURE_STATUS");
+                  status.setPackage(getPackageName());
+                  status.putExtra("message", message);
+                  sendBroadcast(status);
 
                   if (display != null) {
                       display.release();
                       display = null;
                   }
 
-                  if (imageReader != null) {
-                      imageReader.close();
-                      imageReader = null;
+                  if (reader != null) {
+                      reader.close();
+                      reader = null;
                   }
 
                   if (projection != null) {
-                      MediaProjection oldProjection = projection;
+                      MediaProjection old = projection;
                       projection = null;
-                      oldProjection.stop();
+                      old.stop();
                   }
 
                   stopForeground(true);
                   stopSelf();
               }
 
-              private void sendStatus(String message) {
-                  Intent status = new Intent("com.meowdoku.helper.CAPTURE_STATUS");
-                  status.setPackage(getPackageName());
-                  status.putExtra("message", message);
-                  sendBroadcast(status);
-              }
-
-              private void createNotificationChannel() {
-                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+              private void createChannel() {
+                  if (Build.VERSION.SDK_INT >= 26) {
                       NotificationChannel channel = new NotificationChannel(
-                          "capture_channel",
-                          "Screen capture",
-                          NotificationManager.IMPORTANCE_LOW
-                      );
-                      NotificationManager manager =
-                          (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-                      manager.createNotificationChannel(channel);
+                          "meow_capture",
+                          "Meowdoku screen scan",
+                          NotificationManager.IMPORTANCE_LOW);
+
+                      ((NotificationManager)getSystemService(
+                          Context.NOTIFICATION_SERVICE)).createNotificationChannel(channel);
                   }
               }
 
@@ -462,11 +664,6 @@ jobs:
               public IBinder onBind(Intent intent) {
                   return null;
               }
-
-              private static class ActivityResultCode {
-                  static final int RESULT_OK = -1;
-                  static final int RESULT_CANCELED = 0;
-              }
           }
           EOF
 
@@ -474,12 +671,14 @@ jobs:
           package com.meowdoku.helper;
 
           import android.app.Service;
-          import android.content.Intent;
           import android.content.BroadcastReceiver;
           import android.content.Context;
+          import android.content.Intent;
           import android.content.IntentFilter;
-          import android.graphics.PixelFormat;
+          import android.graphics.Canvas;
           import android.graphics.Color;
+          import android.graphics.Paint;
+          import android.graphics.PixelFormat;
           import android.graphics.drawable.GradientDrawable;
           import android.os.Build;
           import android.os.Handler;
@@ -487,6 +686,7 @@ jobs:
           import android.os.Looper;
           import android.view.Gravity;
           import android.view.MotionEvent;
+          import android.view.View;
           import android.view.WindowManager;
           import android.widget.TextView;
 
@@ -494,16 +694,31 @@ jobs:
               private WindowManager manager;
               private TextView cat;
               private TextView bubble;
-              private WindowManager.LayoutParams params;
+              private SolutionView solutionView;
+              private WindowManager.LayoutParams catParams;
               private WindowManager.LayoutParams bubbleParams;
+              private WindowManager.LayoutParams solutionParams;
               private Handler handler;
               private Runnable hideBubble;
 
-              private final BroadcastReceiver statusReceiver = new BroadcastReceiver() {
+              private final BroadcastReceiver receiver = new BroadcastReceiver() {
                   @Override
                   public void onReceive(Context context, Intent intent) {
-                      String message = intent.getStringExtra("message");
-                      if (message != null) showBubble(message);
+                      String action = intent.getAction();
+
+                      if ("com.meowdoku.helper.CAPTURE_STATUS".equals(action)) {
+                          showBubble(intent.getStringExtra("message"));
+                      } else if ("com.meowdoku.helper.SOLUTION".equals(action)) {
+                          int n = intent.getIntExtra("size", 0);
+                          int[] columns = intent.getIntArrayExtra("columns");
+                          if (n > 0 && columns != null) showSolution(n, columns);
+                      } else if ("com.meowdoku.helper.TOGGLE_SOLUTION".equals(action)) {
+                          if (solutionView != null) {
+                              solutionView.setVisibility(
+                                  solutionView.getVisibility() == View.VISIBLE
+                                      ? View.GONE : View.VISIBLE);
+                          }
+                      }
                   }
               };
 
@@ -511,72 +726,80 @@ jobs:
               public void onCreate() {
                   super.onCreate();
 
-                  manager = (WindowManager) getSystemService(WINDOW_SERVICE);
+                  manager = (WindowManager)getSystemService(WINDOW_SERVICE);
                   handler = new Handler(Looper.getMainLooper());
 
-                  IntentFilter filter = new IntentFilter(
-                      "com.meowdoku.helper.CAPTURE_STATUS");
+                  IntentFilter filter = new IntentFilter();
+                  filter.addAction("com.meowdoku.helper.CAPTURE_STATUS");
+                  filter.addAction("com.meowdoku.helper.SOLUTION");
+                  filter.addAction("com.meowdoku.helper.TOGGLE_SOLUTION");
 
                   if (Build.VERSION.SDK_INT >= 33) {
-                      registerReceiver(statusReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+                      registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
                   } else {
-                      registerReceiver(statusReceiver, filter);
+                      registerReceiver(receiver, filter);
                   }
 
                   cat = new TextView(this);
                   cat.setText("🐱");
                   cat.setTextSize(38);
                   cat.setGravity(Gravity.CENTER);
+                  cat.setPadding(8, 4, 8, 4);
                   cat.setBackgroundColor(0xAAFFFFFF);
 
-                  params = new WindowManager.LayoutParams(
+                  catParams = new WindowManager.LayoutParams(
                       WindowManager.LayoutParams.WRAP_CONTENT,
                       WindowManager.LayoutParams.WRAP_CONTENT,
                       WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                       WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-                      PixelFormat.TRANSLUCENT
-                  );
+                      PixelFormat.TRANSLUCENT);
 
-                  params.gravity = Gravity.TOP | Gravity.START;
-                  params.x = 40;
-                  params.y = 300;
+                  catParams.gravity = Gravity.TOP | Gravity.START;
+                  catParams.x = 40;
+                  catParams.y = 300;
 
                   createBubble();
 
-                  cat.setOnTouchListener(new android.view.View.OnTouchListener() {
-                      private int startX, startY;
-                      private float touchX, touchY;
-                      private long downTime;
+                  cat.setOnTouchListener(new View.OnTouchListener() {
+                      int startX, startY;
+                      float touchX, touchY;
+                      long downTime;
 
                       @Override
-                      public boolean onTouch(android.view.View view, MotionEvent event) {
+                      public boolean onTouch(View view, MotionEvent event) {
                           switch (event.getAction()) {
                               case MotionEvent.ACTION_DOWN:
-                                  startX = params.x;
-                                  startY = params.y;
+                                  startX = catParams.x;
+                                  startY = catParams.y;
                                   touchX = event.getRawX();
                                   touchY = event.getRawY();
                                   downTime = System.currentTimeMillis();
                                   return true;
 
                               case MotionEvent.ACTION_MOVE:
-                                  params.x = startX + (int)(event.getRawX() - touchX);
-                                  params.y = startY + (int)(event.getRawY() - touchY);
-                                  manager.updateViewLayout(cat, params);
+                                  catParams.x = startX + (int)(event.getRawX() - touchX);
+                                  catParams.y = startY + (int)(event.getRawY() - touchY);
+                                  manager.updateViewLayout(cat, catParams);
                                   positionBubble();
                                   return true;
 
                               case MotionEvent.ACTION_UP:
-                                  if (Math.abs(event.getRawX() - touchX) < 30
-                                      && Math.abs(event.getRawY() - touchY) < 30
-                                      && System.currentTimeMillis() - downTime < 1500) {
-                                      showBubble("Requesting screen capture permission...");
-                                      Intent capture = new Intent(
-                                          CatOverlayService.this,
-                                          CapturePermissionActivity.class
-                                      );
-                                      capture.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                                      startActivity(capture);
+                                  float dx = Math.abs(event.getRawX() - touchX);
+                                  float dy = Math.abs(event.getRawY() - touchY);
+
+                                  if (dx < 25 && dy < 25) {
+                                      long held = System.currentTimeMillis() - downTime;
+
+                                      if (held >= 800) {
+                                          toggleSolution();
+                                      } else {
+                                          showBubble("Starting puzzle scan...");
+                                          Intent capture = new Intent(
+                                              CatOverlayService.this,
+                                              CapturePermissionActivity.class);
+                                          capture.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                          startActivity(capture);
+                                      }
                                   }
                                   return true;
                           }
@@ -584,19 +807,19 @@ jobs:
                       }
                   });
 
-                  manager.addView(cat, params);
+                  manager.addView(cat, catParams);
               }
 
               private void createBubble() {
                   bubble = new TextView(this);
                   bubble.setTextColor(Color.WHITE);
                   bubble.setTextSize(15);
-                  bubble.setPadding(24, 16, 24, 16);
+                  bubble.setPadding(22, 15, 22, 15);
 
-                  GradientDrawable background = new GradientDrawable();
-                  background.setColor(0xEE333333);
-                  background.setCornerRadius(28);
-                  bubble.setBackground(background);
+                  GradientDrawable bg = new GradientDrawable();
+                  bg.setColor(0xEE333333);
+                  bg.setCornerRadius(26);
+                  bubble.setBackground(bg);
 
                   bubbleParams = new WindowManager.LayoutParams(
                       WindowManager.LayoutParams.WRAP_CONTENT,
@@ -604,49 +827,125 @@ jobs:
                       WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                       WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                           | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
-                      PixelFormat.TRANSLUCENT
-                  );
+                      PixelFormat.TRANSLUCENT);
 
                   bubbleParams.gravity = Gravity.TOP | Gravity.START;
-                  bubbleParams.x = params.x + 60;
-                  bubbleParams.y = params.y + 70;
-              }
-
-              private void positionBubble() {
-                  if (bubble != null && bubble.isAttachedToWindow()) {
-                      bubbleParams.x = params.x + 60;
-                      bubbleParams.y = params.y + 70;
-                      manager.updateViewLayout(bubble, bubbleParams);
-                  }
               }
 
               private void showBubble(String message) {
-                  handler.removeCallbacks(hideBubble == null ? () -> {} : hideBubble);
+                  if (message == null) return;
+
+                  if (hideBubble != null) handler.removeCallbacks(hideBubble);
+
                   bubble.setText(message);
+                  positionBubble();
 
                   if (!bubble.isAttachedToWindow()) {
-                      positionBubble();
                       manager.addView(bubble, bubbleParams);
                   }
 
                   hideBubble = () -> {
-                      if (bubble != null && bubble.isAttachedToWindow()) {
-                          manager.removeView(bubble);
-                      }
+                      if (bubble.isAttachedToWindow()) manager.removeView(bubble);
                   };
 
-                  handler.postDelayed(hideBubble, 4000);
+                  handler.postDelayed(hideBubble, 5000);
+              }
+
+              private void positionBubble() {
+                  bubbleParams.x = catParams.x + 65;
+                  bubbleParams.y = catParams.y + 65;
+
+                  if (bubble.isAttachedToWindow()) {
+                      manager.updateViewLayout(bubble, bubbleParams);
+                  }
+              }
+
+              private void toggleSolution() {
+                  if (solutionView == null) {
+                      showBubble("No solution to hide yet.");
+                      return;
+                  }
+
+                  boolean visible = solutionView.getVisibility() != View.VISIBLE;
+                  solutionView.setVisibility(visible ? View.VISIBLE : View.GONE);
+                  showBubble(visible ? "Solution shown." : "Solution hidden.");
+              }
+
+              private void showSolution(int n, int[] columns) {
+                  if (solutionView != null && solutionView.isAttachedToWindow()) {
+                      manager.removeView(solutionView);
+                  }
+
+                  solutionView = new SolutionView(this, n, columns);
+
+                  solutionParams = new WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                          | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                          | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                      PixelFormat.TRANSLUCENT);
+
+                  solutionParams.gravity = Gravity.TOP | Gravity.START;
+                  manager.addView(solutionView, solutionParams);
+              }
+
+              private static class SolutionView extends View {
+                  private final int n;
+                  private final int[] columns;
+                  private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+                  SolutionView(Context context, int n, int[] columns) {
+                      super(context);
+                      this.n = n;
+                      this.columns = columns;
+                  }
+
+                  @Override
+                  protected void onDraw(Canvas canvas) {
+                      super.onDraw(canvas);
+
+                      float side = getWidth() * 0.94f;
+                      float left = getWidth() * 0.03f;
+                      float top = getHeight() * 0.332f;
+                      float step = side / n;
+
+                      paint.setStyle(Paint.Style.FILL);
+                      paint.setColor(0x5530C878);
+
+                      for (int row = 0; row < n; row++) {
+                          float x = left + (columns[row] + 0.5f) * step;
+                          float y = top + (row + 0.5f) * step;
+                          canvas.drawCircle(x, y, step * 0.34f, paint);
+
+                          paint.setStyle(Paint.Style.STROKE);
+                          paint.setStrokeWidth(5);
+                          paint.setColor(Color.WHITE);
+                          canvas.drawCircle(x, y, step * 0.34f, paint);
+
+                          paint.setStyle(Paint.Style.FILL);
+                          paint.setColor(Color.WHITE);
+                          paint.setTextAlign(Paint.Align.CENTER);
+                          paint.setTextSize(step * 0.42f);
+                          canvas.drawText("🐱", x, y + step * 0.14f, paint);
+
+                          paint.setColor(0x5530C878);
+                      }
+                  }
               }
 
               @Override
               public void onDestroy() {
                   handler.removeCallbacksAndMessages(null);
-                  unregisterReceiver(statusReceiver);
+                  unregisterReceiver(receiver);
 
                   if (bubble != null && bubble.isAttachedToWindow()) {
                       manager.removeView(bubble);
                   }
-
+                  if (solutionView != null && solutionView.isAttachedToWindow()) {
+                      manager.removeView(solutionView);
+                  }
                   if (cat != null && cat.isAttachedToWindow()) {
                       manager.removeView(cat);
                   }
@@ -668,13 +967,11 @@ jobs:
 
       - name: Build APK
         run: |
-          mkdir -p "$ANDROID_HOME"
           sdkmanager "platforms;android-35" "build-tools;35.0.0"
-          gradle --version || true
           gradle wrapper --gradle-version 8.9
           ./gradlew assembleDebug
 
-      - name: Save APK
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: meowdoku-helper-debug-apk
