@@ -64,8 +64,8 @@ jobs:
                   applicationId 'com.meowdoku.helper'
                   minSdk 26
                   targetSdk 28
-                  versionCode 2
-                  versionName '0.3'
+                  versionCode 3
+                  versionName '0.4'
               }
           }
           EOF
@@ -73,9 +73,14 @@ jobs:
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+
               <application
                   android:theme="@android:style/Theme.Material.Light.NoActionBar"
                   android:label="Meowdoku Helper">
+
                   <activity
                       android:name=".MainActivity"
                       android:exported="true">
@@ -84,9 +89,21 @@ jobs:
                           <category android:name="android.intent.category.LAUNCHER"/>
                       </intent-filter>
                   </activity>
+
+                  <activity
+                      android:name=".CapturePermissionActivity"
+                      android:exported="false"
+                      android:theme="@android:style/Theme.Material.Light.NoActionBar"
+                      android:excludeFromRecents="true"/>
+
                   <service
                       android:name=".CatOverlayService"
                       android:exported="false"/>
+
+                  <service
+                      android:name=".ScreenCaptureService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection"/>
               </application>
           </manifest>
           EOF
@@ -120,7 +137,7 @@ jobs:
                   layout.addView(title);
 
                   info = new TextView(this);
-                  info.setText("Start the floating cat when you want to use Meowdoku Helper.");
+                  info.setText("Tap the floating cat to request a single screen capture.");
                   info.setTextSize(17);
                   layout.addView(info);
 
@@ -137,7 +154,7 @@ jobs:
                           startActivity(intent);
                       } else {
                           startService(new Intent(this, CatOverlayService.class));
-                          info.setText("Your floating cat is ready! 🐱");
+                          info.setText("Your floating cat is ready! Tap it to scan.");
                       }
                   });
 
@@ -157,8 +174,298 @@ jobs:
               protected void onResume() {
                   super.onResume();
                   if (info != null && Settings.canDrawOverlays(this)) {
-                      info.setText("Ready. Start or stop your floating cat below.");
+                      info.setText("Ready. Tap the cat for a single screen capture.");
                   }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/meowdoku/helper/CapturePermissionActivity.java <<'EOF'
+          package com.meowdoku.helper;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.media.projection.MediaProjectionManager;
+          import android.os.Build;
+          import android.os.Bundle;
+
+          public class CapturePermissionActivity extends Activity {
+              private static final int REQUEST_CAPTURE = 501;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+
+                  MediaProjectionManager manager =
+                      (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+
+                  Intent captureIntent = manager.createScreenCaptureIntent();
+                  startActivityForResult(captureIntent, REQUEST_CAPTURE);
+              }
+
+              @Override
+              protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+                  super.onActivityResult(requestCode, resultCode, data);
+
+                  if (requestCode == REQUEST_CAPTURE) {
+                      if (resultCode == RESULT_OK && data != null) {
+                          Intent service = new Intent(this, ScreenCaptureService.class);
+                          service.putExtra("resultCode", resultCode);
+                          service.putExtra("captureData", data);
+
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                              startForegroundService(service);
+                          } else {
+                              startService(service);
+                          }
+                      } else {
+                          sendStatus("Screen capture cancelled.");
+                      }
+                      finish();
+                  }
+              }
+
+              private void sendStatus(String message) {
+                  Intent status = new Intent("com.meowdoku.helper.CAPTURE_STATUS");
+                  status.setPackage(getPackageName());
+                  status.putExtra("message", message);
+                  sendBroadcast(status);
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java <<'EOF'
+          package com.meowdoku.helper;
+
+          import android.app.Service;
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.graphics.Bitmap;
+          import android.graphics.PixelFormat;
+          import android.hardware.display.DisplayManager;
+          import android.hardware.display.VirtualDisplay;
+          import android.media.Image;
+          import android.media.ImageReader;
+          import android.media.projection.MediaProjection;
+          import android.media.projection.MediaProjectionManager;
+          import android.os.Build;
+          import android.os.Handler;
+          import android.os.IBinder;
+          import android.os.Looper;
+          import android.util.DisplayMetrics;
+          import android.view.WindowManager;
+          import android.view.Display;
+          import android.content.res.Resources;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.nio.ByteBuffer;
+
+          public class ScreenCaptureService extends Service {
+              private MediaProjection projection;
+              private VirtualDisplay display;
+              private ImageReader imageReader;
+              private Handler handler;
+              private int attempts = 0;
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  handler = new Handler(Looper.getMainLooper());
+                  createNotificationChannel();
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  if (intent == null) {
+                      stopSelf();
+                      return START_NOT_STICKY;
+                  }
+
+                  Notification notification = new Notification.Builder(this, "capture_channel")
+                      .setContentTitle("Meowdoku Helper")
+                      .setContentText("Capturing one screenshot...")
+                      .setSmallIcon(android.R.drawable.ic_menu_camera)
+                      .build();
+
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                      startForeground(1, notification,
+                          android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+                  } else {
+                      startForeground(1, notification);
+                  }
+
+                  int resultCode = intent.getIntExtra("resultCode", ActivityResultCode.RESULT_CANCELED);
+                  Intent data = getCaptureData(intent);
+
+                  if (data == null || resultCode != ActivityResultCode.RESULT_OK) {
+                      finishCapture("Screen capture permission was not received.");
+                      return START_NOT_STICKY;
+                  }
+
+                  try {
+                      MediaProjectionManager manager =
+                          (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+
+                      projection = manager.getMediaProjection(resultCode, data);
+
+                      DisplayMetrics metrics = Resources.getSystem().getDisplayMetrics();
+                      int width = metrics.widthPixels;
+                      int height = metrics.heightPixels;
+                      int density = metrics.densityDpi;
+
+                      imageReader = ImageReader.newInstance(
+                          width, height, PixelFormat.RGBA_8888, 2);
+
+                      projection.registerCallback(new MediaProjection.Callback() {
+                          @Override
+                          public void onStop() {
+                              finishCapture("Screen capture session ended.");
+                          }
+                      }, handler);
+
+                      display = projection.createVirtualDisplay(
+                          "MeowdokuSingleCapture",
+                          width,
+                          height,
+                          density,
+                          DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                          imageReader.getSurface(),
+                          null,
+                          handler
+                      );
+
+                      handler.postDelayed(this::readScreenshot, 700);
+
+                  } catch (Exception e) {
+                      finishCapture("Capture error: " + e.getMessage());
+                  }
+
+                  return START_NOT_STICKY;
+              }
+
+              private Intent getCaptureData(Intent intent) {
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      return intent.getParcelableExtra("captureData", Intent.class);
+                  }
+                  return intent.getParcelableExtra("captureData");
+              }
+
+              private void readScreenshot() {
+                  if (imageReader == null) return;
+
+                  Image image = null;
+
+                  try {
+                      image = imageReader.acquireLatestImage();
+
+                      if (image == null) {
+                          attempts++;
+                          if (attempts < 10) {
+                              handler.postDelayed(this::readScreenshot, 250);
+                          } else {
+                              finishCapture("No screenshot image was received. Please try again.");
+                          }
+                          return;
+                      }
+
+                      Image.Plane plane = image.getPlanes()[0];
+                      ByteBuffer buffer = plane.getBuffer();
+                      int pixelStride = plane.getPixelStride();
+                      int rowStride = plane.getRowStride();
+                      int rowPadding = rowStride - pixelStride * image.getWidth();
+
+                      Bitmap padded = Bitmap.createBitmap(
+                          image.getWidth() + rowPadding / pixelStride,
+                          image.getHeight(),
+                          Bitmap.Config.ARGB_8888
+                      );
+
+                      padded.copyPixelsFromBuffer(buffer);
+
+                      Bitmap screenshot = Bitmap.createBitmap(
+                          padded, 0, 0, image.getWidth(), image.getHeight());
+
+                      File file = new File(getFilesDir(), "latest-meowdoku-screen.png");
+
+                      try (FileOutputStream output = new FileOutputStream(file)) {
+                          screenshot.compress(Bitmap.CompressFormat.PNG, 100, output);
+                      }
+
+                      padded.recycle();
+                      screenshot.recycle();
+
+                      finishCapture("Screenshot captured successfully! 🐱");
+
+                  } catch (Exception e) {
+                      finishCapture("Could not save screenshot: " + e.getMessage());
+                  } finally {
+                      if (image != null) image.close();
+                  }
+              }
+
+              private void finishCapture(String message) {
+                  sendStatus(message);
+
+                  if (display != null) {
+                      display.release();
+                      display = null;
+                  }
+
+                  if (imageReader != null) {
+                      imageReader.close();
+                      imageReader = null;
+                  }
+
+                  if (projection != null) {
+                      MediaProjection oldProjection = projection;
+                      projection = null;
+                      oldProjection.stop();
+                  }
+
+                  stopForeground(true);
+                  stopSelf();
+              }
+
+              private void sendStatus(String message) {
+                  Intent status = new Intent("com.meowdoku.helper.CAPTURE_STATUS");
+                  status.setPackage(getPackageName());
+                  status.putExtra("message", message);
+                  sendBroadcast(status);
+              }
+
+              private void createNotificationChannel() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      NotificationChannel channel = new NotificationChannel(
+                          "capture_channel",
+                          "Screen capture",
+                          NotificationManager.IMPORTANCE_LOW
+                      );
+                      NotificationManager manager =
+                          (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                      manager.createNotificationChannel(channel);
+                  }
+              }
+
+              @Override
+              public void onDestroy() {
+                  if (projection != null) {
+                      projection.stop();
+                      projection = null;
+                  }
+                  super.onDestroy();
+              }
+
+              @Override
+              public IBinder onBind(Intent intent) {
+                  return null;
+              }
+
+              private static class ActivityResultCode {
+                  static final int RESULT_OK = -1;
+                  static final int RESULT_CANCELED = 0;
               }
           }
           EOF
@@ -168,9 +475,13 @@ jobs:
 
           import android.app.Service;
           import android.content.Intent;
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.IntentFilter;
           import android.graphics.PixelFormat;
           import android.graphics.Color;
           import android.graphics.drawable.GradientDrawable;
+          import android.os.Build;
           import android.os.Handler;
           import android.os.IBinder;
           import android.os.Looper;
@@ -188,12 +499,29 @@ jobs:
               private Handler handler;
               private Runnable hideBubble;
 
+              private final BroadcastReceiver statusReceiver = new BroadcastReceiver() {
+                  @Override
+                  public void onReceive(Context context, Intent intent) {
+                      String message = intent.getStringExtra("message");
+                      if (message != null) showBubble(message);
+                  }
+              };
+
               @Override
               public void onCreate() {
                   super.onCreate();
 
                   manager = (WindowManager) getSystemService(WINDOW_SERVICE);
                   handler = new Handler(Looper.getMainLooper());
+
+                  IntentFilter filter = new IntentFilter(
+                      "com.meowdoku.helper.CAPTURE_STATUS");
+
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      registerReceiver(statusReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+                  } else {
+                      registerReceiver(statusReceiver, filter);
+                  }
 
                   cat = new TextView(this);
                   cat.setText("🐱");
@@ -242,7 +570,13 @@ jobs:
                                   if (Math.abs(event.getRawX() - touchX) < 30
                                       && Math.abs(event.getRawY() - touchY) < 30
                                       && System.currentTimeMillis() - downTime < 1500) {
-                                      showBubble();
+                                      showBubble("Requesting screen capture permission...");
+                                      Intent capture = new Intent(
+                                          CatOverlayService.this,
+                                          CapturePermissionActivity.class
+                                      );
+                                      capture.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                      startActivity(capture);
                                   }
                                   return true;
                           }
@@ -258,7 +592,6 @@ jobs:
                   bubble.setTextColor(Color.WHITE);
                   bubble.setTextSize(15);
                   bubble.setPadding(24, 16, 24, 16);
-                  bubble.setText("Meowdoku scanner is coming soon!");
 
                   GradientDrawable background = new GradientDrawable();
                   background.setColor(0xEE333333);
@@ -287,8 +620,9 @@ jobs:
                   }
               }
 
-              private void showBubble() {
-                  handler.removeCallbacks(hideBubble);
+              private void showBubble(String message) {
+                  handler.removeCallbacks(hideBubble == null ? () -> {} : hideBubble);
+                  bubble.setText(message);
 
                   if (!bubble.isAttachedToWindow()) {
                       positionBubble();
@@ -301,14 +635,13 @@ jobs:
                       }
                   };
 
-                  handler.postDelayed(hideBubble, 3500);
+                  handler.postDelayed(hideBubble, 4000);
               }
 
               @Override
               public void onDestroy() {
-                  if (handler != null) {
-                      handler.removeCallbacksAndMessages(null);
-                  }
+                  handler.removeCallbacksAndMessages(null);
+                  unregisterReceiver(statusReceiver);
 
                   if (bubble != null && bubble.isAttachedToWindow()) {
                       manager.removeView(bubble);
