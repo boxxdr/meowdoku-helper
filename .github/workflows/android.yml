@@ -64,8 +64,8 @@ jobs:
                   applicationId 'com.meowdoku.helper'
                   minSdk 26
                   targetSdk 35
-                  versionCode 8
-                  versionName '0.9'
+                  versionCode 9
+                  versionName '0.10'
               }
           }
           EOF
@@ -154,10 +154,13 @@ jobs:
                   });
 
                   Button hide = new Button(this);
-                  hide.setText("Hide / show solution");
+                  hide.setText("Hide solution");
                   layout.addView(hide);
-                  hide.setOnClickListener(v -> sendCommand(
-                      "com.meowdoku.helper.TOGGLE_SOLUTION"));
+                  hide.setOnClickListener(v -> {
+                      Intent command = new Intent("com.meowdoku.helper.HIDE_SOLUTION");
+                      command.setPackage(getPackageName());
+                      sendBroadcast(command);
+                  });
 
                   Button stop = new Button(this);
                   stop.setText("Stop floating cat");
@@ -166,12 +169,6 @@ jobs:
                       stopService(new Intent(this, CatOverlayService.class)));
 
                   setContentView(layout);
-              }
-
-              private void sendCommand(String action) {
-                  Intent intent = new Intent(action);
-                  intent.setPackage(getPackageName());
-                  sendBroadcast(intent);
               }
           }
           EOF
@@ -192,7 +189,7 @@ jobs:
               protected void onCreate(Bundle state) {
                   super.onCreate(state);
                   MediaProjectionManager manager =
-                      (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+                      (MediaProjectionManager)getSystemService(MEDIA_PROJECTION_SERVICE);
                   startActivityForResult(
                       manager.createScreenCaptureIntent(), REQUEST_CAPTURE);
               }
@@ -229,7 +226,6 @@ jobs:
 
           import android.graphics.Bitmap;
           import android.graphics.Color;
-          import java.util.ArrayList;
           import java.util.LinkedList;
           import java.util.Queue;
 
@@ -237,12 +233,13 @@ jobs:
 
               public static class Result {
                   public int size;
-                  public int[] regions;
                   public int[] solution;
                   public String message;
                   public float leftFraction;
                   public float topFraction;
                   public float sideFraction;
+                  public int screenWidth;
+                  public int screenHeight;
                   public double quality;
               }
 
@@ -261,39 +258,30 @@ jobs:
                       double db = b - other.b;
                       return Math.sqrt(dr * dr + dg * dg + db * db);
                   }
-
-                  void moveToward(Sample other, double amount) {
-                      r += (other.r - r) * amount;
-                      g += (other.g - g) * amount;
-                      b += (other.b - b) * amount;
-                  }
               }
 
               public static Result analyze(Bitmap bitmap) {
                   int width = bitmap.getWidth();
                   int height = bitmap.getHeight();
-
                   Result best = null;
 
-                  // Try several plausible board widths and horizontal positions.
                   double[] widthFractions = {0.92, 0.94, 0.96, 0.98};
 
-                  for (int n : new int[]{8, 9, 10}) {
+                  // The game uses 8, 9, 10 and now 11 rows and columns.
+                  for (int n : new int[]{8, 9, 10, 11}) {
                       for (double widthFraction : widthFractions) {
                           double side = width * widthFraction;
                           double left = (width - side) / 2.0;
-
                           int firstTop = (int)(height * 0.18);
                           int lastTop = (int)(height * 0.44);
                           int step = Math.max(3, (int)(side / 110));
 
                           for (int top = firstTop; top <= lastTop; top += step) {
-                              Result candidate =
-                                  testPosition(bitmap, n, left, top, side);
+                              Result candidate = testPosition(
+                                  bitmap, n, left, top, side);
 
-                              if (candidate == null) continue;
-
-                              if (best == null || candidate.quality < best.quality) {
+                              if (candidate != null &&
+                                  (best == null || candidate.quality < best.quality)) {
                                   best = candidate;
                               }
                           }
@@ -301,17 +289,13 @@ jobs:
                   }
 
                   if (best == null) {
-                      return failed(
-                          "I couldn't confidently identify the grid colours. Please try again with the whole board visible.");
+                      Result failed = new Result();
+                      failed.message =
+                          "I couldn't confidently identify the grid colours. Please try again with the whole board visible.";
+                      return failed;
                   }
 
                   return best;
-              }
-
-              private static Result failed(String message) {
-                  Result r = new Result();
-                  r.message = message;
-                  return r;
               }
 
               private static Result testPosition(
@@ -321,7 +305,6 @@ jobs:
                       left + side > bitmap.getWidth() ||
                       top + side > bitmap.getHeight()) return null;
 
-                  int[] colors = new int[n * n];
                   Sample[] samples = new Sample[n * n];
                   double cell = side / n;
 
@@ -329,14 +312,11 @@ jobs:
                       for (int col = 0; col < n; col++) {
                           double cx = left + (col + 0.5) * cell;
                           double cy = top + (row + 0.5) * cell;
-                          int index = row * n + col;
-
-                          colors[index] = sampleCell(bitmap, cx, cy, cell);
-                          samples[index] = new Sample(colors[index]);
+                          samples[row * n + col] =
+                              new Sample(sampleCell(bitmap, cx, cy, cell));
                       }
                   }
 
-                  // Cluster all cells together into exactly n colour groups.
                   Sample[] centers = initializeCenters(samples, n);
                   if (centers == null) return null;
 
@@ -344,41 +324,36 @@ jobs:
 
                   for (int iteration = 0; iteration < 35; iteration++) {
                       int[] counts = new int[n];
-                      double[] sumsR = new double[n];
-                      double[] sumsG = new double[n];
-                      double[] sumsB = new double[n];
+                      double[] sr = new double[n];
+                      double[] sg = new double[n];
+                      double[] sb = new double[n];
 
                       for (int i = 0; i < samples.length; i++) {
-                          int nearest = nearestCenter(samples[i], centers);
-                          regions[i] = nearest;
-                          counts[nearest]++;
-                          sumsR[nearest] += samples[i].r;
-                          sumsG[nearest] += samples[i].g;
-                          sumsB[nearest] += samples[i].b;
+                          int k = nearestCenter(samples[i], centers);
+                          regions[i] = k;
+                          counts[k]++;
+                          sr[k] += samples[i].r;
+                          sg[k] += samples[i].g;
+                          sb[k] += samples[i].b;
                       }
 
                       for (int k = 0; k < n; k++) {
                           if (counts[k] == 0) return null;
-
-                          centers[k].r = sumsR[k] / counts[k];
-                          centers[k].g = sumsG[k] / counts[k];
-                          centers[k].b = sumsB[k] / counts[k];
+                          centers[k].r = sr[k] / counts[k];
+                          centers[k].g = sg[k] / counts[k];
+                          centers[k].b = sb[k] / counts[k];
                       }
                   }
 
-                  // Reassign after the final centre update and measure colour error.
-                  double totalError = 0;
-
+                  double error = 0;
                   for (int i = 0; i < samples.length; i++) {
-                      int nearest = nearestCenter(samples[i], centers);
-                      regions[i] = nearest;
-                      totalError += samples[i].distance(centers[nearest]);
+                      int k = nearestCenter(samples[i], centers);
+                      regions[i] = k;
+                      error += samples[i].distance(centers[k]);
                   }
+                  error /= samples.length;
 
-                  double averageError = totalError / samples.length;
-
-                  // Reject poor fits rather than merging distinct tile colours.
-                  if (averageError > 22.0) return null;
+                  if (error > 22.0) return null;
 
                   for (int a = 0; a < n; a++) {
                       for (int b = a + 1; b < n; b++) {
@@ -395,56 +370,49 @@ jobs:
 
                   Result result = new Result();
                   result.size = n;
-                  result.regions = regions;
                   result.solution = solution;
                   result.leftFraction = (float)(left / bitmap.getWidth());
                   result.topFraction = (float)(top / bitmap.getHeight());
                   result.sideFraction = (float)(side / bitmap.getWidth());
-                  result.quality = averageError;
+                  result.screenWidth = bitmap.getWidth();
+                  result.screenHeight = bitmap.getHeight();
+                  result.quality = error;
                   result.message = "Solved! " + n + " by " + n + " board.";
-
                   return result;
               }
 
               private static Sample[] initializeCenters(Sample[] samples, int n) {
                   Sample[] centers = new Sample[n];
                   centers[0] = new Sample(Color.rgb(
-                      (int)samples[0].r,
-                      (int)samples[0].g,
-                      (int)samples[0].b));
+                      (int)samples[0].r, (int)samples[0].g, (int)samples[0].b));
 
                   for (int k = 1; k < n; k++) {
                       double farthest = -1;
-                      int farthestIndex = -1;
+                      int index = -1;
 
                       for (int i = 0; i < samples.length; i++) {
                           double nearest = Double.MAX_VALUE;
-
                           for (int j = 0; j < k; j++) {
                               nearest = Math.min(
                                   nearest, samples[i].distance(centers[j]));
                           }
-
                           if (nearest > farthest) {
                               farthest = nearest;
-                              farthestIndex = i;
+                              index = i;
                           }
                       }
 
-                      if (farthestIndex < 0) return null;
-
-                      Sample chosen = samples[farthestIndex];
+                      if (index < 0) return null;
+                      Sample chosen = samples[index];
                       centers[k] = new Sample(Color.rgb(
                           (int)chosen.r, (int)chosen.g, (int)chosen.b));
                   }
-
                   return centers;
               }
 
               private static int nearestCenter(Sample sample, Sample[] centers) {
                   int nearest = 0;
                   double distance = Double.MAX_VALUE;
-
                   for (int i = 0; i < centers.length; i++) {
                       double d = sample.distance(centers[i]);
                       if (d < distance) {
@@ -452,41 +420,35 @@ jobs:
                           nearest = i;
                       }
                   }
-
                   return nearest;
               }
 
               private static int sampleCell(
                   Bitmap bitmap, double cx, double cy, double step) {
 
-                  int totalR = 0;
-                  int totalG = 0;
-                  int totalB = 0;
-                  int count = 0;
+                  int red = 0, green = 0, blue = 0, count = 0;
 
-                  // Four samples avoid the central accessibility symbols.
+                  // Sample the tile corners, away from its centre symbol.
                   for (double dx : new double[]{-0.28, 0.28}) {
                       for (double dy : new double[]{-0.28, 0.28}) {
                           int x = Math.max(0, Math.min(bitmap.getWidth() - 1,
                               (int)(cx + dx * step)));
                           int y = Math.max(0, Math.min(bitmap.getHeight() - 1,
                               (int)(cy + dy * step)));
-
                           int color = bitmap.getPixel(x, y);
-                          totalR += Color.red(color);
-                          totalG += Color.green(color);
-                          totalB += Color.blue(color);
+                          red += Color.red(color);
+                          green += Color.green(color);
+                          blue += Color.blue(color);
                           count++;
                       }
                   }
 
-                  return Color.rgb(totalR / count, totalG / count, totalB / count);
+                  return Color.rgb(red / count, green / count, blue / count);
               }
 
               private static boolean allRegionsConnected(int n, int[] regions) {
                   for (int region = 0; region < n; region++) {
-                      int start = -1;
-                      int total = 0;
+                      int start = -1, total = 0;
 
                       for (int i = 0; i < regions.length; i++) {
                           if (regions[i] == region) {
@@ -494,7 +456,6 @@ jobs:
                               if (start == -1) start = i;
                           }
                       }
-
                       if (start == -1) return false;
 
                       boolean[] visited = new boolean[n * n];
@@ -506,7 +467,6 @@ jobs:
                       while (!queue.isEmpty()) {
                           int index = queue.remove();
                           reached++;
-
                           int row = index / n;
                           int col = index % n;
 
@@ -518,8 +478,8 @@ jobs:
                           };
 
                           for (int next : neighbours) {
-                              if (next >= 0 && !visited[next]
-                                  && regions[next] == region) {
+                              if (next >= 0 && !visited[next] &&
+                                  regions[next] == region) {
                                   visited[next] = true;
                                   queue.add(next);
                               }
@@ -528,7 +488,6 @@ jobs:
 
                       if (reached != total) return false;
                   }
-
                   return true;
               }
 
@@ -536,21 +495,23 @@ jobs:
                   int[] solution = new int[n];
                   boolean[] columns = new boolean[n];
                   boolean[] usedRegions = new boolean[n];
+                  int[] nodes = {0};
 
-                  return search(n, 0, regions, solution, columns, usedRegions)
-                      ? solution : null;
+                  return search(n, 0, regions, solution,
+                      columns, usedRegions, nodes) ? solution : null;
               }
 
               private static boolean search(
                   int n, int row, int[] regions, int[] solution,
-                  boolean[] columns, boolean[] usedRegions) {
+                  boolean[] columns, boolean[] usedRegions, int[] nodes) {
 
                   if (row == n) return true;
+                  if (++nodes[0] > 2000000) return false;
 
                   for (int col = 0; col < n; col++) {
                       if (columns[col]) continue;
 
-                      // Cats may not touch, including diagonally.
+                      // Cats cannot touch horizontally, vertically or diagonally.
                       if (row > 0 &&
                           Math.abs(col - solution[row - 1]) <= 1) continue;
 
@@ -562,12 +523,11 @@ jobs:
                       usedRegions[region] = true;
 
                       if (search(n, row + 1, regions, solution,
-                          columns, usedRegions)) return true;
+                          columns, usedRegions, nodes)) return true;
 
                       columns[col] = false;
                       usedRegions[region] = false;
                   }
-
                   return false;
               }
           }
@@ -611,13 +571,11 @@ jobs:
                   super.onCreate();
                   handler = new Handler(Looper.getMainLooper());
 
-                  if (Build.VERSION.SDK_INT >= 26) {
-                      NotificationChannel channel = new NotificationChannel(
-                          "meow_capture", "Meowdoku screen scan",
-                          NotificationManager.IMPORTANCE_LOW);
-                      ((NotificationManager)getSystemService(
-                          Context.NOTIFICATION_SERVICE)).createNotificationChannel(channel);
-                  }
+                  NotificationChannel channel = new NotificationChannel(
+                      "meow_capture", "Meowdoku screen scan",
+                      NotificationManager.IMPORTANCE_LOW);
+                  ((NotificationManager)getSystemService(
+                      Context.NOTIFICATION_SERVICE)).createNotificationChannel(channel);
               }
 
               @Override
@@ -745,6 +703,8 @@ jobs:
                           solution.putExtra("left", result.leftFraction);
                           solution.putExtra("top", result.topFraction);
                           solution.putExtra("side", result.sideFraction);
+                          solution.putExtra("screenWidth", result.screenWidth);
+                          solution.putExtra("screenHeight", result.screenHeight);
                           sendBroadcast(solution);
                           finish(result.message);
                       }
@@ -768,12 +728,10 @@ jobs:
                       display.release();
                       display = null;
                   }
-
                   if (reader != null) {
                       reader.close();
                       reader = null;
                   }
-
                   if (projection != null) {
                       MediaProjection old = projection;
                       projection = null;
@@ -832,6 +790,7 @@ jobs:
               private WindowManager.LayoutParams bubbleParams;
               private Handler handler;
               private Runnable hideBubble;
+              private boolean scanInProgress = false;
 
               private final BroadcastReceiver receiver = new BroadcastReceiver() {
                   @Override
@@ -839,6 +798,7 @@ jobs:
                       String action = intent.getAction();
 
                       if ("com.meowdoku.helper.CAPTURE_STATUS".equals(action)) {
+                          scanInProgress = false;
                           showBubble(intent.getStringExtra("message"));
                       } else if ("com.meowdoku.helper.SOLUTION".equals(action)) {
                           int n = intent.getIntExtra("size", 0);
@@ -846,12 +806,15 @@ jobs:
                           float left = intent.getFloatExtra("left", 0.03f);
                           float top = intent.getFloatExtra("top", 0.25f);
                           float side = intent.getFloatExtra("side", 0.94f);
+                          int screenWidth = intent.getIntExtra("screenWidth", 0);
+                          int screenHeight = intent.getIntExtra("screenHeight", 0);
 
                           if (n > 0 && columns != null) {
-                              showSolution(n, columns, left, top, side);
+                              showSolution(n, columns, left, top, side,
+                                  screenWidth, screenHeight);
                           }
-                      } else if ("com.meowdoku.helper.TOGGLE_SOLUTION".equals(action)) {
-                          toggleSolution();
+                      } else if ("com.meowdoku.helper.HIDE_SOLUTION".equals(action)) {
+                          hideSolution();
                       }
                   }
               };
@@ -866,7 +829,7 @@ jobs:
                   IntentFilter filter = new IntentFilter();
                   filter.addAction("com.meowdoku.helper.CAPTURE_STATUS");
                   filter.addAction("com.meowdoku.helper.SOLUTION");
-                  filter.addAction("com.meowdoku.helper.TOGGLE_SOLUTION");
+                  filter.addAction("com.meowdoku.helper.HIDE_SOLUTION");
 
                   if (Build.VERSION.SDK_INT >= 33) {
                       registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
@@ -897,7 +860,6 @@ jobs:
                   cat.setOnTouchListener(new View.OnTouchListener() {
                       int startX, startY;
                       float touchX, touchY;
-                      long downTime;
 
                       @Override
                       public boolean onTouch(View view, MotionEvent event) {
@@ -907,7 +869,6 @@ jobs:
                                   startY = catParams.y;
                                   touchX = event.getRawX();
                                   touchY = event.getRawY();
-                                  downTime = System.currentTimeMillis();
                                   return true;
 
                               case MotionEvent.ACTION_MOVE:
@@ -922,9 +883,12 @@ jobs:
                                   float dy = Math.abs(event.getRawY() - touchY);
 
                                   if (dx < 25 && dy < 25) {
-                                      if (System.currentTimeMillis() - downTime >= 800) {
-                                          toggleSolution();
-                                      } else {
+                                      if (solutionView != null &&
+                                          solutionView.isAttachedToWindow()) {
+                                          hideSolution();
+                                          showBubble("Solution hidden. Tap again for the next puzzle.");
+                                      } else if (!scanInProgress) {
+                                          scanInProgress = true;
                                           showBubble("Starting puzzle scan...");
                                           Intent capture = new Intent(
                                               CatOverlayService.this,
@@ -960,7 +924,6 @@ jobs:
                       WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                           | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
                       PixelFormat.TRANSLUCENT);
-
                   bubbleParams.gravity = Gravity.TOP | Gravity.START;
               }
 
@@ -989,25 +952,20 @@ jobs:
                   }
               }
 
-              private void toggleSolution() {
-                  if (solutionView == null) {
-                      showBubble("No solution to hide yet.");
-                      return;
-                  }
-
-                  boolean visible = solutionView.getVisibility() != View.VISIBLE;
-                  solutionView.setVisibility(visible ? View.VISIBLE : View.GONE);
-                  showBubble(visible ? "Solution shown." : "Solution hidden.");
-              }
-
-              private void showSolution(
-                  int n, int[] columns, float left, float top, float side) {
-
+              private void hideSolution() {
                   if (solutionView != null && solutionView.isAttachedToWindow()) {
                       manager.removeView(solutionView);
                   }
+                  solutionView = null;
+              }
 
-                  solutionView = new SolutionView(this, n, columns, left, top, side);
+              private void showSolution(
+                  int n, int[] columns, float left, float top, float side,
+                  int screenWidth, int screenHeight) {
+
+                  hideSolution();
+                  solutionView = new SolutionView(this, n, columns,
+                      left, top, side, screenWidth, screenHeight);
 
                   WindowManager.LayoutParams params = new WindowManager.LayoutParams(
                       WindowManager.LayoutParams.MATCH_PARENT,
@@ -1026,44 +984,53 @@ jobs:
                   private final int n;
                   private final int[] columns;
                   private final float leftFraction, topFraction, sideFraction;
+                  private final int screenWidth, screenHeight;
                   private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
                   SolutionView(Context context, int n, int[] columns,
-                      float left, float top, float side) {
+                      float left, float top, float side,
+                      int screenWidth, int screenHeight) {
                       super(context);
                       this.n = n;
                       this.columns = columns;
                       this.leftFraction = left;
                       this.topFraction = top;
                       this.sideFraction = side;
+                      this.screenWidth = screenWidth;
+                      this.screenHeight = screenHeight;
                   }
 
                   @Override
                   protected void onDraw(Canvas canvas) {
                       super.onDraw(canvas);
 
-                      float left = getWidth() * leftFraction;
-                      float top = getHeight() * topFraction;
-                      float side = getWidth() * sideFraction;
+                      int[] location = new int[2];
+                      getLocationOnScreen(location);
+
+                      float left = leftFraction * screenWidth - location[0];
+                      float top = topFraction * screenHeight - location[1];
+                      float side = sideFraction * screenWidth;
                       float step = side / n;
 
                       for (int row = 0; row < n; row++) {
                           float x = left + (columns[row] + 0.5f) * step;
                           float y = top + (row + 0.5f) * step;
+                          float radius = step * 0.32f;
 
                           paint.setStyle(Paint.Style.FILL);
                           paint.setColor(0xBB20A85A);
-                          canvas.drawCircle(x, y, step * 0.34f, paint);
+                          canvas.drawCircle(x, y, radius, paint);
 
                           paint.setStyle(Paint.Style.STROKE);
-                          paint.setStrokeWidth(5);
+                          paint.setStrokeWidth(Math.max(3, step * 0.055f));
                           paint.setColor(Color.WHITE);
-                          canvas.drawCircle(x, y, step * 0.34f, paint);
+                          canvas.drawCircle(x, y, radius, paint);
 
                           paint.setStyle(Paint.Style.FILL);
                           paint.setColor(Color.WHITE);
                           paint.setTextAlign(Paint.Align.CENTER);
                           paint.setTextSize(step * 0.55f);
+                          paint.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
                           canvas.drawText("✓", x, y + step * 0.18f, paint);
                       }
                   }
@@ -1077,9 +1044,8 @@ jobs:
                   if (bubble != null && bubble.isAttachedToWindow()) {
                       manager.removeView(bubble);
                   }
-                  if (solutionView != null && solutionView.isAttachedToWindow()) {
-                      manager.removeView(solutionView);
-                  }
+                  hideSolution();
+
                   if (cat != null && cat.isAttachedToWindow()) {
                       manager.removeView(cat);
                   }
