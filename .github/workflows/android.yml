@@ -64,8 +64,8 @@ jobs:
                   applicationId 'com.meowdoku.helper'
                   minSdk 26
                   targetSdk 35
-                  versionCode 7
-                  versionName '0.8'
+                  versionCode 8
+                  versionName '0.9'
               }
           }
           EOF
@@ -243,31 +243,29 @@ jobs:
                   public float leftFraction;
                   public float topFraction;
                   public float sideFraction;
+                  public double quality;
               }
 
-              private static class Cluster {
+              private static class Sample {
                   double r, g, b;
-                  int count;
 
-                  Cluster(int color) {
+                  Sample(int color) {
                       r = Color.red(color);
                       g = Color.green(color);
                       b = Color.blue(color);
-                      count = 1;
                   }
 
-                  void add(int color) {
-                      count++;
-                      r += (Color.red(color) - r) / count;
-                      g += (Color.green(color) - g) / count;
-                      b += (Color.blue(color) - b) / count;
-                  }
-
-                  double distance(int color) {
-                      double dr = r - Color.red(color);
-                      double dg = g - Color.green(color);
-                      double db = b - Color.blue(color);
+                  double distance(Sample other) {
+                      double dr = r - other.r;
+                      double dg = g - other.g;
+                      double db = b - other.b;
                       return Math.sqrt(dr * dr + dg * dg + db * db);
+                  }
+
+                  void moveToward(Sample other, double amount) {
+                      r += (other.r - r) * amount;
+                      g += (other.g - g) * amount;
+                      b += (other.b - b) * amount;
                   }
               }
 
@@ -275,29 +273,31 @@ jobs:
                   int width = bitmap.getWidth();
                   int height = bitmap.getHeight();
 
-                  // The board is approximately square and fills most of the width.
-                  double left = width * 0.03;
-                  double side = width * 0.94;
-
                   Result best = null;
 
-                  // Search vertically instead of assuming one fixed board position.
-                  int firstTop = (int)(height * 0.16);
-                  int lastTop = (int)(height * 0.40);
-                  int coarseStep = Math.max(3, (int)(side / 100));
+                  // Try several plausible board widths and horizontal positions.
+                  double[] widthFractions = {0.92, 0.94, 0.96, 0.98};
 
                   for (int n : new int[]{8, 9, 10}) {
-                      for (int top = firstTop; top <= lastTop; top += coarseStep) {
-                          Result candidate = testPosition(
-                              bitmap, n, left, top, side);
+                      for (double widthFraction : widthFractions) {
+                          double side = width * widthFraction;
+                          double left = (width - side) / 2.0;
 
-                          if (candidate != null && candidate.solution != null) {
-                              best = candidate;
-                              break;
+                          int firstTop = (int)(height * 0.18);
+                          int lastTop = (int)(height * 0.44);
+                          int step = Math.max(3, (int)(side / 110));
+
+                          for (int top = firstTop; top <= lastTop; top += step) {
+                              Result candidate =
+                                  testPosition(bitmap, n, left, top, side);
+
+                              if (candidate == null) continue;
+
+                              if (best == null || candidate.quality < best.quality) {
+                                  best = candidate;
+                              }
                           }
                       }
-
-                      if (best != null) break;
                   }
 
                   if (best == null) {
@@ -317,42 +317,77 @@ jobs:
               private static Result testPosition(
                   Bitmap bitmap, int n, double left, double top, double side) {
 
-                  if (top < 0 || top + side > bitmap.getHeight()) return null;
+                  if (left < 0 || top < 0 ||
+                      left + side > bitmap.getWidth() ||
+                      top + side > bitmap.getHeight()) return null;
 
-                  int[] regions = new int[n * n];
-                  ArrayList<Cluster> clusters = new ArrayList<>();
-                  double step = side / n;
+                  int[] colors = new int[n * n];
+                  Sample[] samples = new Sample[n * n];
+                  double cell = side / n;
 
                   for (int row = 0; row < n; row++) {
                       for (int col = 0; col < n; col++) {
-                          double cx = left + (col + 0.5) * step;
-                          double cy = top + (row + 0.5) * step;
+                          double cx = left + (col + 0.5) * cell;
+                          double cy = top + (row + 0.5) * cell;
+                          int index = row * n + col;
 
-                          int color = sampleCell(bitmap, cx, cy, step);
-                          int region = -1;
-                          double closest = Double.MAX_VALUE;
-
-                          for (int k = 0; k < clusters.size(); k++) {
-                              double distance = clusters.get(k).distance(color);
-                              if (distance < closest) {
-                                  closest = distance;
-                                  region = k;
-                              }
-                          }
-
-                          if (region == -1 || closest > 48) {
-                              if (clusters.size() >= n) return null;
-                              region = clusters.size();
-                              clusters.add(new Cluster(color));
-                          } else {
-                              clusters.get(region).add(color);
-                          }
-
-                          regions[row * n + col] = region;
+                          colors[index] = sampleCell(bitmap, cx, cy, cell);
+                          samples[index] = new Sample(colors[index]);
                       }
                   }
 
-                  if (clusters.size() != n) return null;
+                  // Cluster all cells together into exactly n colour groups.
+                  Sample[] centers = initializeCenters(samples, n);
+                  if (centers == null) return null;
+
+                  int[] regions = new int[n * n];
+
+                  for (int iteration = 0; iteration < 35; iteration++) {
+                      int[] counts = new int[n];
+                      double[] sumsR = new double[n];
+                      double[] sumsG = new double[n];
+                      double[] sumsB = new double[n];
+
+                      for (int i = 0; i < samples.length; i++) {
+                          int nearest = nearestCenter(samples[i], centers);
+                          regions[i] = nearest;
+                          counts[nearest]++;
+                          sumsR[nearest] += samples[i].r;
+                          sumsG[nearest] += samples[i].g;
+                          sumsB[nearest] += samples[i].b;
+                      }
+
+                      for (int k = 0; k < n; k++) {
+                          if (counts[k] == 0) return null;
+
+                          centers[k].r = sumsR[k] / counts[k];
+                          centers[k].g = sumsG[k] / counts[k];
+                          centers[k].b = sumsB[k] / counts[k];
+                      }
+                  }
+
+                  // Reassign after the final centre update and measure colour error.
+                  double totalError = 0;
+
+                  for (int i = 0; i < samples.length; i++) {
+                      int nearest = nearestCenter(samples[i], centers);
+                      regions[i] = nearest;
+                      totalError += samples[i].distance(centers[nearest]);
+                  }
+
+                  double averageError = totalError / samples.length;
+
+                  // Reject poor fits rather than merging distinct tile colours.
+                  if (averageError > 22.0) return null;
+
+                  for (int a = 0; a < n; a++) {
+                      for (int b = a + 1; b < n; b++) {
+                          if (centers[a].distance(centers[b]) < 24.0) {
+                              return null;
+                          }
+                      }
+                  }
+
                   if (!allRegionsConnected(n, regions)) return null;
 
                   int[] solution = solve(n, regions);
@@ -365,19 +400,73 @@ jobs:
                   result.leftFraction = (float)(left / bitmap.getWidth());
                   result.topFraction = (float)(top / bitmap.getHeight());
                   result.sideFraction = (float)(side / bitmap.getWidth());
+                  result.quality = averageError;
                   result.message = "Solved! " + n + " by " + n + " board.";
+
                   return result;
+              }
+
+              private static Sample[] initializeCenters(Sample[] samples, int n) {
+                  Sample[] centers = new Sample[n];
+                  centers[0] = new Sample(Color.rgb(
+                      (int)samples[0].r,
+                      (int)samples[0].g,
+                      (int)samples[0].b));
+
+                  for (int k = 1; k < n; k++) {
+                      double farthest = -1;
+                      int farthestIndex = -1;
+
+                      for (int i = 0; i < samples.length; i++) {
+                          double nearest = Double.MAX_VALUE;
+
+                          for (int j = 0; j < k; j++) {
+                              nearest = Math.min(
+                                  nearest, samples[i].distance(centers[j]));
+                          }
+
+                          if (nearest > farthest) {
+                              farthest = nearest;
+                              farthestIndex = i;
+                          }
+                      }
+
+                      if (farthestIndex < 0) return null;
+
+                      Sample chosen = samples[farthestIndex];
+                      centers[k] = new Sample(Color.rgb(
+                          (int)chosen.r, (int)chosen.g, (int)chosen.b));
+                  }
+
+                  return centers;
+              }
+
+              private static int nearestCenter(Sample sample, Sample[] centers) {
+                  int nearest = 0;
+                  double distance = Double.MAX_VALUE;
+
+                  for (int i = 0; i < centers.length; i++) {
+                      double d = sample.distance(centers[i]);
+                      if (d < distance) {
+                          distance = d;
+                          nearest = i;
+                      }
+                  }
+
+                  return nearest;
               }
 
               private static int sampleCell(
                   Bitmap bitmap, double cx, double cy, double step) {
 
-                  int totalR = 0, totalG = 0, totalB = 0;
+                  int totalR = 0;
+                  int totalG = 0;
+                  int totalB = 0;
                   int count = 0;
 
-                  // Sample four points away from the central symbol and tile borders.
-                  for (double dx : new double[]{-0.30, 0.30}) {
-                      for (double dy : new double[]{-0.30, 0.30}) {
+                  // Four samples avoid the central accessibility symbols.
+                  for (double dx : new double[]{-0.28, 0.28}) {
+                      for (double dy : new double[]{-0.28, 0.28}) {
                           int x = Math.max(0, Math.min(bitmap.getWidth() - 1,
                               (int)(cx + dx * step)));
                           int y = Math.max(0, Math.min(bitmap.getHeight() - 1,
@@ -417,6 +506,7 @@ jobs:
                       while (!queue.isEmpty()) {
                           int index = queue.remove();
                           reached++;
+
                           int row = index / n;
                           int col = index % n;
 
@@ -438,6 +528,7 @@ jobs:
 
                       if (reached != total) return false;
                   }
+
                   return true;
               }
 
@@ -446,12 +537,12 @@ jobs:
                   boolean[] columns = new boolean[n];
                   boolean[] usedRegions = new boolean[n];
 
-                  return search(0, n, regions, solution, columns, usedRegions)
+                  return search(n, 0, regions, solution, columns, usedRegions)
                       ? solution : null;
               }
 
               private static boolean search(
-                  int row, int n, int[] regions, int[] solution,
+                  int n, int row, int[] regions, int[] solution,
                   boolean[] columns, boolean[] usedRegions) {
 
                   if (row == n) return true;
@@ -459,7 +550,7 @@ jobs:
                   for (int col = 0; col < n; col++) {
                       if (columns[col]) continue;
 
-                      // One cat per row, column and region; no diagonal touching.
+                      // Cats may not touch, including diagonally.
                       if (row > 0 &&
                           Math.abs(col - solution[row - 1]) <= 1) continue;
 
@@ -470,7 +561,7 @@ jobs:
                       columns[col] = true;
                       usedRegions[region] = true;
 
-                      if (search(row + 1, n, regions, solution,
+                      if (search(n, row + 1, regions, solution,
                           columns, usedRegions)) return true;
 
                       columns[col] = false;
@@ -519,6 +610,7 @@ jobs:
               public void onCreate() {
                   super.onCreate();
                   handler = new Handler(Looper.getMainLooper());
+
                   if (Build.VERSION.SDK_INT >= 26) {
                       NotificationChannel channel = new NotificationChannel(
                           "meow_capture", "Meowdoku screen scan",
@@ -676,10 +768,12 @@ jobs:
                       display.release();
                       display = null;
                   }
+
                   if (reader != null) {
                       reader.close();
                       reader = null;
                   }
+
                   if (projection != null) {
                       MediaProjection old = projection;
                       projection = null;
