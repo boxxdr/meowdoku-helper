@@ -64,8 +64,8 @@ jobs:
                   applicationId 'com.meowdoku.helper'
                   minSdk 26
                   targetSdk 35
-                  versionCode 5
-                  versionName '0.6'
+                  versionCode 6
+                  versionName '0.7'
               }
           }
           EOF
@@ -289,7 +289,8 @@ jobs:
                   int bestSize = 0;
                   int[] bestRegions = null;
 
-                  for (int n : new int[]{8, 10}) {
+                  // Support all three puzzle sizes.
+                  for (int n : new int[]{8, 9, 10}) {
                       int[] regions = new int[n * n];
                       ArrayList<Cluster> clusters = new ArrayList<>();
 
@@ -302,7 +303,6 @@ jobs:
                               int region = -1;
 
                               for (int k = 0; k < clusters.size(); k++) {
-                                  // Tighter colour matching to separate similar regions.
                                   if (clusters.get(k).distance(color) < 30) {
                                       region = k;
                                       clusters.get(k).add(color);
@@ -917,7 +917,12 @@ jobs:
 
                       float side = getWidth() * 0.94f;
                       float left = getWidth() * 0.03f;
-                      float top = getHeight() * 0.332f;
+
+                      // Lift markers slightly to compensate for overlay inset.
+                      float correction =
+                          7f * getResources().getDisplayMetrics().density;
+                      float top = getHeight() * 0.332f - correction;
+
                       float step = side / n;
 
                       for (int row = 0; row < n; row++) {
