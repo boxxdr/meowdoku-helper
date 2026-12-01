@@ -13,6 +13,8 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Java
         uses: actions/setup-java@v4
@@ -23,272 +25,90 @@ jobs:
       - name: Install Android SDK
         uses: android-actions/setup-android@v4
 
-      - name: Restore project and apply improvements
+      - name: Retrieve the known-good Android project code
         run: |
-          git show 4f48a6113a72c50d67b4d93ef0a29e1ec3f6e205:.github/workflows/android.yml > /tmp/previous-workflow.yml
+          set -euo pipefail
 
-          python3 - <<'PYTHON'
-          import re
-          import zipfile
+          git show 591ab2efcf1a61cd9f8458bfe8948a1668702790:.github/workflows/android.yml > /tmp/known-good.yml
+
+          python3 - <<'PY'
           from pathlib import Path
 
-          # Recreate the Android project from the previous working workflow.
-          lines = Path("/tmp/previous-workflow.yml").read_text().splitlines()
-          created = []
+          lines = Path("/tmp/known-good.yml").read_text().splitlines()
 
-          i = 0
-          while i < len(lines):
-              match = re.match(r"^          cat > (.+?) <<'EOF'$", lines[i])
-              if not match:
-                  i += 1
-                  continue
+          step = next(
+              i for i, line in enumerate(lines)
+              if line.strip() == "- name: Create Android project"
+          )
 
-              path = Path(match.group(1))
-              i += 1
-              body = []
+          run_line = next(
+              i for i in range(step + 1, len(lines))
+              if lines[i].strip() == "run: |"
+          )
 
-              while i < len(lines) and lines[i] != "          EOF":
-                  line = lines[i]
-                  body.append(line[10:] if line.startswith("          ") else line)
-                  i += 1
+          content = lines[run_line + 1:]
+          first = next(line for line in content if line.strip())
+          indent = len(first) - len(first.lstrip(" "))
 
-              if i >= len(lines):
-                  raise SystemExit("Could not find the end of a project file.")
+          script = []
+          for line in content:
+              if line.strip():
+                  current_indent = len(line) - len(line.lstrip(" "))
+                  if current_indent < indent:
+                      break
+                  script.append(line[indent:])
+              else:
+                  script.append("")
 
-              path.parent.mkdir(parents=True, exist_ok=True)
-              path.write_text("\n".join(body) + "\n")
-              created.append(str(path))
-              i += 1
+          if not script:
+              raise SystemExit("Could not extract the original Android project script.")
 
-          if "app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java" not in created:
-              raise SystemExit("Could not restore the puzzle analyzer.")
-          
-          print("Restored", len(created), "project files.")
+          Path("/tmp/create-project.sh").write_text("\n".join(script) + "\n")
+          print("Recovered the original Android project-generation script.")
+          PY
 
-          # Increase the app version so Android installs this as an update.
+          bash -e -o pipefail /tmp/create-project.sh
+
+      - name: Update app version and install cat icon
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          from pathlib import Path
+
           gradle = Path("app/build.gradle")
           text = gradle.read_text()
-          text = re.sub(r"versionCode\s+\d+", "versionCode 10", text)
-          text = re.sub(r"versionName\s+'[^']+'", "versionName '0.11'", text)
+
+          if text.count("versionCode 9") != 1:
+              raise SystemExit("Expected versionCode 9 was not found exactly once.")
+          if text.count("versionName '0.10'") != 1:
+              raise SystemExit("Expected versionName 0.10 was not found exactly once.")
+
+          text = text.replace("versionCode 9", "versionCode 10", 1)
+          text = text.replace("versionName '0.10'", "versionName '0.11'", 1)
           gradle.write_text(text)
 
-          # Add the uploaded app icon to Android's mipmap resources.
-          archive = Path("meowdoku-icon-assets.zip")
-          if not archive.exists():
-              raise SystemExit("The icon ZIP is missing from the repository root.")
-
-          res = Path("app/src/main/res")
-          res.mkdir(parents=True, exist_ok=True)
-
-          with zipfile.ZipFile(archive) as z:
-              names = [n for n in z.namelist() if not n.endswith("/")]
-              copied = 0
-
-              # Preserve Android Studio mipmap and drawable resource folders.
-              for name in names:
-                  parts = name.replace("\\", "/").split("/")
-                  folder_index = next(
-                      (j for j, part in enumerate(parts)
-                       if part.startswith("mipmap-") or part.startswith("drawable")),
-                      None
-                  )
-                  if folder_index is not None:
-                      target = res.joinpath(*parts[folder_index:])
-                      target.parent.mkdir(parents=True, exist_ok=True)
-                      target.write_bytes(z.read(name))
-                      copied += 1
-
-              # If the ZIP contains a single standalone PNG, use it at all densities.
-              launcher = res / "mipmap-mdpi" / "ic_launcher.png"
-              if not launcher.exists():
-                  pngs = [
-                      n for n in names
-                      if n.lower().endswith(".png")
-                      and "__macosx" not in n.lower()
-                  ]
-                  if not pngs:
-                      raise SystemExit(
-                          "No PNG icon was found in the icon ZIP. "
-                          "Please check the contents of the ZIP."
-                      )
-
-                  preferred = [
-                      n for n in pngs
-                      if "icon" in Path(n).name.lower()
-                      or "launcher" in Path(n).name.lower()
-                  ]
-                  chosen = max(
-                      preferred or pngs,
-                      key=lambda n: len(z.read(n))
-                  )
-                  data = z.read(chosen)
-
-                  for density in (
-                      "mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi"
-                  ):
-                      folder = res / ("mipmap-" + density)
-                      folder.mkdir(parents=True, exist_ok=True)
-                      (folder / "ic_launcher.png").write_bytes(data)
-
-                  copied += 5
-
-          # Use the new launcher icon.
           manifest = Path("app/src/main/AndroidManifest.xml")
           text = manifest.read_text()
-          old = 'android:label="Meowdoku Helper">'
-          new = (
-              'android:label="Meowdoku Helper"\n'
-              '                  android:icon="@mipmap/ic_launcher"\n'
-              '                  android:roundIcon="@mipmap/ic_launcher">'
-          )
-          if old not in text:
-              raise SystemExit("Could not find the application label in the manifest.")
-          manifest.write_text(text.replace(old, new, 1))
 
-          print("Integrated", copied, "icon resource files.")
+          if 'android:icon="@mipmap/ic_launcher"' not in text:
+              text = text.replace(
+                  "<application",
+                  '<application\n        android:icon="@mipmap/ic_launcher"',
+                  1
+              )
+          manifest.write_text(text)
+          PY
 
-          # Improve recognition of a cat already placed by the game.
-          analyzer = Path(
-              "app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java"
-          )
-          text = analyzer.read_text()
+          test -f meowdoku-icon-assets.zip
+          unzip -t meowdoku-icon-assets.zip
+          unzip -o meowdoku-icon-assets.zip -d .
 
-          old_call = "int[] solution = solve(n, regions);"
-          new_call = """int[] fixedCats = detectExistingCats(bitmap, n, left, top, cell);
-                  if (fixedCats == null) return null;
-
-                  int[] solution = solve(n, regions, fixedCats);"""
-
-          if old_call not in text:
-              raise SystemExit("Could not find the solver call.")
-          text = text.replace(old_call, new_call, 1)
-
-          anchor = "              private static int[] solve(int n, int[] regions) {"
-          detection = r'''
-              private static int[] detectExistingCats(
-                  Bitmap bitmap, int n, double left, double top, double cell) {
-
-                  int[] fixed = new int[n];
-                  java.util.Arrays.fill(fixed, -1);
-                  int found = 0;
-
-                  for (int row = 0; row < n; row++) {
-                      for (int col = 0; col < n; col++) {
-                          double cx = left + (col + 0.5) * cell;
-                          double cy = top + (row + 0.5) * cell;
-
-                          int dark = 0;
-                          int pale = 0;
-                          int pink = 0;
-
-                          int x0 = Math.max(0, (int)(cx - cell * 0.23));
-                          int x1 = Math.min(bitmap.getWidth() - 1,
-                              (int)(cx + cell * 0.23));
-                          int y0 = Math.max(0, (int)(cy - cell * 0.23));
-                          int y1 = Math.min(bitmap.getHeight() - 1,
-                              (int)(cy + cell * 0.23));
-
-                          for (int y = y0; y <= y1; y += 2) {
-                              for (int x = x0; x <= x1; x += 2) {
-                                  int color = bitmap.getPixel(x, y);
-                                  int r = Color.red(color);
-                                  int g = Color.green(color);
-                                  int b = Color.blue(color);
-
-                                  if (r < 75 && g < 75 && b < 90) dark++;
-                                  if (r > 210 && g > 210 && b > 210) pale++;
-                                  if (r > 145 && b > 120 && g < 175) pink++;
-                              }
-                          }
-
-                          // A pre-placed cat has dark outlines, a pale face
-                          // and small pink details. Ordinary tile symbols
-                          // should not satisfy all three tests.
-                          if (dark >= 6 && pale >= 8 && pink >= 1) {
-                              if (fixed[row] != -1 || found > 0) return null;
-                              fixed[row] = col;
-                              found++;
-                          }
-                      }
-                  }
-
-                  return fixed;
-              }
-
-          '''
-
-          if anchor not in text:
-              raise SystemExit("Could not find the solver insertion point.")
-          text = text.replace(anchor, detection + anchor, 1)
-
-          # Constrain the row containing the game's already-placed cat.
-          start = text.index("              private static int[] solve(int n, int[] regions) {")
-          end = text.index("              }\n          }\n          EOF", start) + len("              }\n")
-          replacement = r'''              private static int[] solve(
-                  int n, int[] regions, int[] fixedCats) {
-
-                  int[] solution = new int[n];
-                  boolean[] columns = new boolean[n];
-                  boolean[] usedRegions = new boolean[n];
-                  int[] nodes = {0};
-
-                  return search(n, 0, regions, solution,
-                      columns, usedRegions, fixedCats, nodes) ? solution : null;
-              }
-
-              private static boolean search(
-                  int n, int row, int[] regions, int[] solution,
-                  boolean[] columns, boolean[] usedRegions,
-                  int[] fixedCats, int[] nodes) {
-
-                  if (row == n) return true;
-                  if (++nodes[0] > 25000000) return false;
-
-                  int firstCol = fixedCats[row] >= 0 ? fixedCats[row] : 0;
-                  int lastCol = fixedCats[row] >= 0 ? fixedCats[row] : n - 1;
-
-                  for (int col = firstCol; col <= lastCol; col++) {
-                      if (col < 0 || col >= n || columns[col]) continue;
-
-                      // Cats cannot touch, including diagonally.
-                      if (row > 0 &&
-                          Math.abs(col - solution[row - 1]) <= 1) continue;
-
-                      int region = regions[row * n + col];
-                      if (usedRegions[region]) continue;
-
-                      solution[row] = col;
-                      columns[col] = true;
-                      usedRegions[region] = true;
-
-                      if (search(n, row + 1, regions, solution,
-                          columns, usedRegions, fixedCats, nodes)) return true;
-
-                      columns[col] = false;
-                      usedRegions[region] = false;
-                  }
-                  return false;
-              }
-          '''
-          text = text[:start] + replacement + text[end:]
-          analyzer.write_text(text)
-
-          # Raise the markers slightly so they sit nearer the centre of each tile.
-          overlay = Path(
-              "app/src/main/java/com/meowdoku/helper/CatOverlayService.java"
-          )
-          text = overlay.read_text()
-          old_y = "float y = top + (row + 0.5f) * step;"
-          new_y = "float y = top + (row + 0.38f) * step;"
-          if old_y not in text:
-              raise SystemExit("Could not find the overlay alignment line.")
-          overlay.write_text(text.replace(old_y, new_y, 1))
-
-          print("Applied cat recognition, solver and alignment improvements.")
-          PYTHON
+          test -f app/src/main/res/mipmap-mdpi/ic_launcher.png
 
       - name: Build APK
         run: |
+          set -euo pipefail
           sdkmanager "platforms;android-35" "build-tools;35.0.0"
           gradle wrapper --gradle-version 8.9
           ./gradlew assembleDebug
