@@ -65,7 +65,7 @@ jobs:
                   minSdk 26
                   targetSdk 28
                   versionCode 1
-                  versionName '0.1'
+                  versionName '0.2'
               }
           }
           EOF
@@ -104,6 +104,8 @@ jobs:
           import android.widget.TextView;
 
           public class MainActivity extends Activity {
+              private TextView info;
+
               @Override
               public void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
@@ -117,16 +119,16 @@ jobs:
                   title.setTextSize(26);
                   layout.addView(title);
 
-                  TextView info = new TextView(this);
-                  info.setText("Your floating cat button will appear over your game. First, allow it to display over other apps.");
+                  info = new TextView(this);
+                  info.setText("Start the floating cat when you want to use Meowdoku Helper.");
                   info.setTextSize(17);
                   layout.addView(info);
 
-                  Button button = new Button(this);
-                  button.setText("Enable floating cat");
-                  layout.addView(button);
+                  Button startButton = new Button(this);
+                  startButton.setText("Enable floating cat");
+                  layout.addView(startButton);
 
-                  button.setOnClickListener(v -> {
+                  startButton.setOnClickListener(v -> {
                       if (!Settings.canDrawOverlays(this)) {
                           Intent intent = new Intent(
                               Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
@@ -135,11 +137,28 @@ jobs:
                           startActivity(intent);
                       } else {
                           startService(new Intent(this, CatOverlayService.class));
-                          info.setText("Your cat button is ready! 🐱");
+                          info.setText("Your floating cat is ready! 🐱");
                       }
                   });
 
+                  Button stopButton = new Button(this);
+                  stopButton.setText("Stop floating cat");
+                  layout.addView(stopButton);
+
+                  stopButton.setOnClickListener(v -> {
+                      stopService(new Intent(this, CatOverlayService.class));
+                      info.setText("The floating cat has been stopped.");
+                  });
+
                   setContentView(layout);
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  if (info != null && Settings.canDrawOverlays(this)) {
+                      info.setText("Ready. Start or stop your floating cat below.");
+                  }
               }
           }
           EOF
@@ -204,7 +223,9 @@ jobs:
                                   manager.updateViewLayout(cat, params);
                                   return true;
                               case MotionEvent.ACTION_UP:
-                                  if (Math.abs(event.getRawX() - touchX) < 30 && Math.abs(event.getRawY() - touchY) < 30 && System.currentTimeMillis() - downTime < 1500) {
+                                  if (Math.abs(event.getRawX() - touchX) < 30
+                                      && Math.abs(event.getRawY() - touchY) < 30
+                                      && System.currentTimeMillis() - downTime < 1500) {
                                       Toast.makeText(CatOverlayService.this,
                                           "Meowdoku scanner is coming in a later update!",
                                           Toast.LENGTH_SHORT).show();
@@ -214,12 +235,15 @@ jobs:
                           return true;
                       }
                   });
+
                   manager.addView(cat, params);
               }
 
               @Override
               public void onDestroy() {
-                  if (cat != null) manager.removeView(cat);
+                  if (cat != null && cat.isAttachedToWindow()) {
+                      manager.removeView(cat);
+                  }
                   super.onDestroy();
               }
 
