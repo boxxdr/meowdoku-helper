@@ -64,8 +64,8 @@ jobs:
                   applicationId 'com.meowdoku.helper'
                   minSdk 26
                   targetSdk 35
-                  versionCode 4
-                  versionName '0.5'
+                  versionCode 5
+                  versionName '0.6'
               }
           }
           EOF
@@ -119,11 +119,9 @@ jobs:
           import android.widget.TextView;
 
           public class MainActivity extends Activity {
-              private TextView info;
-
               @Override
-              public void onCreate(Bundle savedInstanceState) {
-                  super.onCreate(savedInstanceState);
+              public void onCreate(Bundle state) {
+                  super.onCreate(state);
 
                   LinearLayout layout = new LinearLayout(this);
                   layout.setOrientation(LinearLayout.VERTICAL);
@@ -134,9 +132,9 @@ jobs:
                   title.setTextSize(26);
                   layout.addView(title);
 
-                  info = new TextView(this);
+                  TextView info = new TextView(this);
                   info.setTextSize(17);
-                  info.setText("Enable the floating cat, open Meowdoku, and tap the cat to solve a puzzle.");
+                  info.setText("Enable the floating cat, open Meowdoku, and tap the cat to scan.");
                   layout.addView(info);
 
                   Button start = new Button(this);
@@ -156,10 +154,10 @@ jobs:
                   });
 
                   Button hide = new Button(this);
-                  hide.setText("Hide solution");
+                  hide.setText("Hide / show solution");
                   layout.addView(hide);
-                  hide.setOnClickListener(v ->
-                      sendCommand("com.meowdoku.helper.TOGGLE_SOLUTION"));
+                  hide.setOnClickListener(v -> sendCommand(
+                      "com.meowdoku.helper.TOGGLE_SOLUTION"));
 
                   Button stop = new Button(this);
                   stop.setText("Stop floating cat");
@@ -220,17 +218,13 @@ jobs:
 
                       moveTaskToBack(true);
                   } else {
-                      sendStatus("Screen capture cancelled.");
+                      Intent status = new Intent("com.meowdoku.helper.CAPTURE_STATUS");
+                      status.setPackage(getPackageName());
+                      status.putExtra("message", "Screen capture cancelled.");
+                      sendBroadcast(status);
                   }
 
                   finish();
-              }
-
-              private void sendStatus(String message) {
-                  Intent status = new Intent("com.meowdoku.helper.CAPTURE_STATUS");
-                  status.setPackage(getPackageName());
-                  status.putExtra("message", message);
-                  sendBroadcast(status);
               }
           }
           EOF
@@ -240,7 +234,6 @@ jobs:
 
           import android.graphics.Bitmap;
           import android.graphics.Color;
-
           import java.util.ArrayList;
 
           public class BoardAnalyzer {
@@ -283,19 +276,18 @@ jobs:
                   int width = bitmap.getWidth();
                   int height = bitmap.getHeight();
 
-                  // Board position estimated from the supplied game screenshots.
+                  // Board position calibrated from the supplied screenshots.
                   double left = width * 0.03;
                   double top = height * 0.332;
                   double side = width * 0.94;
 
                   if (top + side > height) {
-                      result.message = "Screen dimensions do not match the expected board layout.";
+                      result.message = "Screen layout does not match the expected board position.";
                       return result;
                   }
 
                   int bestSize = 0;
                   int[] bestRegions = null;
-                  int bestScore = Integer.MAX_VALUE;
 
                   for (int n : new int[]{8, 10}) {
                       int[] regions = new int[n * n];
@@ -305,11 +297,13 @@ jobs:
                           for (int col = 0; col < n; col++) {
                               double cx = left + (col + 0.5) * side / n;
                               double cy = top + (row + 0.5) * side / n;
-                              int color = sampleCell(bitmap, cx, cy, side / n);
 
+                              int color = sampleCell(bitmap, cx, cy, side / n);
                               int region = -1;
+
                               for (int k = 0; k < clusters.size(); k++) {
-                                  if (clusters.get(k).distance(color) < 55) {
+                                  // Tighter colour matching to separate similar regions.
+                                  if (clusters.get(k).distance(color) < 30) {
                                       region = k;
                                       clusters.get(k).add(color);
                                       break;
@@ -325,36 +319,36 @@ jobs:
                           }
                       }
 
-                      int score = Math.abs(clusters.size() - n) * 100;
-
-                      if (clusters.size() == n && score < bestScore) {
-                          bestScore = score;
+                      if (clusters.size() == n) {
                           bestSize = n;
                           bestRegions = regions;
+                          break;
                       }
                   }
 
                   if (bestSize == 0) {
-                      result.message = "I couldn't confidently identify the grid colours. Please try another scan with the whole board visible.";
+                      result.message =
+                          "I couldn't confidently identify the grid colours. Please try again with the whole board visible.";
                       return result;
                   }
 
                   result.size = bestSize;
                   result.regions = bestRegions;
+                  result.solution = solve(bestSize, bestRegions);
 
-                  int[] solution = solve(bestSize, bestRegions);
-
-                  if (solution == null) {
-                      result.message = "The board was detected, but no valid solution was found. The colour reading may need adjustment.";
-                      return result;
+                  if (result.solution == null) {
+                      result.message =
+                          "The board was detected, but no valid solution was found. Colour recognition may need adjustment.";
+                  } else {
+                      result.message = "Solved! " + bestSize + " by " + bestSize + " board.";
                   }
 
-                  result.solution = solution;
-                  result.message = "Solved! " + bestSize + " by " + bestSize + " board.";
                   return result;
               }
 
-              private static int sampleCell(Bitmap bitmap, double cx, double cy, double step) {
+              private static int sampleCell(
+                  Bitmap bitmap, double cx, double cy, double step) {
+
                   int totalR = 0, totalG = 0, totalB = 0;
                   int count = 0;
 
@@ -381,10 +375,8 @@ jobs:
                   boolean[] usedColumns = new boolean[n];
                   boolean[] usedRegions = new boolean[n];
 
-                  if (search(0, n, regions, solution, usedColumns, usedRegions)) {
-                      return solution;
-                  }
-                  return null;
+                  return search(0, n, regions, solution, usedColumns, usedRegions)
+                      ? solution : null;
               }
 
               private static boolean search(
@@ -396,11 +388,14 @@ jobs:
                   for (int col = 0; col < n; col++) {
                       if (usedColumns[col]) continue;
 
-                      if (row > 0 && Math.abs(col - solution[row - 1]) <= 1) {
+                      // Cats cannot touch, including diagonally.
+                      if (row > 0 &&
+                          Math.abs(col - solution[row - 1]) <= 1) {
                           continue;
                       }
 
                       int region = regions[row * n + col];
+
                       if (region < 0 || region >= n || usedRegions[region]) {
                           continue;
                       }
@@ -446,7 +441,6 @@ jobs:
           import android.os.Looper;
           import android.util.DisplayMetrics;
           import android.view.WindowManager;
-
           import java.nio.ByteBuffer;
 
           public class ScreenCaptureService extends Service {
@@ -466,11 +460,12 @@ jobs:
 
               @Override
               public int onStartCommand(Intent intent, int flags, int id) {
-                  Notification notification = new Notification.Builder(this, "meow_capture")
-                      .setContentTitle("Meowdoku Helper")
-                      .setContentText("Preparing one-time puzzle scan...")
-                      .setSmallIcon(android.R.drawable.ic_menu_camera)
-                      .build();
+                  Notification notification =
+                      new Notification.Builder(this, "meow_capture")
+                          .setContentTitle("Meowdoku Helper")
+                          .setContentText("Preparing one-time puzzle scan...")
+                          .setSmallIcon(android.R.drawable.ic_menu_camera)
+                          .build();
 
                   if (Build.VERSION.SDK_INT >= 29) {
                       startForeground(1, notification,
@@ -505,7 +500,6 @@ jobs:
                           }
                       }, handler);
 
-                      // Wait for the permission activity to leave the screen.
                       handler.postDelayed(this::beginCapture, 1400);
 
                   } catch (Exception e) {
@@ -526,7 +520,9 @@ jobs:
                   if (finished || projection == null) return;
 
                   try {
-                      WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+                      WindowManager wm =
+                          (WindowManager) getSystemService(WINDOW_SERVICE);
+
                       DisplayMetrics metrics = new DisplayMetrics();
                       wm.getDefaultDisplay().getRealMetrics(metrics);
 
@@ -589,13 +585,16 @@ jobs:
 
                       padded.recycle();
 
-                      BoardAnalyzer.Result result = BoardAnalyzer.analyze(screenshot);
+                      BoardAnalyzer.Result result =
+                          BoardAnalyzer.analyze(screenshot);
+
                       screenshot.recycle();
 
                       if (result.solution == null) {
                           finish(result.message);
                       } else {
-                          Intent solution = new Intent("com.meowdoku.helper.SOLUTION");
+                          Intent solution =
+                              new Intent("com.meowdoku.helper.SOLUTION");
                           solution.setPackage(getPackageName());
                           solution.putExtra("size", result.size);
                           solution.putExtra("columns", result.solution);
@@ -614,7 +613,8 @@ jobs:
                   if (finished) return;
                   finished = true;
 
-                  Intent status = new Intent("com.meowdoku.helper.CAPTURE_STATUS");
+                  Intent status =
+                      new Intent("com.meowdoku.helper.CAPTURE_STATUS");
                   status.setPackage(getPackageName());
                   status.putExtra("message", message);
                   sendBroadcast(status);
@@ -647,7 +647,8 @@ jobs:
                           NotificationManager.IMPORTANCE_LOW);
 
                       ((NotificationManager)getSystemService(
-                          Context.NOTIFICATION_SERVICE)).createNotificationChannel(channel);
+                          Context.NOTIFICATION_SERVICE))
+                          .createNotificationChannel(channel);
                   }
               }
 
@@ -713,11 +714,7 @@ jobs:
                           int[] columns = intent.getIntArrayExtra("columns");
                           if (n > 0 && columns != null) showSolution(n, columns);
                       } else if ("com.meowdoku.helper.TOGGLE_SOLUTION".equals(action)) {
-                          if (solutionView != null) {
-                              solutionView.setVisibility(
-                                  solutionView.getVisibility() == View.VISIBLE
-                                      ? View.GONE : View.VISIBLE);
-                          }
+                          toggleSolution();
                       }
                   }
               };
@@ -777,8 +774,10 @@ jobs:
                                   return true;
 
                               case MotionEvent.ACTION_MOVE:
-                                  catParams.x = startX + (int)(event.getRawX() - touchX);
-                                  catParams.y = startY + (int)(event.getRawY() - touchY);
+                                  catParams.x = startX +
+                                      (int)(event.getRawX() - touchX);
+                                  catParams.y = startY +
+                                      (int)(event.getRawY() - touchY);
                                   manager.updateViewLayout(cat, catParams);
                                   positionBubble();
                                   return true;
@@ -788,7 +787,8 @@ jobs:
                                   float dy = Math.abs(event.getRawY() - touchY);
 
                                   if (dx < 25 && dy < 25) {
-                                      long held = System.currentTimeMillis() - downTime;
+                                      long held =
+                                          System.currentTimeMillis() - downTime;
 
                                       if (held >= 800) {
                                           toggleSolution();
@@ -835,7 +835,9 @@ jobs:
               private void showBubble(String message) {
                   if (message == null) return;
 
-                  if (hideBubble != null) handler.removeCallbacks(hideBubble);
+                  if (hideBubble != null) {
+                      handler.removeCallbacks(hideBubble);
+                  }
 
                   bubble.setText(message);
                   positionBubble();
@@ -845,7 +847,9 @@ jobs:
                   }
 
                   hideBubble = () -> {
-                      if (bubble.isAttachedToWindow()) manager.removeView(bubble);
+                      if (bubble.isAttachedToWindow()) {
+                          manager.removeView(bubble);
+                      }
                   };
 
                   handler.postDelayed(hideBubble, 5000);
@@ -866,13 +870,18 @@ jobs:
                       return;
                   }
 
-                  boolean visible = solutionView.getVisibility() != View.VISIBLE;
-                  solutionView.setVisibility(visible ? View.VISIBLE : View.GONE);
+                  boolean visible =
+                      solutionView.getVisibility() != View.VISIBLE;
+
+                  solutionView.setVisibility(
+                      visible ? View.VISIBLE : View.GONE);
+
                   showBubble(visible ? "Solution shown." : "Solution hidden.");
               }
 
               private void showSolution(int n, int[] columns) {
-                  if (solutionView != null && solutionView.isAttachedToWindow()) {
+                  if (solutionView != null &&
+                      solutionView.isAttachedToWindow()) {
                       manager.removeView(solutionView);
                   }
 
@@ -911,12 +920,13 @@ jobs:
                       float top = getHeight() * 0.332f;
                       float step = side / n;
 
-                      paint.setStyle(Paint.Style.FILL);
-                      paint.setColor(0x5530C878);
-
                       for (int row = 0; row < n; row++) {
-                          float x = left + (columns[row] + 0.5f) * step;
+                          float x = left +
+                              (columns[row] + 0.5f) * step;
                           float y = top + (row + 0.5f) * step;
+
+                          paint.setStyle(Paint.Style.FILL);
+                          paint.setColor(0xBB20A85A);
                           canvas.drawCircle(x, y, step * 0.34f, paint);
 
                           paint.setStyle(Paint.Style.STROKE);
@@ -927,10 +937,8 @@ jobs:
                           paint.setStyle(Paint.Style.FILL);
                           paint.setColor(Color.WHITE);
                           paint.setTextAlign(Paint.Align.CENTER);
-                          paint.setTextSize(step * 0.42f);
-                          canvas.drawText("🐱", x, y + step * 0.14f, paint);
-
-                          paint.setColor(0x5530C878);
+                          paint.setTextSize(step * 0.55f);
+                          canvas.drawText("✓", x, y + step * 0.18f, paint);
                       }
                   }
               }
@@ -943,7 +951,8 @@ jobs:
                   if (bubble != null && bubble.isAttachedToWindow()) {
                       manager.removeView(bubble);
                   }
-                  if (solutionView != null && solutionView.isAttachedToWindow()) {
+                  if (solutionView != null &&
+                      solutionView.isAttachedToWindow()) {
                       manager.removeView(solutionView);
                   }
                   if (cat != null && cat.isAttachedToWindow()) {
