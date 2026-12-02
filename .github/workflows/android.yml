@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper - Stability and diagnostics 0.19
+name: Build Meowdoku Helper - Direct grid detection 0.20
 
 on:
   workflow_dispatch:
@@ -121,8 +121,8 @@ jobs:
           p.write_text(s)
           p=Path("app/build.gradle")
           s=p.read_text()
-          s=rep(s,"versionCode 9","versionCode 19")
-          s=rep(s,"versionName '0.10'","versionName '0.19'")
+          s=rep(s,"versionCode 9","versionCode 20")
+          s=rep(s,"versionName '0.10'","versionName '0.20'")
           p.write_text(s)
           PY
 
@@ -325,6 +325,98 @@ jobs:
           p=root/'CatOverlayService.java'
           s=p.read_text()
           rep('message.startsWith("Solved") ? 3000','(message.startsWith("Solved") || message.startsWith("All ")) ? 3000')
+          p.write_text(s)
+          PY
+
+      - name: Direct grid size detection and bounded progress
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          root=Path('app/src/main/java/com/meowdoku/helper')
+          def rep(a,b):
+              global s
+              assert s.count(a)==1,a
+              s=s.replace(a,b,1)
+          p=root/'BoardAnalyzer.java'; s=p.read_text()
+          rep('public static Result analyze(Bitmap bitmap) {', '''public static Result analyze(Bitmap bitmap) {
+                  return analyze(bitmap, message -> {});
+              }
+              public static Result analyze(Bitmap bitmap, java.util.function.Consumer<String> progress) {''')
+          rep('for (int n : new int[]{8, 9, 10, 11, 12}) {','''progress.accept("Counting puzzle squares...");
+                  int detected = detectSize(bitmap);
+                  int[] sizes = detected == 0 ? new int[]{8,9,10,11,12} : new int[]{detected,8,9,10,11,12};
+                  progress.accept(detected == 0 ? "Locating puzzle grid..." : "Checking detected " + detected + "x" + detected + " grid...");
+                  for (int index = 0; index < sizes.length; index++) {
+                      int n = sizes[index];
+                      if (index > 0 && n == detected) continue;''')
+          rep('if (best == null) {','''if (best == null) {''')
+          # Break only after the full original position search for the independently detected size.
+          import re
+          s,count=re.subn(r'(\n\s*\}\n\s*\}\n\s*\})(\n\s*if \(best == null\) \{)',r'\1\2',s)
+          # Insert just before the outer size loop closes.
+          end=s.index('if (best == null) {')
+          close=s.rfind('}',0,end)
+          s=s[:close]+'''    if (index == 0 && detected != 0 && best != null) break;
+                      if (index == 0 && detected != 0) progress.accept("Refining grid detection...");
+                  '''+s[close:]
+          rep('return best;', '''progress.accept(best.size + "x" + best.size + " puzzle detected.");
+                  int found = 0;
+                  for (int row = 0; row < best.size; row++) {
+                      if (best.solution[row] < 0) found++;
+                  }
+                  progress.accept(found + " existing cats; " + (best.size - found) + " placements verified.");
+                  return best;''')
+          rep('private static Result testPosition(','''// Count regular coloured tile runs, separated by near-white gutters.
+              // Multiple horizontal rows and vertical columns must independently agree.
+              private static int lineCount(Bitmap b, boolean horizontal, int fixed, int start, int end, double width) {
+                  int count = 0, run = -1, previous = -1, first = -1, last = -1;
+                  double minGap = width, maxGap = 0;
+                  for (int i = start; i <= end; i++) {
+                      int c = i == end ? Color.WHITE : b.getPixel(horizontal ? i : fixed, horizontal ? fixed : i);
+                      int r = Color.red(c), g = Color.green(c), bl = Color.blue(c);
+                      boolean tile = Math.max(r, Math.max(g, bl)) - Math.min(r, Math.min(g, bl)) >= 22;
+                      if (tile && run < 0) run = i;
+                      if (!tile && run >= 0) {
+                          if (i - run >= width * 0.045 && i - run <= width * 0.14) {
+                              int center = (run + i) / 2;
+                              if (first < 0) first = run;
+                              last = i;
+                              if (previous >= 0) { minGap = Math.min(minGap, center - previous); maxGap = Math.max(maxGap, center - previous); }
+                              previous = center;
+                              count++;
+                          }
+                          run = -1;
+                      }
+                  }
+                  if (count < 8 || count > 12 || last - first < width * 0.90 || last - first > width * 0.99 || maxGap > minGap * 1.12) return 0;
+                  return count;
+              }
+              private static int detectSize(Bitmap b) {
+                  int w = b.getWidth(), h = b.getHeight();
+                  int[] rows = new int[13], cols = new int[13];
+                  int stride = Math.max(2, w / 100);
+                  for (int y = (int)(h * .18); y < Math.min(h, (int)(h * .44 + w)); y += stride) {
+                      int n = lineCount(b, true, y, 0, w, w);
+                      if (n != 0) rows[n]++;
+                  }
+                  for (int x = (int)(w * .08); x < w * .92; x += stride) {
+                      int n = lineCount(b, false, x, (int)(h * .18), Math.min(h, (int)(h * .44 + w)), w);
+                      if (n != 0) cols[n]++;
+                  }
+                  int winner = 0;
+                  for (int n = 8; n <= 12; n++) {
+                      if (rows[n] >= 5 && cols[n] >= 5) {
+                          if (winner != 0) return 0;
+                          winner = n;
+                      }
+                  }
+                  return winner;
+              }
+              private static Result testPosition(''')
+          p.write_text(s)
+          p=root/'ScreenCaptureService.java'; s=p.read_text()
+          rep('BoardAnalyzer.analyze(screenshot);','BoardAnalyzer.analyze(screenshot, message -> handler.post(() -> { if (!finished && busy) progress(message); }));')
           p.write_text(s)
           PY
 
