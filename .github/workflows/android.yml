@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper - Recovery 0.15
+name: Build Meowdoku Helper - Recovery 0.16
 
 on:
   workflow_dispatch:
@@ -121,8 +121,8 @@ jobs:
           p.write_text(s)
           p=Path("app/build.gradle")
           s=p.read_text()
-          s=rep(s,"versionCode 9","versionCode 15")
-          s=rep(s,"versionName '0.10'","versionName '0.15'")
+          s=rep(s,"versionCode 9","versionCode 16")
+          s=rep(s,"versionName '0.10'","versionName '0.16'")
           p.write_text(s)
           PY
 
@@ -137,6 +137,59 @@ jobs:
           assert s.count(old)==1
           s=s.replace(old,"new int[]{8, 9, 10, 11, 12}")
           s=s.replace('Found " + fixedCount + " placed cat(s). Solved the remaining squares.', 'Solved " + n + "x" + n + ": found " + fixedCount + " placed cat(s), " + (n-fixedCount) + " suggestions.')
+          p.write_text(s)
+          PY
+
+      - name: Refine tile sampling and restore icon
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import zipfile,re
+          p=Path("app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java")
+          s=p.read_text()
+          assert s.count('new double[]{-0.28, 0.28}')==2
+          s=s.replace('new double[]{-0.28, 0.28}','new double[]{-0.36, 0.36}')
+          s=s.replace('double[] widthFractions = {0.92, 0.94, 0.96, 0.98};','double[] widthFractions = {0.92, 0.93, 0.94, 0.95, 0.96, 0.97, 0.98};')
+          s=s.replace('Math.max(3, (int)(side / 110))','Math.max(2, (int)(side / 220))')
+          anchor='result.quality = error - fixedCount * 0.15;'
+          assert anchor in s
+          s=s.replace(anchor,'''double gutter = 0;
+                            int count = 0;
+                            for (int r = 0; r < n; r++) {
+                                for (int c = 1; c < n; c++) {
+                                    int x = (int)(left + c * cell);
+                                    int y = (int)(top + (r + 0.5) * cell);
+                                    int a = bitmap.getPixel(x, y);
+                                    gutter += Math.min(Color.red(a), Math.min(Color.green(a), Color.blue(a)));
+                                    x = (int)(left + (r + 0.5) * cell);
+                                    y = (int)(top + c * cell);
+                                    a = bitmap.getPixel(x, y);
+                                    gutter += Math.min(Color.red(a), Math.min(Color.green(a), Color.blue(a)));
+                                    count += 2;
+                                }
+                            }
+                            result.quality = error + (255 - gutter / count) * 0.35;''')
+          p.write_text(s)
+          res=Path("app/src/main/res")
+          with zipfile.ZipFile("meowdoku-icon-assets.zip") as z:
+              copied=0
+              for name in z.namelist():
+                  parts=Path(name).parts
+                  if len(parts)<2 or not parts[-2].startswith("mipmap-") or not parts[-1].endswith(".png"):
+                      continue
+                  dest=res/parts[-2]/parts[-1]
+                  dest.parent.mkdir(parents=True,exist_ok=True)
+                  dest.write_bytes(z.read(name))
+                  copied+=1
+              assert copied, "No launcher PNGs in icon archive"
+          icons=list((res/"mipmap-mdpi").glob("*.png"))
+          assert icons, "Missing mdpi launcher icon"
+          icon=next((x for x in icons if x.stem=="ic_launcher"),icons[0])
+          p=Path("app/src/main/AndroidManifest.xml")
+          s=p.read_text()
+          s=re.sub(r'\s+android:(?:icon|roundIcon)="[^"]*"', '',s)
+          s=s.replace("<application", '<application android:icon="@mipmap/'+icon.stem+'"',1)
           p.write_text(s)
           PY
 
