@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper
+name: Build Meowdoku Helper - Scan Diagnostics
 
 on:
   workflow_dispatch:
@@ -8,9 +8,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Check out repository
+      - name: Checkout full history
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -24,454 +23,132 @@ jobs:
       - name: Install Android SDK
         uses: android-actions/setup-android@v4
 
-      - name: Restore the known-good Android project
+      - name: Restore known-good project
         run: |
           set -euo pipefail
-          git show 591ab2efcf1a61cd9f8458bfe8948a1668702790:.github/workflows/android.yml > /tmp/known-good.yml
-
+          git show 591ab2efcf1a61cd9f8458bfe8948a1668702790:.github/workflows/android.yml > /tmp/base.yml
           python3 - <<'PY'
           from pathlib import Path
-          lines = Path("/tmp/known-good.yml").read_text().splitlines()
-          step = next(i for i, line in enumerate(lines)
-                      if line.strip() == "- name: Create Android project")
-          run_line = next(i for i in range(step + 1, len(lines))
-                          if lines[i].strip() == "run: |")
-          content = lines[run_line + 1:]
-          first = next(line for line in content if line.strip())
-          indent = len(first) - len(first.lstrip(" "))
-          script = []
-          for line in content:
-              if line.strip():
-                  current = len(line) - len(line.lstrip(" "))
-                  if current < indent:
-                      break
-                  script.append(line[indent:])
-              else:
-                  script.append("")
-          if not script:
-              raise SystemExit("Could not recover the Android project script.")
-          Path("/tmp/create-project.sh").write_text("\n".join(script) + "\n")
+          a=Path("/tmp/base.yml").read_text().splitlines()
+          i=next(i for i,x in enumerate(a) if x.strip()=="- name: Create Android project")
+          j=next(j for j in range(i+1,len(a)) if a[j].strip()=="run: |")
+          body=a[j+1:]
+          first=next(x for x in body if x.strip())
+          n=len(first)-len(first.lstrip())
+          out=[]
+          for x in body:
+              if x.strip():
+                  k=len(x)-len(x.lstrip())
+                  if k<n: break
+                  out.append(x[n:])
+              else: out.append("")
+          if not out: raise SystemExit("Cannot extract base Android project.")
+          Path("/tmp/create.sh").write_text("\n".join(out)+"\n")
           PY
+          bash -e -o pipefail /tmp/create.sh
 
-          bash -e -o pipefail /tmp/create-project.sh
-
-      - name: Install updated partial-board solver
+      - name: Restore current partial-board solver
         run: |
           set -euo pipefail
-          cat > app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java <<'JAVA'
-          package com.meowdoku.helper;
-
-          import android.graphics.Bitmap;
-          import android.graphics.Color;
-          import java.util.LinkedList;
-          import java.util.Queue;
-
-          public class BoardAnalyzer {
-              public static class Result {
-                  public int size;
-                  public int[] solution;
-                  public String message;
-                  public float leftFraction, topFraction, sideFraction;
-                  public int screenWidth, screenHeight;
-                  public double quality;
-              }
-
-              private static class Sample {
-                  double r, g, b;
-                  Sample(int color) {
-                      r = Color.red(color);
-                      g = Color.green(color);
-                      b = Color.blue(color);
-                  }
-                  double distance(Sample other) {
-                      double dr = r - other.r, dg = g - other.g, db = b - other.b;
-                      return Math.sqrt(dr * dr + dg * dg + db * db);
-                  }
-              }
-
-              public static Result analyze(Bitmap bitmap) {
-                  int width = bitmap.getWidth(), height = bitmap.getHeight();
-                  Result best = null;
-                  double[] widthFractions = {0.92, 0.94, 0.96, 0.98};
-
-                  for (int n : new int[]{8, 9, 10, 11}) {
-                      for (double wf : widthFractions) {
-                          double side = width * wf;
-                          double left = (width - side) / 2.0;
-                          int firstTop = (int)(height * 0.18);
-                          int lastTop = (int)(height * 0.44);
-                          int step = Math.max(3, (int)(side / 110));
-                          for (int top = firstTop; top <= lastTop; top += step) {
-                              Result candidate = testPosition(bitmap, n, left, top, side);
-                              if (candidate != null &&
-                                  (best == null || candidate.quality < best.quality)) {
-                                  best = candidate;
-                              }
-                          }
-                      }
-                  }
-
-                  if (best == null) {
-                      Result failed = new Result();
-                      failed.message = "I couldn't confidently identify the grid. Please try again with the whole board visible.";
-                      return failed;
-                  }
-                  return best;
-              }
-
-              private static Result testPosition(Bitmap bitmap, int n,
-                                                  double left, double top, double side) {
-                  if (left < 0 || top < 0 || left + side > bitmap.getWidth() ||
-                      top + side > bitmap.getHeight()) return null;
-
-                  Sample[] samples = new Sample[n * n];
-                  double cell = side / n;
-                  for (int row = 0; row < n; row++) {
-                      for (int col = 0; col < n; col++) {
-                          double cx = left + (col + 0.5) * cell;
-                          double cy = top + (row + 0.5) * cell;
-                          samples[row * n + col] =
-                              new Sample(sampleCell(bitmap, cx, cy, cell));
-                      }
-                  }
-
-                  Sample[] centers = initializeCenters(samples, n);
-                  if (centers == null) return null;
-                  int[] regions = new int[n * n];
-
-                  for (int iteration = 0; iteration < 35; iteration++) {
-                      int[] counts = new int[n];
-                      double[] sr = new double[n], sg = new double[n], sb = new double[n];
-                      for (int i = 0; i < samples.length; i++) {
-                          int k = nearestCenter(samples[i], centers);
-                          regions[i] = k;
-                          counts[k]++;
-                          sr[k] += samples[i].r;
-                          sg[k] += samples[i].g;
-                          sb[k] += samples[i].b;
-                      }
-                      for (int k = 0; k < n; k++) {
-                          if (counts[k] == 0) return null;
-                          centers[k].r = sr[k] / counts[k];
-                          centers[k].g = sg[k] / counts[k];
-                          centers[k].b = sb[k] / counts[k];
-                      }
-                  }
-
-                  double error = 0;
-                  for (int i = 0; i < samples.length; i++) {
-                      int k = nearestCenter(samples[i], centers);
-                      regions[i] = k;
-                      error += samples[i].distance(centers[k]);
-                  }
-                  error /= samples.length;
-                  if (error > 22.0) return null;
-
-                  for (int a = 0; a < n; a++) {
-                      for (int b = a + 1; b < n; b++) {
-                          if (centers[a].distance(centers[b]) < 24.0) return null;
-                      }
-                  }
-                  if (!allRegionsConnected(n, regions)) return null;
-
-                  // A placed cat is a high-contrast black-and-white face in the
-                  // centre of a tile. Tile colour is sampled separately at corners.
-                  boolean[] fixed = new boolean[n * n];
-                  int fixedCount = 0;
-                  for (int row = 0; row < n; row++) {
-                      for (int col = 0; col < n; col++) {
-                          double cx = left + (col + 0.5) * cell;
-                          double cy = top + (row + 0.5) * cell;
-                          if (hasPlacedCat(bitmap, cx, cy, cell)) {
-                              fixed[row * n + col] = true;
-                              fixedCount++;
-                          }
-                      }
-                  }
-
-                  int[] solution = solve(n, regions, fixed);
-                  if (solution == null) return null;
-
-                  Result result = new Result();
-                  result.size = n;
-                  result.solution = solution;
-                  result.leftFraction = (float)(left / bitmap.getWidth());
-                  result.topFraction = (float)(top / bitmap.getHeight());
-                  result.sideFraction = (float)(side / bitmap.getWidth());
-                  result.screenWidth = bitmap.getWidth();
-                  result.screenHeight = bitmap.getHeight();
-                  result.quality = error - fixedCount * 0.15;
-                  result.message = fixedCount == 0
-                      ? "Solved! " + n + " by " + n + " board."
-                      : "Found " + fixedCount + " placed cat(s). Solved the remaining squares.";
-                  return result;
-              }
-
-              private static boolean hasPlacedCat(Bitmap bitmap, double cx,
-                                                   double cy, double cell) {
-                  int x0 = Math.max(0, (int)(cx - 0.22 * cell));
-                  int x1 = Math.min(bitmap.getWidth(), (int)(cx + 0.22 * cell));
-                  int y0 = Math.max(0, (int)(cy - 0.22 * cell));
-                  int y1 = Math.min(bitmap.getHeight(), (int)(cy + 0.22 * cell));
-                  if (x1 <= x0 || y1 <= y0) return false;
-
-                  int darkNeutral = 0, lightNeutral = 0, total = 0;
-                  for (int y = y0; y < y1; y++) {
-                      for (int x = x0; x < x1; x++) {
-                          int color = bitmap.getPixel(x, y);
-                          int r = Color.red(color), g = Color.green(color), b = Color.blue(color);
-                          int max = Math.max(r, Math.max(g, b));
-                          int min = Math.min(r, Math.min(g, b));
-                          int luminance = (r + g + b) / 3;
-                          if (max - min <= 45) {
-                              if (luminance < 95) darkNeutral++;
-                              if (luminance > 180) lightNeutral++;
-                          }
-                          total++;
-                      }
-                  }
-                  if (total == 0) return false;
-                  double darkRatio = darkNeutral / (double)total;
-                  double lightRatio = lightNeutral / (double)total;
-                  // Requiring both black and white prevents ordinary tile symbols
-                  // from being mistaken for the black-and-white cat artwork.
-                  return darkRatio >= 0.10 && lightRatio >= 0.10 &&
-                         darkRatio + lightRatio >= 0.32;
-              }
-
-              private static Sample[] initializeCenters(Sample[] samples, int n) {
-                  Sample[] centers = new Sample[n];
-                  centers[0] = new Sample(Color.rgb((int)samples[0].r,
-                      (int)samples[0].g, (int)samples[0].b));
-                  for (int k = 1; k < n; k++) {
-                      double farthest = -1;
-                      int index = -1;
-                      for (int i = 0; i < samples.length; i++) {
-                          double nearest = Double.MAX_VALUE;
-                          for (int j = 0; j < k; j++) {
-                              nearest = Math.min(nearest, samples[i].distance(centers[j]));
-                          }
-                          if (nearest > farthest) {
-                              farthest = nearest;
-                              index = i;
-                          }
-                      }
-                      if (index < 0) return null;
-                      Sample chosen = samples[index];
-                      centers[k] = new Sample(Color.rgb((int)chosen.r,
-                          (int)chosen.g, (int)chosen.b));
-                  }
-                  return centers;
-              }
-
-              private static int nearestCenter(Sample sample, Sample[] centers) {
-                  int nearest = 0;
-                  double distance = Double.MAX_VALUE;
-                  for (int i = 0; i < centers.length; i++) {
-                      double d = sample.distance(centers[i]);
-                      if (d < distance) {
-                          distance = d;
-                          nearest = i;
-                      }
-                  }
-                  return nearest;
-              }
-
-              private static int sampleCell(Bitmap bitmap, double cx,
-                                            double cy, double step) {
-                  int red = 0, green = 0, blue = 0, count = 0;
-                  for (double dx : new double[]{-0.28, 0.28}) {
-                      for (double dy : new double[]{-0.28, 0.28}) {
-                          int x = Math.max(0, Math.min(bitmap.getWidth() - 1,
-                              (int)(cx + dx * step)));
-                          int y = Math.max(0, Math.min(bitmap.getHeight() - 1,
-                              (int)(cy + dy * step)));
-                          int color = bitmap.getPixel(x, y);
-                          red += Color.red(color);
-                          green += Color.green(color);
-                          blue += Color.blue(color);
-                          count++;
-                      }
-                  }
-                  return Color.rgb(red / count, green / count, blue / count);
-              }
-
-              private static boolean allRegionsConnected(int n, int[] regions) {
-                  for (int region = 0; region < n; region++) {
-                      int start = -1, total = 0;
-                      for (int i = 0; i < regions.length; i++) {
-                          if (regions[i] == region) {
-                              total++;
-                              if (start == -1) start = i;
-                          }
-                      }
-                      if (start == -1) return false;
-                      boolean[] visited = new boolean[n * n];
-                      Queue<Integer> queue = new LinkedList<>();
-                      queue.add(start);
-                      visited[start] = true;
-                      int reached = 0;
-                      while (!queue.isEmpty()) {
-                          int index = queue.remove();
-                          reached++;
-                          int row = index / n, col = index % n;
-                          int[] neighbours = {
-                              row > 0 ? index - n : -1,
-                              row < n - 1 ? index + n : -1,
-                              col > 0 ? index - 1 : -1,
-                              col < n - 1 ? index + 1 : -1
-                          };
-                          for (int next : neighbours) {
-                              if (next >= 0 && !visited[next] &&
-                                  regions[next] == region) {
-                                  visited[next] = true;
-                                  queue.add(next);
-                              }
-                          }
-                      }
-                      if (reached != total) return false;
-                  }
-                  return true;
-              }
-
-              private static int[] solve(int n, int[] regions, boolean[] fixed) {
-                  int[] solution = new int[n];
-                  java.util.Arrays.fill(solution, -1);
-                  boolean[] columns = new boolean[n];
-                  boolean[] usedRegions = new boolean[n];
-
-                  // Install every already-placed cat before searching. These
-                  // placements are fixed; they are never moved or overwritten.
-                  for (int row = 0; row < n; row++) {
-                      for (int col = 0; col < n; col++) {
-                          if (!fixed[row * n + col]) continue;
-                          int region = regions[row * n + col];
-                          if (solution[row] != -1 || columns[col] ||
-                              usedRegions[region]) return null;
-                          for (int otherRow = 0; otherRow < n; otherRow++) {
-                              if (solution[otherRow] >= 0 &&
-                                  Math.abs(row - otherRow) <= 1 &&
-                                  Math.abs(col - solution[otherRow]) <= 1) return null;
-                          }
-                          solution[row] = col;
-                          columns[col] = true;
-                          usedRegions[region] = true;
-                      }
-                  }
-
-                  int[] nodes = {0};
-                  if (!search(n, 0, regions, solution, columns, usedRegions, nodes))
-                      return null;
-
-                  // Negative column means that row already had a cat; the
-                  // overlay draws suggestions only for the still-empty rows.
-                  int[] suggestions = solution.clone();
-                  for (int row = 0; row < n; row++) {
-                      if (fixedRow(fixed, row, n)) suggestions[row] = -1;
-                  }
-                  return suggestions;
-              }
-
-              private static boolean fixedRow(boolean[] fixed, int row, int n) {
-                  for (int col = 0; col < n; col++) {
-                      if (fixed[row * n + col]) return true;
-                  }
-                  return false;
-              }
-
-              private static boolean search(int n, int row, int[] regions,
-                  int[] solution, boolean[] columns, boolean[] usedRegions,
-                  int[] nodes) {
-                  if (row == n) return true;
-                  if (solution[row] >= 0)
-                      return search(n, row + 1, regions, solution,
-                          columns, usedRegions, nodes);
-                  if (++nodes[0] > 2000000) return false;
-
-                  for (int col = 0; col < n; col++) {
-                      if (columns[col]) continue;
-                      int region = regions[row * n + col];
-                      if (usedRegions[region]) continue;
-
-                      boolean touches = false;
-                      for (int otherRow = 0; otherRow < n; otherRow++) {
-                          if (solution[otherRow] >= 0 &&
-                              Math.abs(row - otherRow) <= 1 &&
-                              Math.abs(col - solution[otherRow]) <= 1) {
-                              touches = true;
-                              break;
-                          }
-                      }
-                      if (touches) continue;
-
-                      solution[row] = col;
-                      columns[col] = true;
-                      usedRegions[region] = true;
-                      if (search(n, row + 1, regions, solution,
-                          columns, usedRegions, nodes)) return true;
-                      solution[row] = -1;
-                      columns[col] = false;
-                      usedRegions[region] = false;
-                  }
-                  return false;
-              }
-          }
-          JAVA
-
+          git show 782064cbba9cae9f0b0da3004e98e70b53dcb6e0:.github/workflows/android.yml > /tmp/current.yml
           python3 - <<'PY'
           from pathlib import Path
-
-          path = Path("app/src/main/java/com/meowdoku/helper/CatOverlayService.java")
-          lines = path.read_text().splitlines(keepends=True)
-
-          # Find the row-drawing loop specifically inside SolutionView.onDraw.
-          on_draw = next(
-              i for i, line in enumerate(lines)
-              if "protected void onDraw(Canvas canvas)" in line
-          )
-          loop = next(
-              i for i in range(on_draw + 1, len(lines))
-              if "for (int row = 0; row < n; row++) {" in lines[i]
-          )
-
-          # Insert the skip using the file's real indentation, avoiding fragile
-          # exact-whitespace matching.
-          following = lines[loop + 1] if loop + 1 < len(lines) else ""
-          if "if (columns[row] < 0) continue;" not in following:
-              indent = lines[loop][:len(lines[loop]) - len(lines[loop].lstrip())]
-              lines.insert(
-                  loop + 1,
-                  indent + "    if (columns[row] < 0) continue; // Keep existing cats visible.\n"
-              )
-
-          path.write_text("".join(lines))
-          print("Overlay updated: existing-cat rows will not receive duplicate markers.")
+          a=Path("/tmp/current.yml").read_text().splitlines()
+          marker="cat > app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java <<'JAVA'"
+          i=next(i for i,x in enumerate(a) if x.strip()==marker)
+          j=next(j for j in range(i+1,len(a)) if a[j].strip()=="JAVA")
+          body=a[i+1:j]
+          first=next(x for x in body if x.strip())
+          n=len(first)-len(first.lstrip())
+          src="\n".join(x[n:] if x.strip() else "" for x in body)+"\n"
+          if "hasPlacedCat" not in src or "public class BoardAnalyzer" not in src:
+              raise SystemExit("Current partial-board solver not found.")
+          Path("app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java").write_text(src)
           PY
 
+      - name: Add scan diagnostics
+        run: |
+          set -euo pipefail
           python3 - <<'PY'
           from pathlib import Path
-          p = Path("app/build.gradle")
-          s = p.read_text()
+          root=Path("app/src/main/java/com/meowdoku/helper")
+          p=root/"ScreenCaptureService.java"
+          s=p.read_text()
+          def rep(old,new,label):
+              global s
+              if old not in s: raise SystemExit("Missing source anchor: "+label)
+              s=s.replace(old,new,1)
+          rep('''                  if (intent == null) {''','''                  sendStatus("Capture service started. Checking permission data...");
+          if (intent == null) {''',"service start")
+          rep('''                      projection = manager.getMediaProjection(result, data);''','''                      sendStatus("Permission accepted. Preparing screen capture...");
+          projection = manager.getMediaProjection(result, data);''',"projection")
+          rep('''                      reader = ImageReader.newInstance(''','''                      sendStatus("Screen capture is starting...");
+          reader = ImageReader.newInstance(''',"ImageReader")
+          rep('''                      Image.Plane plane = image.getPlanes()[0];''','''                      sendStatus("Screenshot received. Analyzing the board...");
+          Image.Plane plane = image.getPlanes()[0];''',"screenshot")
+          rep('''                      BoardAnalyzer.Result result = BoardAnalyzer.analyze(screenshot);''','''                      sendStatus("Checking board colours and already-placed cats...");
+          BoardAnalyzer.Result result = BoardAnalyzer.analyze(screenshot);''',"analyzer")
+          rep('''                      if (result.solution == null) {
+                          finish(result.message);
+                      } else {''','''                      if (result.solution == null) {
+                          finish("Analysis finished: " + result.message);
+                      } else {
+                          sendStatus("Puzzle solved. Sending suggestions to the floating cat...");''',"analyzer result")
+          rep('''              private void finish(String message) {
+                  if (finished) return;
+                  finished = true;
+
+                  Intent status = new Intent("com.meowdoku.helper.CAPTURE_STATUS");
+                  status.setPackage(getPackageName());
+                  status.putExtra("message", message);
+                  sendBroadcast(status);''','''              private void sendStatus(String message) {
+                  Intent status = new Intent("com.meowdoku.helper.CAPTURE_STATUS");
+                  status.setPackage(getPackageName());
+                  status.putExtra("message", message);
+                  sendBroadcast(status);
+              }
+
+              private void finish(String message) {
+                  if (finished) return;
+                  finished = true;
+                  sendStatus(message);''',"finish status")
+          p.write_text(s)
+
+          p=root/"CapturePermissionActivity.java"; s=p.read_text()
+          old='''                  if (result == RESULT_OK && data != null) {'''
+          if old not in s: raise SystemExit("Missing permission-result anchor.")
+          s=s.replace(old,'''                  if (result == RESULT_OK && data != null) {
+                      Intent status = new Intent("com.meowdoku.helper.CAPTURE_STATUS");
+                      status.setPackage(getPackageName());
+                      status.putExtra("message", "Screen permission granted. Launching scan service...");
+                      sendBroadcast(status);''',1)
+          p.write_text(s)
+
+          p=root/"CatOverlayService.java"; s=p.read_text()
+          old='''                          if (n > 0 && columns != null) {
+                              showSolution(n, columns, left, top, side,
+                                  screenWidth, screenHeight);
+                          }'''
+          new='''                          if (n > 0 && columns != null) {
+                              showBubble("Overlay received solution. Drawing suggestions...");
+                              showSolution(n, columns, left, top, side,
+                                  screenWidth, screenHeight);
+                          }'''
+          if old not in s: raise SystemExit("Missing overlay receiver anchor.")
+          s=s.replace(old,new,1)
+          s=s.replace("handler.postDelayed(hideBubble, 5000);","handler.postDelayed(hideBubble, 30000);",1)
+          old='''                      for (int row = 0; row < n; row++) {
+                          float x = left + (columns[row] + 0.5f) * step;'''
+          new='''                      for (int row = 0; row < n; row++) {
+                          if (columns[row] < 0) continue;
+                          float x = left + (columns[row] + 0.5f) * step;'''
+          if old not in s: raise SystemExit("Missing solution drawing loop.")
+          s=s.replace(old,new,1); p.write_text(s)
+
+          p=Path("app/build.gradle"); s=p.read_text()
           if "versionCode 9" not in s or "versionName '0.10'" not in s:
-              raise SystemExit("Unexpected base app version; stopping rather than changing the wrong file.")
-          s = s.replace("versionCode 9", "versionCode 11", 1)
-          s = s.replace("versionName '0.10'", "versionName '0.12'", 1)
-          p.write_text(s)
-          PY
-
-          test -f meowdoku-icon-assets.zip
-          unzip -t meowdoku-icon-assets.zip
-          unzip -o meowdoku-icon-assets.zip -d .
-          test -f app/src/main/res/mipmap-mdpi/ic_launcher.png
-
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path("app/src/main/AndroidManifest.xml")
-          s = p.read_text()
-          if 'android:icon="@mipmap/ic_launcher"' not in s:
-              s = s.replace("<application",
-                  '<application\n        android:icon="@mipmap/ic_launcher"', 1)
-          p.write_text(s)
+              raise SystemExit("Unexpected base version; refusing unsafe version bump.")
+          p.write_text(s.replace("versionCode 9","versionCode 13",1).replace("versionName '0.10'","versionName '0.13'",1))
           PY
 
       - name: Build APK
