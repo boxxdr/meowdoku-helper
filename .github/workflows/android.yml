@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper - Scan Diagnostics
+name: Build Meowdoku Helper - Recovery 0.14
 
 on:
   workflow_dispatch:
@@ -66,89 +66,64 @@ jobs:
           Path("app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java").write_text(src)
           PY
 
-      - name: Add scan diagnostics
+      - name: Repair capture and diagnostics
         run: |
           set -euo pipefail
           python3 - <<'PY'
           from pathlib import Path
           root=Path("app/src/main/java/com/meowdoku/helper")
+          def rep(s,a,b):
+              if s.count(a)!=1: raise RuntimeError("Unexpected source anchor: "+a)
+              return s.replace(a,b,1)
           p=root/"ScreenCaptureService.java"
           s=p.read_text()
-          def rep(old,new,label):
-              global s
-              if old not in s: raise SystemExit("Missing source anchor: "+label)
-              s=s.replace(old,new,1)
-          rep('''                  if (intent == null) {''','''                  sendStatus("Capture service started. Checking permission data...");
-          if (intent == null) {''',"service start")
-          rep('''                      projection = manager.getMediaProjection(result, data);''','''                      sendStatus("Permission accepted. Preparing screen capture...");
-          projection = manager.getMediaProjection(result, data);''',"projection")
-          rep('''                      reader = ImageReader.newInstance(''','''                      sendStatus("Screen capture is starting...");
-          reader = ImageReader.newInstance(''',"ImageReader")
-          rep('''                      Image.Plane plane = image.getPlanes()[0];''','''                      sendStatus("Screenshot received. Analyzing the board...");
-          Image.Plane plane = image.getPlanes()[0];''',"screenshot")
-          rep('''                      BoardAnalyzer.Result result = BoardAnalyzer.analyze(screenshot);''','''                      sendStatus("Checking board colours and already-placed cats...");
-          BoardAnalyzer.Result result = BoardAnalyzer.analyze(screenshot);''',"analyzer")
-          rep('''                      if (result.solution == null) {
-                          finish(result.message);
-                      } else {''','''                      if (result.solution == null) {
-                          finish("Analysis finished: " + result.message);
-                      } else {
-                          sendStatus("Puzzle solved. Sending suggestions to the floating cat...");''',"analyzer result")
-          rep('''              private void finish(String message) {
-                  if (finished) return;
-                  finished = true;
-
-                  Intent status = new Intent("com.meowdoku.helper.CAPTURE_STATUS");
-                  status.setPackage(getPackageName());
-                  status.putExtra("message", message);
-                  sendBroadcast(status);''','''              private void sendStatus(String message) {
-                  Intent status = new Intent("com.meowdoku.helper.CAPTURE_STATUS");
-                  status.setPackage(getPackageName());
-                  status.putExtra("message", message);
-                  sendBroadcast(status);
-              }
-
-              private void finish(String message) {
-                  if (finished) return;
-                  finished = true;
-                  sendStatus(message);''',"finish status")
+          s=rep(s,'padded.recycle();','if (padded != screenshot) padded.recycle();')
+          s=rep(s,'private void finish(String message) {','''private void progress(String message) {
+              Intent status = new Intent("com.meowdoku.helper.SCAN_PROGRESS");
+              status.setPackage(getPackageName());
+              status.putExtra("message", message);
+              sendBroadcast(status);
+          }
+          private void finish(String message) {''')
+          s=rep(s,'if (intent == null) {','progress("Capture service started");\n        if (intent == null) {')
+          s=rep(s,'reader = ImageReader.newInstance(','progress("Waiting for screenshot");\n            reader = ImageReader.newInstance(')
+          a=s.index('BoardAnalyzer.Result result = BoardAnalyzer.analyze(screenshot);')
+          b=s.index('} catch (Exception e)',a)
+          delivery=s[s.index('if (result.solution == null)',a):b].strip()
+          s=s[:a]+'''progress("Screenshot received. Finding cats...");
+                      image.close();
+                      image = null;
+                      new Thread(() -> {
+                          try {
+                              BoardAnalyzer.Result result = BoardAnalyzer.analyze(screenshot);
+                              handler.post(() -> deliver(result));
+                          } catch (Throwable e) {
+                              handler.post(() -> finish("Analysis failed: " + e));
+                          } finally {
+                              screenshot.recycle();
+                          }
+                      }, "MeowSolver").start();
+                  '''+s[b:]
+          s=rep(s,'private void progress(String message) {','private void deliver(BoardAnalyzer.Result result) {\n    if (finished) return;\n    '+delivery+'\n}\nprivate void progress(String message) {')
           p.write_text(s)
-
-          p=root/"CapturePermissionActivity.java"; s=p.read_text()
-          old='''                  if (result == RESULT_OK && data != null) {'''
-          if old not in s: raise SystemExit("Missing permission-result anchor.")
-          s=s.replace(old,'''                  if (result == RESULT_OK && data != null) {
-                      Intent status = new Intent("com.meowdoku.helper.CAPTURE_STATUS");
-                      status.setPackage(getPackageName());
-                      status.putExtra("message", "Screen permission granted. Launching scan service...");
-                      sendBroadcast(status);''',1)
+          p=root/"CatOverlayService.java"
+          s=p.read_text()
+          s=rep(s,'if ("com.meowdoku.helper.CAPTURE_STATUS".equals(action)) {','''if ("com.meowdoku.helper.SCAN_PROGRESS".equals(action)) {
+              showBubble(intent.getStringExtra("message"));
+          } else if ("com.meowdoku.helper.CAPTURE_STATUS".equals(action)) {''')
+          s=rep(s,'filter.addAction("com.meowdoku.helper.CAPTURE_STATUS");','filter.addAction("com.meowdoku.helper.SCAN_PROGRESS");\n        filter.addAction("com.meowdoku.helper.CAPTURE_STATUS");')
+          s=rep(s,'handler.postDelayed(hideBubble, 5000);','handler.postDelayed(hideBubble, 30000);')
+          s=rep(s,'for (int row = 0; row < n; row++) {','for (int row = 0; row < n; row++) {\n    if (columns[row] < 0) continue;')
+          s=rep(s,'startActivity(capture);','''startActivity(capture);
+          handler.postDelayed(() -> {
+              if (scanInProgress) showBubble("Scan still waiting. If stuck, restart Helper.");
+          }, 60000);''')
           p.write_text(s)
-
-          p=root/"CatOverlayService.java"; s=p.read_text()
-          old='''                          if (n > 0 && columns != null) {
-                              showSolution(n, columns, left, top, side,
-                                  screenWidth, screenHeight);
-                          }'''
-          new='''                          if (n > 0 && columns != null) {
-                              showBubble("Overlay received solution. Drawing suggestions...");
-                              showSolution(n, columns, left, top, side,
-                                  screenWidth, screenHeight);
-                          }'''
-          if old not in s: raise SystemExit("Missing overlay receiver anchor.")
-          s=s.replace(old,new,1)
-          s=s.replace("handler.postDelayed(hideBubble, 5000);","handler.postDelayed(hideBubble, 30000);",1)
-          old='''                      for (int row = 0; row < n; row++) {
-                          float x = left + (columns[row] + 0.5f) * step;'''
-          new='''                      for (int row = 0; row < n; row++) {
-                          if (columns[row] < 0) continue;
-                          float x = left + (columns[row] + 0.5f) * step;'''
-          if old not in s: raise SystemExit("Missing solution drawing loop.")
-          s=s.replace(old,new,1); p.write_text(s)
-
-          p=Path("app/build.gradle"); s=p.read_text()
-          if "versionCode 9" not in s or "versionName '0.10'" not in s:
-              raise SystemExit("Unexpected base version; refusing unsafe version bump.")
-          p.write_text(s.replace("versionCode 9","versionCode 13",1).replace("versionName '0.10'","versionName '0.13'",1))
+          p=Path("app/build.gradle")
+          s=p.read_text()
+          s=rep(s,"versionCode 9","versionCode 14")
+          s=rep(s,"versionName '0.10'","versionName '0.14'")
+          p.write_text(s)
           PY
 
       - name: Build APK
