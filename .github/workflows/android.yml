@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper - Live Cat Finder 0.18
+name: Build Meowdoku Helper - Stability and diagnostics 0.19
 
 on:
   workflow_dispatch:
@@ -121,8 +121,8 @@ jobs:
           p.write_text(s)
           p=Path("app/build.gradle")
           s=p.read_text()
-          s=rep(s,"versionCode 9","versionCode 18")
-          s=rep(s,"versionName '0.10'","versionName '0.18'")
+          s=rep(s,"versionCode 9","versionCode 19")
+          s=rep(s,"versionName '0.10'","versionName '0.19'")
           p.write_text(s)
           PY
 
@@ -300,54 +300,31 @@ jobs:
               (res/f"cat_{state}.xml").write_text(xml+"</vector>")
           PY
 
-      - name: Add truthful live cat progress
+      - name: Stabilize capture and simplify progress
         run: |
           set -euo pipefail
           python3 - <<'PY'
           from pathlib import Path
-          root=Path("app/src/main/java/com/meowdoku/helper")
-          def rep(s,a,b):
-              assert s.count(a)==1, "Unexpected source anchor: "+a
-              return s.replace(a,b,1)
-          p=root/"BoardAnalyzer.java"
+          root=Path('app/src/main/java/com/meowdoku/helper')
+          def rep(a,b):
+              global s
+              assert s.count(a)==1,a
+              s=s.replace(a,b,1)
+          p=root/'ScreenCaptureService.java'
           s=p.read_text()
-          # Preserve candidate selection and solving exactly; report search activity
-          # separately from confirmed results.
-          s=rep(s,'public static Result analyze(Bitmap bitmap) {','''public static Result analyze(Bitmap bitmap) {
-                  return analyze(bitmap, message -> {});
-              }
-              public static Result analyze(Bitmap bitmap, java.util.function.Consumer<String> progress) {''')
-          s=rep(s,'for (int n : new int[]{8, 9, 10, 11, 12}) {','''for (int n : new int[]{8, 9, 10, 11, 12}) {
-                      progress.accept("Checking " + n + "x" + n + " grid...");''')
-          s=rep(s,'return best;','''progress.accept(best.size + "x" + best.size + " puzzle detected.");
-                  progress.accept(best.size + " colour regions identified.");
-                  int accounted = 0;
-                  for (int row = 0; row < best.size; row++) {
-                      if (best.solution[row] < 0) {
-                          accounted++;
-                          progress.accept("Cat " + accounted + " of " + best.size + " found - already placed.");
-                      }
-                  }
-                  if (accounted > 0) {
-                      progress.accept(accounted + " completed colour regions accounted for.");
-                  }
-                  progress.accept("Checking remaining cat placements...");
-                  for (int row = 0; row < best.size; row++) {
-                      if (best.solution[row] >= 0) {
-                          accounted++;
-                          progress.accept("Cat " + accounted + " of " + best.size + " found.");
-                      }
-                  }
-                  best.message = "All " + best.size + " cats found!";
-                  return best;''')
+          rep('private boolean busy = false;', 'private boolean busy = false;\n    private boolean awaitingFrame = false;')
+          rep('busy = true;','busy = true;\n        awaitingFrame = true;')
+          rep('if (!busy) {','if (!awaitingFrame) {')
+          rep('progress("Screenshot received. Finding cats...");','awaitingFrame = false;\n            progress("Screenshot received. Locating and solving puzzle...");')
+          rep('busy = false;\n        Intent status','if (finished) return;\n        awaitingFrame = false;\n        busy = false;\n        Intent status')
+          rep('handler.post(() -> finish("Analysis failed: " + e));' if 'handler.post(() -> finish("Analysis failed: " + e));' in s else 'handler.post(() -> report("Analysis failed: " + e));','android.util.Log.e("MeowdokuHelper", "Analysis failed", e);\n                    handler.post(() -> report("Analysis failed: " + e));')
+          rep('if (finished) return;\n    if (result.solution == null)', 'if (finished) return;\n    if (result.solution == null)') if False else None
+          # Report confirmed results only; no per-candidate UI broadcasts.
+          s=s.replace('report(result.message);','report(result.solution == null ? result.message : "All " + result.size + " cats found!");')
           p.write_text(s)
-          p=root/"ScreenCaptureService.java"
+          p=root/'CatOverlayService.java'
           s=p.read_text()
-          s=rep(s,'BoardAnalyzer.analyze(screenshot);','BoardAnalyzer.analyze(screenshot, message -> handler.post(() -> { if (!finished && busy) progress(message); }));')
-          p.write_text(s)
-          p=root/"CatOverlayService.java"
-          s=p.read_text()
-          s=rep(s,'message.startsWith("Solved") ? 3000','(message.startsWith("Solved") || message.startsWith("All ")) ? 3000')
+          rep('message.startsWith("Solved") ? 3000','(message.startsWith("Solved") || message.startsWith("All ")) ? 3000')
           p.write_text(s)
           PY
 
@@ -359,7 +336,7 @@ jobs:
           ./gradlew assembleDebug
 
       - name: Upload APK
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: meowdoku-helper-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
