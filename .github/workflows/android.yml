@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper - Recovery 0.16
+name: Build Meowdoku Helper - Quality of Life 0.17
 
 on:
   workflow_dispatch:
@@ -10,12 +10,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout full history
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
       - name: Install Java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -121,8 +121,8 @@ jobs:
           p.write_text(s)
           p=Path("app/build.gradle")
           s=p.read_text()
-          s=rep(s,"versionCode 9","versionCode 16")
-          s=rep(s,"versionName '0.10'","versionName '0.16'")
+          s=rep(s,"versionCode 9","versionCode 17")
+          s=rep(s,"versionName '0.10'","versionName '0.17'")
           p.write_text(s)
           PY
 
@@ -193,6 +193,113 @@ jobs:
           p.write_text(s)
           PY
 
+      - name: Quality of life and reusable capture
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          root=Path("app/src/main/java/com/meowdoku/helper")
+          def rep(s,a,b):
+              assert s.count(a)==1, a
+              return s.replace(a,b,1)
+          p=root/"ScreenCaptureService.java"
+          s=p.read_text()
+          s=rep(s,'private boolean finished = false;', '''private boolean finished = false;
+              private boolean busy = false;
+              private static ScreenCaptureService active;
+              public static boolean requestScan() {
+                  ScreenCaptureService service = active;
+                  if (service == null || service.finished) return false;
+                  service.scan();
+                  return true;
+              }
+              private void scan() {
+                  if (busy || finished) return;
+                  busy = true;
+                  attempts = 0;
+                  progress("Finding cats...");
+                  handler.postDelayed(this::readImage, 350);
+              }''')
+          s=rep(s,'handler.postDelayed(this::beginCapture, 1400);','handler.postDelayed(this::beginCapture, 1400);')
+          s=rep(s,'handler.postDelayed(this::readImage, 350);\n        } catch', 'active = this;\n            scan();\n        } catch') if 'handler.postDelayed(this::readImage, 350);\n        } catch' in s else s
+          # Match the original beginCapture schedule independent of indentation.
+          import re
+          if 'active = this;' not in s:
+              s,n=re.subn(r'(reader.getSurface\(\), null, handler\);\s*)handler.postDelayed\(this::readImage, 350\);',r'\1active = this;\n            scan();',s)
+              assert n==1
+          # Drain frames when idle; acquire only fresh frames on demand.
+          s=rep(s,'active = this;', '''reader.setOnImageAvailableListener(r -> {
+                          if (!busy) {
+                              try (Image unused = r.acquireLatestImage()) { }
+                              catch (Exception ignored) { }
+                          }
+                      }, handler);
+                      active = this;''')
+          s=rep(s,'private void deliver(BoardAnalyzer.Result result) {','''private void report(String message) {
+                  busy = false;
+                  Intent status = new Intent("com.meowdoku.helper.CAPTURE_STATUS");
+                  status.setPackage(getPackageName());
+                  status.putExtra("message", message);
+                  sendBroadcast(status);
+              }
+              private void deliver(BoardAnalyzer.Result result) {''')
+          # Only successful or unsuccessful analysis ends a scan, not the projection.
+          a=s.index('private void deliver(')
+          b=s.index('private void progress(',a)
+          s=s[:a]+s[a:b].replace('finish(result.message);','report(result.message);')+s[b:]
+          s=s.replace('finish("Analysis failed: " + e)','report("Analysis failed: " + e)')
+          s=s.replace('finish("No screen image received. Please try again.");','report("No screen image received. Please try again.");')
+          s=s.replace('finish("Puzzle scan failed: " + e.getMessage());','report("Puzzle scan failed: " + e.getMessage());')
+          s=rep(s,'finished = true;','finished = true;\n        if (active == this) active = null;')
+          s=rep(s,'public void onDestroy() {','''public void onDestroy() {
+                  finished = true;
+                  if (active == this) active = null;
+                  if (handler != null) handler.removeCallbacksAndMessages(null);
+                  if (display != null) { display.release(); display = null; }
+                  if (reader != null) { reader.close(); reader = null; }''')
+          p.write_text(s)
+          p=root/"CatOverlayService.java"
+          s=p.read_text()
+          s=rep(s,'cat.setText("🐱");','cat.setText("");\n        cat.setCompoundDrawablesWithIntrinsicBounds(R.drawable.cat_ready, 0, 0, 0);')
+          s=rep(s,'cat.setBackgroundColor(0xAAFFFFFF);','cat.setBackgroundColor(0x00FFFFFF);')
+          s=rep(s,'scanInProgress = false;\n                showBubble', 'scanInProgress = false;\n                showBubble') if 'scanInProgress = false;\n                showBubble' in s else s
+          s=rep(s,'scanInProgress = false;\n', 'scanInProgress = false;\n') if s.count('scanInProgress = false;\n')==1 else s
+          s=rep(s,'showBubble(intent.getStringExtra("message"));\n            } else if ("com.meowdoku.helper.SOLUTION"', 'showBubble(intent.getStringExtra("message"));\n            } else if ("com.meowdoku.helper.SOLUTION"') if 'showBubble(intent.getStringExtra("message"));\n            } else if ("com.meowdoku.helper.SOLUTION"' in s else s
+          s=rep(s,'scanInProgress = true;','scanInProgress = true;\n                            cat.setCompoundDrawablesWithIntrinsicBounds(R.drawable.cat_scanning, 0, 0, 0);')
+          s=rep(s,'startActivity(capture);','if (!ScreenCaptureService.requestScan()) startActivity(capture);')
+          s,n=re.subn(r'\s*handler.postDelayed\(\(\) -> \{\s*if \(scanInProgress\) showBubble\("Scan still waiting\. If stuck, restart Helper\."\);\s*\}, 60000\);','',s)
+          assert n==1
+          s=rep(s,'handler.postDelayed(hideBubble, 30000);','handler.postDelayed(hideBubble, message.startsWith("Solution hidden") || message.startsWith("Starting") ? 2000 : message.startsWith("Solved") ? 3000 : 5000);')
+          s=rep(s,'solutionView = null;','solutionView = null;\n        if (cat != null) cat.setCompoundDrawablesWithIntrinsicBounds(R.drawable.cat_ready, 0, 0, 0);')
+          s=rep(s,'manager.addView(solutionView, params);','manager.addView(solutionView, params);\n        cat.setCompoundDrawablesWithIntrinsicBounds(R.drawable.cat_solved, 0, 0, 0);')
+          s=rep(s,'scanInProgress = false;\n                    showBubble', 'scanInProgress = false;\n                    showBubble') if 'scanInProgress = false;\n                    showBubble' in s else s
+          s,n=re.subn(r'(scanInProgress = false;\s*)(showBubble\(intent.getStringExtra\("message"\)\);)',r'\1if (solutionView == null) cat.setCompoundDrawablesWithIntrinsicBounds(R.drawable.cat_ready, 0, 0, 0);\n                \2',s)
+          assert n==1
+          s=rep(s,'public void onDestroy() {','public void onDestroy() {\n        stopService(new Intent(this, ScreenCaptureService.class));')
+          p.write_text(s)
+          # Draw three compact ginger-cat vector assets.
+          res=Path("app/src/main/res/drawable")
+          res.mkdir(parents=True,exist_ok=True)
+          for state in ("ready","scanning","solved"):
+              paths=[("#E99B3E","M18,43 L14,8 L43,25 L77,25 L106,8 L102,43 Z"),
+                     ("#F4B75A","M60,22 C90,22 108,42 108,63 C108,88 88,102 60,102 C32,102 12,88 12,63 C12,42 30,22 60,22 Z"),
+                     ("#BC6B27","M40,26 L48,43 L52,26 Z M56,23 L60,42 L65,23 Z M70,26 L74,43 L82,26 Z"),
+                     ("#FFF0D4","M35,77 Q60,57 85,77 Q85,97 60,97 Q35,97 35,77 Z"),
+                     ("#B76D68","M53,68 Q60,64 67,68 L60,75 Z")]
+              if state=="solved":
+                  paths += [("#403126","M30,59 Q42,40 54,59 L49,61 Q42,50 35,61 Z M66,59 Q78,40 90,59 L85,61 Q78,50 71,61 Z"),("#70402D","M44,78 Q60,105 76,78 Z")]
+              else:
+                  paths += [("#403126","M35,48 Q42,42 49,48 L49,61 Q42,69 35,61 Z M71,48 Q78,42 85,48 L85,61 Q78,69 71,61 Z"),("#70402D","M50,80 Q60,88 70,80 L70,83 Q60,91 50,83 Z")]
+              if state=="ready":
+                  paths += [("#465564","M88,72 L112,94 L105,101 L81,79 Z"),("#465564","M79,30 A25,25 0 1,1 78.9,30 Z M79,36 A19,19 0 1,0 79.1,36 Z")]
+              if state=="scanning":
+                  paths += [("#5795D1","M16,93 L35,100 L33,105 L14,98 Z M43,102 L64,104 L64,109 L43,107 Z M73,103 L94,96 L96,101 L75,108 Z")]
+              xml='<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="56dp" android:height="56dp" android:viewportWidth="120" android:viewportHeight="110">'
+              for color,path in paths:
+                  xml+=f'<path android:fillColor="{color}" android:fillType="evenOdd" android:pathData="{path}"/>'
+              (res/f"cat_{state}.xml").write_text(xml+"</vector>")
+          PY
+
       - name: Build APK
         run: |
           set -euo pipefail
@@ -201,7 +308,7 @@ jobs:
           ./gradlew assembleDebug
 
       - name: Upload APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: meowdoku-helper-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
