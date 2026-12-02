@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper - Recovery 0.14
+name: Build Meowdoku Helper - Recovery 0.15
 
 on:
   workflow_dispatch:
@@ -121,8 +121,22 @@ jobs:
           p.write_text(s)
           p=Path("app/build.gradle")
           s=p.read_text()
-          s=rep(s,"versionCode 9","versionCode 14")
-          s=rep(s,"versionName '0.10'","versionName '0.14'")
+          s=rep(s,"versionCode 9","versionCode 15")
+          s=rep(s,"versionName '0.10'","versionName '0.15'")
+          p.write_text(s)
+          PY
+
+      - name: Enable 12 by 12 boards
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java")
+          s=p.read_text()
+          old="new int[]{8, 9, 10, 11}"
+          assert s.count(old)==1
+          s=s.replace(old,"new int[]{8, 9, 10, 11, 12}")
+          s=s.replace('Found " + fixedCount + " placed cat(s). Solved the remaining squares.', 'Solved " + n + "x" + n + ": found " + fixedCount + " placed cat(s), " + (n-fixedCount) + " suggestions.')
           p.write_text(s)
           PY
 
