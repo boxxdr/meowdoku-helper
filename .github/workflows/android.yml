@@ -422,11 +422,18 @@ jobs:
           from pathlib import Path
           p = Path("app/src/main/java/com/meowdoku/helper/CatOverlayService.java")
           s = p.read_text()
-          old = "                      for (int row = 0; row < n; row++) {\\n                          float x = left + (columns[row] + 0.5f) * step;\\n"
-          new = "                      for (int row = 0; row < n; row++) {\\n                          // Existing cats are fixed clues; only draw new suggestions.\\n                          if (columns[row] < 0) continue;\\n                          float x = left + (columns[row] + 0.5f) * step;\\n"
+          old = """                      for (int row = 0; row < n; row++) {
+                          float x = left + (columns[row] + 0.5f) * step;
+          """
+          new = """                      for (int row = 0; row < n; row++) {
+                          // Existing cats are fixed clues; only draw new suggestions.
+                          if (columns[row] < 0) continue;
+                          float x = left + (columns[row] + 0.5f) * step;
+          """
           if old not in s:
               raise SystemExit("Could not find the solution-overlay drawing loop.")
           p.write_text(s.replace(old, new, 1))
+          print("Updated overlay to skip existing cats.")
           PY
 
           python3 - <<'PY'
