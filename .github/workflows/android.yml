@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper - Bubble crash fix 0.21
+name: Build Meowdoku Helper - Interface refinement 0.22
 
 on:
   workflow_dispatch:
@@ -121,8 +121,8 @@ jobs:
           p.write_text(s)
           p=Path("app/build.gradle")
           s=p.read_text()
-          s=rep(s,"versionCode 9","versionCode 21")
-          s=rep(s,"versionName '0.10'","versionName '0.21'")
+          s=rep(s,"versionCode 9","versionCode 22")
+          s=rep(s,"versionName '0.10'","versionName '0.22'")
           p.write_text(s)
           PY
 
@@ -456,6 +456,102 @@ jobs:
           # If the original teardown uses another equivalent guard, preserve it.
           assert 'manager.addView(bubble, bubbleParams);' in s
           assert s.count('manager.addView(bubble, bubbleParams);')==1
+          p.write_text(s)
+          PY
+
+      - name: Refine bubble and floating cat controls
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          root=Path('app/src/main/java/com/meowdoku/helper')
+          def rep(a,b):
+              global s
+              assert s.count(a)==1,a
+              s=s.replace(a,b,1)
+          p=root/'BoardAnalyzer.java'; s=p.read_text()
+          rep('progress.accept(found + " existing cats; " + (best.size - found) + " placements verified.");', '''progress.accept(found + " existing cats; " + (best.size - found) + " placements verified.");
+                  int accounted = 0;
+                  for (int row = 0; row < best.size; row++) {
+                      if (best.solution[row] < 0) progress.accept("Cat " + (++accounted) + " of " + best.size + " found (already placed).");
+                  }
+                  for (int row = 0; row < best.size; row++) {
+                      if (best.solution[row] >= 0) progress.accept("Cat " + (++accounted) + " of " + best.size + " found.");
+                  }''')
+          p.write_text(s)
+          p=root/'CatOverlayService.java'; s=p.read_text()
+          a=s.index('private void positionBubble() {'); b=s.index('private void hideSolution()',a)
+          s=s[:a]+'''private void positionBubble() {
+                  if (bubble == null || cat == null) return;
+                  android.util.DisplayMetrics metrics = new android.util.DisplayMetrics();
+                  manager.getDefaultDisplay().getMetrics(metrics);
+                  int gap = Math.round(8 * metrics.density);
+                  int width = metrics.widthPixels;
+                  int catWidth = cat.getWidth();
+                  if (catWidth <= 0) {
+                      cat.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED);
+                      catWidth = cat.getMeasuredWidth();
+                  }
+                  int right = Math.max(0, width - catParams.x - catWidth - gap);
+                  int left = Math.max(0, catParams.x - gap);
+                  int available = Math.max(right, left);
+                  bubble.setMaxWidth(Math.max(1, available));
+                  bubble.measure(View.MeasureSpec.makeMeasureSpec(Math.max(1, available), View.MeasureSpec.AT_MOST), View.MeasureSpec.UNSPECIFIED);
+                  int bw = bubble.getMeasuredWidth();
+                  bubbleParams.x = right >= bw ? catParams.x + catWidth + gap : Math.max(0, catParams.x - gap - bw);
+                  bubbleParams.y = Math.max(0, Math.min(catParams.y, metrics.heightPixels - bubble.getMeasuredHeight()));
+                  if (bubble.isAttachedToWindow()) manager.updateViewLayout(bubble, bubbleParams);
+              }
+
+              '''+s[b:]
+          # Use a touchable popup anchored to the already attached overlay, not an activity dialog.
+          rep('int startX, startY;', '''int startX, startY;
+                      boolean held, dragged;
+                      final Runnable hold = () -> {
+                          held = true;
+                          showExitMenu();
+                      };''')
+          rep('touchY = event.getRawY();','''touchY = event.getRawY();
+                                  held = false;
+                                  dragged = false;
+                                  handler.postDelayed(hold, android.view.ViewConfiguration.getLongPressTimeout());''')
+          rep('case MotionEvent.ACTION_MOVE:', '''case MotionEvent.ACTION_MOVE:
+                                  if (held) return true;
+                                  if (Math.abs(event.getRawX() - touchX) >= 25 || Math.abs(event.getRawY() - touchY) >= 25) {
+                                      dragged = true;
+                                      handler.removeCallbacks(hold);
+                                  }
+                                  if (!dragged) return true;''')
+          rep('case MotionEvent.ACTION_UP:', '''case MotionEvent.ACTION_CANCEL:
+                                  handler.removeCallbacks(hold);
+                                  return true;
+                              case MotionEvent.ACTION_UP:
+                                  handler.removeCallbacks(hold);
+                                  if (held || dragged) return true;''')
+          rep('private void createBubble() {','''private android.widget.PopupWindow exitMenu;
+              private void showExitMenu() {
+                  if (exitMenu != null && exitMenu.isShowing()) return;
+                  android.widget.LinearLayout menu = new android.widget.LinearLayout(this);
+                  menu.setOrientation(android.widget.LinearLayout.VERTICAL);
+                  menu.setPadding(16, 8, 16, 8);
+                  android.widget.Button exit = new android.widget.Button(this);
+                  exit.setText("Exit Helper");
+                  android.widget.Button cancel = new android.widget.Button(this);
+                  cancel.setText("Cancel");
+                  menu.addView(exit);
+                  menu.addView(cancel);
+                  exitMenu = new android.widget.PopupWindow(menu, WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, true);
+                  exitMenu.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0xFFF5F5F5));
+                  exitMenu.setOutsideTouchable(true);
+                  exit.setOnClickListener(v -> { exitMenu.dismiss(); stopSelf(); });
+                  cancel.setOnClickListener(v -> exitMenu.dismiss());
+                  try { exitMenu.showAsDropDown(cat); }
+                  catch (RuntimeException e) { android.util.Log.e("MeowdokuHelper", "Exit menu failed", e); }
+              }
+
+              private void createBubble() {''')
+          rep('public void onDestroy() {','''public void onDestroy() {
+                  if (exitMenu != null) { exitMenu.dismiss(); exitMenu = null; }''')
           p.write_text(s)
           PY
 
