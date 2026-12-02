@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper - Direct grid detection 0.20
+name: Build Meowdoku Helper - Bubble crash fix 0.21
 
 on:
   workflow_dispatch:
@@ -121,8 +121,8 @@ jobs:
           p.write_text(s)
           p=Path("app/build.gradle")
           s=p.read_text()
-          s=rep(s,"versionCode 9","versionCode 20")
-          s=rep(s,"versionName '0.10'","versionName '0.20'")
+          s=rep(s,"versionCode 9","versionCode 21")
+          s=rep(s,"versionName '0.10'","versionName '0.21'")
           p.write_text(s)
           PY
 
@@ -417,6 +417,45 @@ jobs:
           p.write_text(s)
           p=root/'ScreenCaptureService.java'; s=p.read_text()
           rep('BoardAnalyzer.analyze(screenshot);','BoardAnalyzer.analyze(screenshot, message -> handler.post(() -> { if (!finished && busy) progress(message); }));')
+          p.write_text(s)
+          PY
+
+      - name: Fix duplicate message window crash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          p=Path('app/src/main/java/com/meowdoku/helper/CatOverlayService.java')
+          s=p.read_text()
+          def replace(a,b):
+              global s
+              assert s.count(a)==1, a
+              s=s.replace(a,b,1)
+          # A single attached bubble for the entire overlay service lifetime.
+          replace('createBubble();', '''createBubble();
+                  bubble.setVisibility(android.view.View.INVISIBLE);
+                  manager.addView(bubble, bubbleParams);''')
+          a=s.index('private void showBubble(')
+          b=s.index('private void positionBubble(',a)
+          s=s[:a]+'''private void showBubble(String message) {
+                  if (message == null || bubble == null) return;
+                  if (hideBubble != null) handler.removeCallbacks(hideBubble);
+                  bubble.setText(message);
+                  positionBubble();
+                  bubble.setVisibility(android.view.View.VISIBLE);
+                  hideBubble = () -> {
+                      if (bubble != null) bubble.setVisibility(android.view.View.INVISIBLE);
+                  };
+                  handler.postDelayed(hideBubble, message.startsWith("Solution hidden") || message.startsWith("Starting") ? 2000 : message.startsWith("Solved") || message.startsWith("All ") ? 3000 : 5000);
+              }
+
+              '''+s[b:]
+          # Keep the existing teardown, but remove the bubble synchronously exactly once.
+          s,n=re.subn(r'if\s*\(bubble\s*!=\s*null\s*&&\s*bubble\.isAttachedToWindow\(\)\)\s*manager\.removeView\(bubble\);', 'if (bubble != null) { manager.removeViewImmediate(bubble); bubble = null; }',s)
+          # If the original teardown uses another equivalent guard, preserve it.
+          assert 'manager.addView(bubble, bubbleParams);' in s
+          assert s.count('manager.addView(bubble, bubbleParams);')==1
           p.write_text(s)
           PY
 
