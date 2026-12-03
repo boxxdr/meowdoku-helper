@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper - Detective edition 0.26
+name: Build Meowdoku Helper - Detective edition 0.27
 
 on:
   workflow_dispatch:
@@ -121,8 +121,8 @@ jobs:
           p.write_text(s)
           p=Path("app/build.gradle")
           s=p.read_text()
-          s=rep(s,"versionCode 9","versionCode 26")
-          s=rep(s,"versionName '0.10'","versionName '0.26'")
+          s=rep(s,"versionCode 9","versionCode 27")
+          s=rep(s,"versionName '0.10'","versionName '0.27'")
           p.write_text(s)
           PY
 
@@ -135,7 +135,7 @@ jobs:
           s=p.read_text()
           old="new int[]{8, 9, 10, 11}"
           assert s.count(old)==1
-          s=s.replace(old,"new int[]{8, 9, 10, 11, 12}")
+          s=s.replace(old,"new int[]{7, 8, 9, 10, 11, 12}")
           s=s.replace('Found " + fixedCount + " placed cat(s). Solved the remaining squares.', 'Solved " + n + "x" + n + ": found " + fixedCount + " placed cat(s), " + (n-fixedCount) + " suggestions.')
           p.write_text(s)
           PY
@@ -322,9 +322,9 @@ jobs:
                   return analyze(bitmap, message -> {});
               }
               public static Result analyze(Bitmap bitmap, java.util.function.Consumer<String> progress) {''')
-          rep('for (int n : new int[]{8, 9, 10, 11, 12}) {','''progress.accept("Counting puzzle squares...");
+          rep('for (int n : new int[]{7, 8, 9, 10, 11, 12}) {','''progress.accept("Counting puzzle squares...");
                   int detected = detectSize(bitmap);
-                  int[] sizes = detected == 0 ? new int[]{8,9,10,11,12} : new int[]{detected,8,9,10,11,12};
+                  int[] sizes = detected == 0 ? new int[]{7,8,9,10,11,12} : new int[]{detected,7,8,9,10,11,12};
                   progress.accept(detected == 0 ? "Locating puzzle grid..." : "Checking detected " + detected + "x" + detected + " grid...");
                   for (int index = 0; index < sizes.length; index++) {
                       int n = sizes[index];
@@ -357,7 +357,7 @@ jobs:
                       boolean tile = Math.max(r, Math.max(g, bl)) - Math.min(r, Math.min(g, bl)) >= 22;
                       if (tile && run < 0) run = i;
                       if (!tile && run >= 0) {
-                          if (i - run >= width * 0.045 && i - run <= width * 0.14) {
+                          if (i - run >= width * 0.045 && i - run <= width * 0.15) {
                               int center = (run + i) / 2;
                               if (first < 0) first = run;
                               last = i;
@@ -368,7 +368,7 @@ jobs:
                           run = -1;
                       }
                   }
-                  if (count < 8 || count > 12 || last - first < width * 0.90 || last - first > width * 0.99 || maxGap > minGap * 1.12) return 0;
+                  if (count < 7 || count > 12 || last - first < width * 0.90 || last - first > width * 0.99 || maxGap > minGap * 1.12) return 0;
                   return count;
               }
               private static int detectSize(Bitmap b) {
@@ -384,7 +384,7 @@ jobs:
                       if (n != 0) cols[n]++;
                   }
                   int winner = 0;
-                  for (int n = 8; n <= 12; n++) {
+                  for (int n = 7; n <= 12; n++) {
                       if (rows[n] >= 5 && cols[n] >= 5) {
                           if (winner != 0) return 0;
                           winner = n;
