@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper - Detective edition 0.24
+name: Build Meowdoku Helper - Detective edition 0.26
 
 on:
   workflow_dispatch:
@@ -121,8 +121,8 @@ jobs:
           p.write_text(s)
           p=Path("app/build.gradle")
           s=p.read_text()
-          s=rep(s,"versionCode 9","versionCode 24")
-          s=rep(s,"versionName '0.10'","versionName '0.24'")
+          s=rep(s,"versionCode 9","versionCode 26")
+          s=rep(s,"versionName '0.10'","versionName '0.26'")
           p.write_text(s)
           PY
 
@@ -140,12 +140,11 @@ jobs:
           p.write_text(s)
           PY
 
-      - name: Refine tile sampling and restore icon
+      - name: Refine tile sampling
         run: |
           set -euo pipefail
           python3 - <<'PY'
           from pathlib import Path
-          import zipfile,re
           p=Path("app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java")
           s=p.read_text()
           assert s.count('new double[]{-0.28, 0.28}')==2
@@ -170,26 +169,6 @@ jobs:
                                 }
                             }
                             result.quality = error + (255 - gutter / count) * 0.35;''')
-          p.write_text(s)
-          res=Path("app/src/main/res")
-          with zipfile.ZipFile("meowdoku-icon-assets.zip") as z:
-              copied=0
-              for name in z.namelist():
-                  parts=Path(name).parts
-                  if len(parts)<2 or not parts[-2].startswith("mipmap-") or not parts[-1].endswith(".png"):
-                      continue
-                  dest=res/parts[-2]/parts[-1]
-                  dest.parent.mkdir(parents=True,exist_ok=True)
-                  dest.write_bytes(z.read(name))
-                  copied+=1
-              assert copied, "No launcher PNGs in icon archive"
-          icons=list((res/"mipmap-mdpi").glob("*.png"))
-          assert icons, "Missing mdpi launcher icon"
-          icon=next((x for x in icons if x.stem=="ic_launcher"),icons[0])
-          p=Path("app/src/main/AndroidManifest.xml")
-          s=p.read_text()
-          s=re.sub(r'\s+android:(?:icon|roundIcon)="[^"]*"', '',s)
-          s=s.replace("<application", '<application android:icon="@mipmap/'+icon.stem+'"',1)
           p.write_text(s)
           PY
 
@@ -775,7 +754,7 @@ jobs:
                   int existing = 0;
                   for (int col : result.solution) if (col < 0) existing++;
                   double seconds = (android.os.SystemClock.elapsedRealtime() - solveStarted) / 1000.0;
-                  return String.format(java.util.Locale.US, "Solved %dx%d puzzle!\\nExisting cats: %d\\nNew cats found: %d\\nTotal: %d of %d\\nSolved in %.2f seconds", result.size, result.size, existing, result.size-existing, result.size, result.size, seconds);
+                  return String.format(java.util.Locale.US, "Solved %dx%d puzzle!\\nExisting cats: %d\\nNew cats found: %d\\nTotal: %d of %d\\nScan + solve: %.2f seconds", result.size, result.size, existing, result.size-existing, result.size, result.size, seconds);
               }
               private void deliver(BoardAnalyzer.Result result) {''')
           p.write_text(s)
@@ -797,23 +776,35 @@ jobs:
                       if (d instanceof android.graphics.drawable.Animatable) ((android.graphics.drawable.Animatable)d).stop();
                   }''')
           # Leave summary visible a little longer than a short status.
-          s=rep(s,'message.startsWith("Solved") || message.startsWith("All ") ? 3000','message.startsWith("Solved") || message.startsWith("All ") ? 5000')
+          s=rep(s,'message.startsWith("Solved") || message.startsWith("All ") ? 3000','message.startsWith("Solved") || message.startsWith("All ") ? 6000')
           p.write_text(s)
           # Animate only the magnifier, keeping the cat and its touch target stationary.
           p=res/'drawable/cat_scanning.xml'; s=p.read_text()
           s=s.replace('</vector>','''<group android:name="orbit" android:pivotX="60" android:pivotY="56">
-          <path android:fillColor="#465564" android:pathData="M83,65 L99,81 L94,86 L78,70 Z"/>
+          <path android:fillColor="#465564" android:pathData="M69,74 L75,74 L75,96 L69,96 Z"/>
           <path android:fillColor="#465564" android:fillType="evenOdd" android:pathData="M72,36 A20,20 0 1,1 71.9,36 Z M72,41 A15,15 0 1,0 72.1,41 Z"/>
           </group></vector>''')
           (res/'drawable/cat_scanning_base.xml').write_text(s)
           p.write_text('<animated-vector xmlns:android="http://schemas.android.com/apk/res/android" android:drawable="@drawable/cat_scanning_base"><target android:name="orbit" android:animation="@animator/magnifier_orbit"/></animated-vector>')
           (res/'animator').mkdir(exist_ok=True)
-          (res/'animator/magnifier_orbit.xml').write_text('<objectAnimator xmlns:android="http://schemas.android.com/apk/res/android" android:propertyName="rotation" android:valueFrom="0" android:valueTo="360" android:valueType="floatType" android:duration="1100" android:repeatCount="-1" android:interpolator="@android:interpolator/linear"/>')
+          import math
+          axes=[]
+          for axis, fn in [('translateX', math.cos), ('translateY', math.sin)]:
+              frames=''.join(f'<keyframe android:fraction="{i/24:.8f}" android:value="{9*fn(2*math.pi*i/24):.5f}"/>' for i in range(25))
+              axes.append(f'<propertyValuesHolder android:propertyName="{axis}" android:valueType="floatType">{frames}</propertyValuesHolder>')
+          (res/'animator/magnifier_orbit.xml').write_text('<objectAnimator xmlns:android="http://schemas.android.com/apk/res/android" android:duration="1100" android:repeatCount="-1" android:interpolator="@android:interpolator/linear">'+''.join(axes)+'</objectAnimator>')
           # Embed the new launcher artwork directly in the self-contained workflow.
           icon=base64.b64decode(ICON_DATA)
-          for folder in res.glob('mipmap-*'):
-              for p in folder.glob('*.png'):
-                  p.write_bytes(icon)
+          for density in ('mdpi','hdpi','xhdpi','xxhdpi','xxxhdpi'):
+              folder=res/('mipmap-'+density)
+              folder.mkdir(parents=True,exist_ok=True)
+              (folder/'ic_launcher.png').write_bytes(icon)
+          import re
+          manifest=Path('app/src/main/AndroidManifest.xml')
+          xml=manifest.read_text()
+          xml=re.sub(r'\s+android:(?:icon|roundIcon)="[^"]*"', '', xml)
+          xml=xml.replace('<application', '<application android:icon="@mipmap/ic_launcher"', 1)
+          manifest.write_text(xml)
 
           PY
 
