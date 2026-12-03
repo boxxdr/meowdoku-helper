@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper - Detective edition 0.28
+name: Build Meowdoku Helper - Performance edition 0.29
 
 on:
   workflow_dispatch:
@@ -326,6 +326,15 @@ jobs:
                   Result seven = detectSeven(bitmap, progress);
                   if (seven != null) return seven;
                   int detected = detectSize(bitmap);
+                  if (detected >= 8) {
+                      Result direct = detectDirect(detected, bitmap, progress);
+                      if (direct != null) return direct;
+                  }
+                  for (int size=8; size<=12; size++) {
+                      if (size == detected) continue;
+                      Result direct = detectDirect(size, bitmap, progress);
+                      if (direct != null) return direct;
+                  }
                   int[] sizes = detected == 0 ? new int[]{7,8,9,10,11,12} : new int[]{detected,7,8,9,10,11,12};
                   progress.accept(detected == 0 ? "Locating puzzle grid..." : "Checking detected " + detected + "x" + detected + " grid...");
                   for (int index = 0; index < sizes.length; index++) {
@@ -439,6 +448,57 @@ jobs:
                   if(result==null) progress.accept("Refining grid detection...");
                   return result;
               }
+              private static double[] directLine(int n, Bitmap b, boolean horizontal, int fixed, int start, int end) {
+                  double w = b.getWidth();
+                  double[] centers = new double[n];
+                  int run = -1, count = 0;
+                  for (int i = start; i <= end; i++) {
+                      int c = i == end ? Color.WHITE : b.getPixel(horizontal ? i : fixed, horizontal ? fixed : i);
+                      int r = Color.red(c), g = Color.green(c), bl = Color.blue(c);
+                      boolean tile = Math.max(r, Math.max(g, bl)) - Math.min(r, Math.min(g, bl)) >= 22;
+                      if (tile && run < 0) run = i;
+                      if (!tile && run >= 0) {
+                          if (i-run >= w*.095*7/n && i-run <= w*.145*7/n) {
+                              if (count == n) return null;
+                              centers[count++] = (run+i-1)*.5;
+                          }
+                          run = -1;
+                      }
+                  }
+                  if (count != n) return null;
+                  double pitch = (centers[n-1]-centers[0])/(n-1);
+                  if (pitch < w*.12*7/n || pitch > w*.145*7/n) return null;
+                  for (int j=1;j<n;j++) if (Math.abs(centers[j]-centers[0]-j*pitch)>pitch*.055) return null;
+                  return new double[]{centers[0]-pitch*.5,pitch};
+              }
+              private static Result detectDirect(int n, Bitmap b, java.util.function.Consumer<String> progress) {
+                  int w=b.getWidth(), h=b.getHeight(), stride=Math.max(2,w/100);
+                  int start=(int)(h*.18), end=Math.min(h,(int)(h*.44+w));
+                  java.util.ArrayList<double[]> horizontal=new java.util.ArrayList<>(), vertical=new java.util.ArrayList<>();
+                  for(int y=start;y<end;y+=stride) {
+                      double[] a=directLine(n,b,true,y,0,w);
+                      if(a!=null && Math.abs(a[0]+(n*.5)*a[1]-w*.5)<w*.025) horizontal.add(a);
+                  }
+                  double[] x=sevenFit(horizontal,w);
+                  if(x==null) return null;
+                  for(int col=0;col<n;col++) {
+                      for(double offset : new double[]{-.36,-.24,0,.24,.36}) {
+                          int px=(int)(x[0]+(col+.5+offset)*x[1]);
+                          if(px<0 || px>=w) continue;
+                          double[] a=directLine(n,b,false,px,start,end);
+                          if(a!=null && Math.abs(a[1]-x[1])<w*.004) vertical.add(a);
+                      }
+                  }
+                  double[] y=sevenFit(vertical,w);
+                  if(y==null) return null;
+                  double side=n*(x[1]+y[1])*.5;
+                  double left=x[0]+(n*.5)*x[1]-side*.5, top=y[0]+(n*.5)*y[1]-side*.5;
+                  if(left<0 || top<0 || left+side>=w || top+side>=h) return null;
+                  progress.accept(n+"x"+n+" puzzle detected. Solving...");
+                  Result result=testPosition(b,n,left,top,side);
+                  if(result==null) progress.accept("Refining grid detection...");
+                  return result;
+              }
               private static int detectSize(Bitmap b) {
                   int w = b.getWidth(), h = b.getHeight();
                   int[] rows = new int[13], cols = new int[13];
@@ -461,6 +521,18 @@ jobs:
                   return winner;
               }
               private static Result testPosition(''')
+          rep('public static Result analyze(Bitmap bitmap) {', '''private static final ThreadLocal<long[]> solveNanos = ThreadLocal.withInitial(() -> new long[1]);
+              public static Result analyze(Bitmap bitmap) {''')
+          rep('progress.accept("Counting puzzle squares...");', 'solveNanos.get()[0] = 0;\n        progress.accept("Counting puzzle squares...");')
+          rep('int[] solution = solve(n, regions, fixed);', '''long mathStart = System.nanoTime();
+                  int[] solution = solve(n, regions, fixed);
+                  solveNanos.get()[0] += System.nanoTime() - mathStart;''')
+          # Record cumulative mathematical time on each successful candidate, and on the final fallback result.
+          rep('result.size = n;', 'result.size = n;\n        result.mathNanos = solveNanos.get()[0];')
+          rep('return best;', 'best.mathNanos = solveNanos.get()[0];\n        return best;')
+          import re
+          s, count = re.subn(r'(class Result\s*\{)', r'\1\n        public long mathNanos;', s, count=1)
+          assert count == 1, 'Result class not found'
           p.write_text(s)
           p=root/'ScreenCaptureService.java'; s=p.read_text()
           rep('BoardAnalyzer.analyze(screenshot);','BoardAnalyzer.analyze(screenshot, message -> handler.post(() -> { if (!finished && busy) progress(message); }));')
@@ -822,7 +894,7 @@ jobs:
                   int existing = 0;
                   for (int col : result.solution) if (col < 0) existing++;
                   double seconds = (android.os.SystemClock.elapsedRealtime() - solveStarted) / 1000.0;
-                  return String.format(java.util.Locale.US, "Solved %dx%d puzzle!\\nExisting cats: %d\\nNew cats found: %d\\nTotal: %d of %d\\nScan + solve: %.2f seconds", result.size, result.size, existing, result.size-existing, result.size, result.size, seconds);
+                  return String.format(java.util.Locale.US, "Solved %dx%d puzzle!\\nExisting cats: %d\\nNew cats found: %d\\nTotal: %d of %d\\nScan + solve: %.2f seconds\\nRecognition + overhead: %.2f s\\nMath solver: %.3f s", result.size, result.size, existing, result.size-existing, result.size, result.size, seconds, Math.max(0, seconds - result.mathNanos / 1e9), result.mathNanos / 1e9);
               }
               private void deliver(BoardAnalyzer.Result result) {''')
           p.write_text(s)
