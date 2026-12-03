@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper - Detective edition 0.27
+name: Build Meowdoku Helper - Detective edition 0.28
 
 on:
   workflow_dispatch:
@@ -122,7 +122,7 @@ jobs:
           p=Path("app/build.gradle")
           s=p.read_text()
           s=rep(s,"versionCode 9","versionCode 27")
-          s=rep(s,"versionName '0.10'","versionName '0.27'")
+          s=rep(s,"versionName '0.10'","versionName '0.28'")
           p.write_text(s)
           PY
 
@@ -323,6 +323,8 @@ jobs:
               }
               public static Result analyze(Bitmap bitmap, java.util.function.Consumer<String> progress) {''')
           rep('for (int n : new int[]{7, 8, 9, 10, 11, 12}) {','''progress.accept("Counting puzzle squares...");
+                  Result seven = detectSeven(bitmap, progress);
+                  if (seven != null) return seven;
                   int detected = detectSize(bitmap);
                   int[] sizes = detected == 0 ? new int[]{7,8,9,10,11,12} : new int[]{detected,7,8,9,10,11,12};
                   progress.accept(detected == 0 ? "Locating puzzle grid..." : "Checking detected " + detected + "x" + detected + " grid...");
@@ -370,6 +372,72 @@ jobs:
                   }
                   if (count < 7 || count > 12 || last - first < width * 0.90 || last - first > width * 0.99 || maxGap > minGap * 1.12) return 0;
                   return count;
+              }
+              // Fit seven regularly spaced tile centres on independent scan lines.
+              private static double[] sevenLine(Bitmap b, boolean horizontal, int fixed, int start, int end) {
+                  double w = b.getWidth();
+                  double[] centers = new double[7];
+                  int run = -1, count = 0;
+                  for (int i = start; i <= end; i++) {
+                      int c = i == end ? Color.WHITE : b.getPixel(horizontal ? i : fixed, horizontal ? fixed : i);
+                      int r = Color.red(c), g = Color.green(c), bl = Color.blue(c);
+                      boolean tile = Math.max(r, Math.max(g, bl)) - Math.min(r, Math.min(g, bl)) >= 22;
+                      if (tile && run < 0) run = i;
+                      if (!tile && run >= 0) {
+                          if (i-run >= w*.095 && i-run <= w*.145) {
+                              if (count == 7) return null;
+                              centers[count++] = (run+i-1)*.5;
+                          }
+                          run = -1;
+                      }
+                  }
+                  if (count != 7) return null;
+                  double pitch = (centers[6]-centers[0])/6;
+                  if (pitch < w*.12 || pitch > w*.145) return null;
+                  for (int j=1;j<7;j++) if (Math.abs(centers[j]-centers[0]-j*pitch)>pitch*.055) return null;
+                  return new double[]{centers[0]-pitch*.5,pitch};
+              }
+              private static double[] sevenFit(java.util.ArrayList<double[]> lines, double w) {
+                  double[] best = null;
+                  int votes = 0;
+                  for (double[] a : lines) {
+                      int n=0; double origin=0, pitch=0;
+                      for (double[] b : lines) {
+                          if (Math.abs(a[0]-b[0])<w*.008 && Math.abs(a[1]-b[1])<w*.003) {
+                              n++; origin+=b[0]; pitch+=b[1];
+                          }
+                      }
+                      if (n>votes) { votes=n; best=new double[]{origin/n,pitch/n}; }
+                  }
+                  return votes>=5 ? best : null;
+              }
+              private static Result detectSeven(Bitmap b, java.util.function.Consumer<String> progress) {
+                  int w=b.getWidth(), h=b.getHeight(), stride=Math.max(2,w/100);
+                  int start=(int)(h*.18), end=Math.min(h,(int)(h*.44+w));
+                  java.util.ArrayList<double[]> horizontal=new java.util.ArrayList<>(), vertical=new java.util.ArrayList<>();
+                  for(int y=start;y<end;y+=stride) {
+                      double[] a=sevenLine(b,true,y,0,w);
+                      if(a!=null && Math.abs(a[0]+3.5*a[1]-w*.5)<w*.025) horizontal.add(a);
+                  }
+                  double[] x=sevenFit(horizontal,w);
+                  if(x==null) return null;
+                  for(int col=0;col<7;col++) {
+                      for(double offset : new double[]{-.36,-.24,0,.24,.36}) {
+                          int px=(int)(x[0]+(col+.5+offset)*x[1]);
+                          if(px<0 || px>=w) continue;
+                          double[] a=sevenLine(b,false,px,start,end);
+                          if(a!=null && Math.abs(a[1]-x[1])<w*.004) vertical.add(a);
+                      }
+                  }
+                  double[] y=sevenFit(vertical,w);
+                  if(y==null) return null;
+                  double side=7*(x[1]+y[1])*.5;
+                  double left=x[0]+3.5*x[1]-side*.5, top=y[0]+3.5*y[1]-side*.5;
+                  if(left<0 || top<0 || left+side>=w || top+side>=h) return null;
+                  progress.accept("7x7 puzzle detected. Solving...");
+                  Result result=testPosition(b,7,left,top,side);
+                  if(result==null) progress.accept("Refining grid detection...");
+                  return result;
               }
               private static int detectSize(Bitmap b) {
                   int w = b.getWidth(), h = b.getHeight();
