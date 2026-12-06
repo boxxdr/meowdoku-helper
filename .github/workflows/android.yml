@@ -1,9 +1,9 @@
-name: Build Meowdoku Helper - Performance edition 0.29
+name: Build Meowdoku Helper - Auto-place edition 0.30
 
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [auto-place-v030]
 
 jobs:
   build:
@@ -946,6 +946,138 @@ jobs:
           xml=xml.replace('<application', '<application android:icon="@mipmap/ic_launcher"', 1)
           manifest.write_text(xml)
 
+          PY
+
+      - name: Optional automatic placement
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          root=Path('app/src/main/java/com/meowdoku/helper')
+          res=Path('app/src/main/res')
+          (res/'xml').mkdir(exist_ok=True)
+          (res/'xml/auto_place.xml').write_text('<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android" android:accessibilityEventTypes="typeWindowStateChanged" android:accessibilityFeedbackType="feedbackGeneric" android:canPerformGestures="true" android:canRetrieveWindowContent="true" android:notificationTimeout="0"/>')
+          p=Path('app/src/main/AndroidManifest.xml')
+          s=p.read_text()
+          assert s.count('</application>')==1
+          s=s.replace('</application>','<service android:name=".AutoPlaceService" android:label="Meowdoku Helper auto placement" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE" android:exported="true"><intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter><meta-data android:name="android.accessibilityservice" android:resource="@xml/auto_place"/></service></application>')
+          p.write_text(s)
+          (root/'AutoPlaceService.java').write_text('''package com.meowdoku.helper;
+          import android.accessibilityservice.AccessibilityService;
+          import android.accessibilityservice.GestureDescription;
+          import android.graphics.Path;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.view.accessibility.AccessibilityEvent;
+          import android.view.accessibility.AccessibilityNodeInfo;
+          public class AutoPlaceService extends AccessibilityService {
+              private static AutoPlaceService active;
+              private final Handler h = new Handler(Looper.getMainLooper());
+              private int generation;
+              private boolean running;
+              private Runnable done;
+              public static boolean available() { return active != null; }
+              public static boolean busy() { return active != null && active.running; }
+              public static void cancel() { if (active != null) active.stopRun(); }
+              private void stopRun() {
+                  generation++; running=false; h.removeCallbacksAndMessages(null);
+                  Runnable callback=done; done=null; if(callback!=null) callback.run();
+              }
+              @Override protected void onServiceConnected() { active=this; }
+              @Override public void onAccessibilityEvent(AccessibilityEvent e) {
+                  if(running && !inGame()) stopRun();
+              }
+              @Override public void onInterrupt() { stopRun(); }
+              @Override public void onDestroy() { stopRun(); if(active==this) active=null; super.onDestroy(); }
+              private boolean inGame() {
+                  AccessibilityNodeInfo node=getRootInActiveWindow();
+                  if(node==null) return false;
+                  try { return "com.oakever.meowdoku".contentEquals(node.getPackageName()==null?"":node.getPackageName()); }
+                  finally { node.recycle(); }
+              }
+              public static boolean start(float[] xs,float[] ys,Runnable callback) {
+                  AutoPlaceService a=active;
+                  if(a==null || a.running || !a.inGame() || xs.length==0 || xs.length!=ys.length) return false;
+                  a.running=true; a.done=callback; int token=++a.generation;
+                  a.h.postDelayed(()->a.next(xs,ys,0,token),250);
+                  return true;
+              }
+              private void next(float[] xs,float[] ys,int i,int token) {
+                  if(token!=generation || !running) return;
+                  if(i>=xs.length || !inGame()) { stopRun(); return; }
+                  Path p=new Path(); p.moveTo(xs[i],ys[i]);
+                  GestureDescription g=new GestureDescription.Builder()
+                      .addStroke(new GestureDescription.StrokeDescription(p,0,45))
+                      .addStroke(new GestureDescription.StrokeDescription(p,125,45)).build();
+                  boolean accepted=dispatchGesture(g,new GestureResultCallback(){
+                      @Override public void onCompleted(GestureDescription d) {
+                          if(token==generation) h.postDelayed(()->next(xs,ys,i+1,token),350);
+                      }
+                      @Override public void onCancelled(GestureDescription d) { if(token==generation) stopRun(); }
+                  },h);
+                  if(!accepted) stopRun();
+              }
+          }
+          ''')
+          p=root/'CatOverlayService.java'; s=p.read_text()
+          def rep(a,b):
+              global s
+              assert s.count(a)==1,a
+              s=s.replace(a,b,1)
+          rep('private android.widget.PopupWindow exitMenu;', '''private boolean autoPlace;
+              private boolean autoArmed;
+              private android.widget.PopupWindow exitMenu;''')
+          rep('android.widget.Button exit = new android.widget.Button(this);','''android.widget.Switch auto = new android.widget.Switch(this);
+                  auto.setText("Automatic cat placement");
+                  auto.setChecked(autoPlace);
+                  menu.addView(auto);
+                  auto.setOnCheckedChangeListener((button, enabled) -> {
+                      autoPlace=enabled;
+                      if (!enabled) { autoArmed=false; AutoPlaceService.cancel(); }
+                      if (enabled && !AutoPlaceService.available()) {
+                          autoPlace=false; auto.setChecked(false);
+                          exitMenu.dismiss();
+                          showBubble("Enable Meowdoku Helper auto placement in Accessibility, then turn on this switch.");
+                          Intent settings=new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS);
+                          settings.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                          startActivity(settings);
+                      }
+                  });
+                  android.widget.Button exit = new android.widget.Button(this);''')
+          rep('if (dx < 25 && dy < 25) {','''if (dx < 25 && dy < 25) {
+                                      if (AutoPlaceService.busy()) { AutoPlaceService.cancel(); return true; }''')
+          rep('scanInProgress = true;','''scanInProgress = true;
+                                          autoArmed=autoPlace && AutoPlaceService.available();''')
+          rep('solutionView = new SolutionView(this, n, columns,','''if (autoArmed) {
+                      autoArmed=false;
+                      float cell=side*screenWidth/n;
+                      int count=0;
+                      for(int col:columns) if(col>=0 && col<n) count++;
+                      float[] xs=new float[count], ys=new float[count];
+                      int j=0;
+                      int[] loc=new int[2]; cat.getLocationOnScreen(loc);
+                      boolean obstructed=false;
+                      for(int row=0;row<n;row++) {
+                          int col=columns[row]; if(col<0 || col>=n) continue;
+                          xs[j]=left*screenWidth+(col+0.5f)*cell;
+                          ys[j]=top*screenHeight+(row+0.5f)*cell;
+                          if(xs[j]>=loc[0] && xs[j]<loc[0]+cat.getWidth() && ys[j]>=loc[1] && ys[j]<loc[1]+cat.getHeight()) obstructed=true;
+                          j++;
+                      }
+                      if(!obstructed && AutoPlaceService.start(xs,ys,()->{
+                          scanInProgress=false;
+                          showBubble("Auto placement stopped or finished. Check the board.");
+                      })) return;
+                  }
+                  solutionView = new SolutionView(this, n, columns,''')
+          rep('public void onDestroy() {','''public void onDestroy() {
+                  autoArmed=false; AutoPlaceService.cancel();''')
+          p.write_text(s)
+          p=Path('app/build.gradle'); s=p.read_text()
+          import re
+          s=re.sub(r'versionCode\s+\d+', 'versionCode 30',s)
+          s=re.sub(r"versionName\s+'[^']+'", "versionName '0.30'",s)
+          p.write_text(s)
           PY
 
       - name: Build APK
