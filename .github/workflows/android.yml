@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper - Auto-place edition 0.30
+name: Build Meowdoku Helper - Permanent signing edition 0.31
 
 on:
   workflow_dispatch:
@@ -1075,8 +1075,8 @@ jobs:
           p.write_text(s)
           p=Path('app/build.gradle'); s=p.read_text()
           import re
-          s=re.sub(r'versionCode\s+\d+', 'versionCode 30',s)
-          s=re.sub(r"versionName\s+'[^']+'", "versionName '0.30'",s)
+          s=re.sub(r'versionCode\s+\d+', 'versionCode 31',s)
+          s=re.sub(r"versionName\s+'[^']+'", "versionName '0.31'",s)
           p.write_text(s)
           PY
 
@@ -1086,6 +1086,27 @@ jobs:
           sdkmanager "platforms;android-35" "build-tools;35.0.0"
           gradle wrapper --gradle-version 8.9
           ./gradlew assembleDebug
+
+      - name: Sign APK with permanent key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          for name in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [ -z "${!name}" ]; then echo "Missing signing secret: $name"; exit 1; fi
+          done
+          ks="$(mktemp)"
+          trap 'rm -f "$ks"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$ks"
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          "$signer" sign --ks "$ks" --ks-key-alias "$KEY_ALIAS" --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEY_PASSWORD --out "${apk%.apk}-signed.apk" "$apk"
+          "$signer" verify --verbose --print-certs "${apk%.apk}-signed.apk"
+          mv "${apk%.apk}-signed.apk" "$apk"
 
       - name: Upload APK
         uses: actions/upload-artifact@v6
