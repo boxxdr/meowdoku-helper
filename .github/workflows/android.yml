@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper - Fresh screenshot retry edition 0.32
+name: Build Meowdoku Helper - Triple scan edition 0.33
 
 on:
   workflow_dispatch:
@@ -1075,12 +1075,12 @@ jobs:
           p.write_text(s)
           p=Path('app/build.gradle'); s=p.read_text()
           import re
-          s=re.sub(r'versionCode\s+\d+', 'versionCode 32',s)
-          s=re.sub(r"versionName\s+'[^']+'", "versionName '0.32'",s)
+          s=re.sub(r'versionCode\s+\d+', 'versionCode 33',s)
+          s=re.sub(r"versionName\s+'[^']+'", "versionName '0.33'",s)
           p.write_text(s)
           PY
 
-      - name: Retry fast detection on a fresh screenshot
+      - name: Three fast scans and sad detective
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -1090,21 +1090,23 @@ jobs:
               assert s.count(a)==1,a
               return s.replace(a,b,1)
           p=root/'BoardAnalyzer.java'; s=p.read_text()
-          s=rep(s,'public static Result analyze(Bitmap bitmap, java.util.function.Consumer<String> progress) {','''public static Result analyze(Bitmap bitmap, java.util.function.Consumer<String> progress) {
-                  return analyze(bitmap, progress, true);
-              }
-              public static Result analyze(Bitmap bitmap, java.util.function.Consumer<String> progress, boolean allowFallback) {''')
-          s=rep(s,'int[] sizes = detected == 0 ?', 'if (!allowFallback) return null;\n        int[] sizes = detected == 0 ?')
+          a=s.index('int[] sizes = detected == 0 ?')
+          b=s.index('return best;',a)+len('return best;')
+          s=s[:a]+'return null;'+s[b:]
           p.write_text(s)
           p=root/'ScreenCaptureService.java'; s=p.read_text()
-          s=rep(s,'private long solveStarted;', 'private long solveStarted;\n    private boolean retried;')
-          s=rep(s,'busy = true;', 'busy = true;\n        retried = false;')
-          s=rep(s,'solveStarted = android.os.SystemClock.elapsedRealtime();','if (!retried) solveStarted = android.os.SystemClock.elapsedRealtime();')
-          s=rep(s,'BoardAnalyzer.analyze(screenshot, message -> handler.post(() -> { if (!finished && busy) progress(message); }));','''BoardAnalyzer.analyze(screenshot, message -> handler.post(() -> { if (!finished && busy) progress(message); }), retried);
-                              if (result == null || (!retried && result.solution == null)) {
+          s=rep(s,'private long solveStarted;', 'private long solveStarted;\n    private int retryCount;')
+          s=rep(s,'busy = true;', 'busy = true;\n        retryCount = 0;')
+          s=rep(s,'solveStarted = android.os.SystemClock.elapsedRealtime();','if (retryCount == 0) solveStarted = android.os.SystemClock.elapsedRealtime();')
+          s=rep(s,'BoardAnalyzer.analyze(screenshot, message -> handler.post(() -> { if (!finished && busy) progress(message); }));','''BoardAnalyzer.analyze(screenshot, message -> handler.post(() -> { if (!finished && busy) progress(message); }));
+                              if (result == null || result.solution == null) {
                                   handler.post(() -> {
                                       if (finished || !busy) return;
-                                      retried = true;
+                                      if (retryCount >= 2) {
+                                          report("Puzzle not detected after 3 attempts. Please try again.");
+                                          return;
+                                      }
+                                      retryCount++;
                                       progress("Waiting for board to settle...");
                                       handler.postDelayed(() -> {
                                           if (finished || !busy || reader == null) return;
@@ -1118,6 +1120,26 @@ jobs:
                                   return;
                               }''')
           p.write_text(s)
+          p=root/'CatOverlayService.java'; s=p.read_text()
+          s=rep(s,'private void setCatState(int resource) {','''private Runnable sadReset;
+              private void setCatState(int resource) {
+                  if (sadReset != null) { handler.removeCallbacks(sadReset); sadReset = null; }''')
+          s=rep(s,'if (solutionView == null) setCatState(R.drawable.cat_ready);','''if (solutionView == null) {
+                      String status = intent.getStringExtra("message");
+                      if (status != null && status.startsWith("Puzzle not detected after 3 attempts")) {
+                          autoArmed = false;
+                          setCatState(R.drawable.cat_sad);
+                          sadReset = () -> { sadReset = null; setCatState(R.drawable.cat_ready); };
+                          handler.postDelayed(sadReset, 2000);
+                      } else setCatState(R.drawable.cat_ready);
+                  }''')
+          p.write_text(s)
+          res=Path('app/src/main/res/drawable')
+          xml=(res/'cat_ready.xml').read_text()
+          xml=rep(xml,'M35,48 Q42,42 49,48 L49,61 Q42,69 35,61 Z M71,48 Q78,42 85,48 L85,61 Q78,69 71,61 Z','M31,53 Q42,65 53,53 L50,58 Q42,71 34,58 Z M67,53 Q78,65 89,53 L86,58 Q78,71 70,58 Z')
+          xml=rep(xml,'M50,80 Q60,88 70,80 L70,83 Q60,91 50,83 Z','M46,87 Q60,67 74,87 L71,90 Q60,75 49,90 Z')
+          xml=rep(xml,'</vector>','<path android:fillColor="#65B9F4" android:pathData="M35,62 Q25,77 35,81 Q45,77 35,62 Z M82,62 Q72,77 82,81 Q92,77 82,62 Z"/><path android:fillColor="#70402D" android:pathData="M30,46 L49,39 L51,43 L31,50 Z M69,43 L71,39 L90,46 L89,50 Z"/></vector>')
+          (res/'cat_sad.xml').write_text(xml)
           PY
 
       - name: Build APK
