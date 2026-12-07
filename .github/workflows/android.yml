@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper - Permanent signing edition 0.31
+name: Build Meowdoku Helper - Fresh screenshot retry edition 0.32
 
 on:
   workflow_dispatch:
@@ -1075,8 +1075,48 @@ jobs:
           p.write_text(s)
           p=Path('app/build.gradle'); s=p.read_text()
           import re
-          s=re.sub(r'versionCode\s+\d+', 'versionCode 31',s)
-          s=re.sub(r"versionName\s+'[^']+'", "versionName '0.31'",s)
+          s=re.sub(r'versionCode\s+\d+', 'versionCode 32',s)
+          s=re.sub(r"versionName\s+'[^']+'", "versionName '0.32'",s)
+          p.write_text(s)
+          PY
+
+      - name: Retry fast detection on a fresh screenshot
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          root=Path('app/src/main/java/com/meowdoku/helper')
+          def rep(s,a,b):
+              assert s.count(a)==1,a
+              return s.replace(a,b,1)
+          p=root/'BoardAnalyzer.java'; s=p.read_text()
+          s=rep(s,'public static Result analyze(Bitmap bitmap, java.util.function.Consumer<String> progress) {','''public static Result analyze(Bitmap bitmap, java.util.function.Consumer<String> progress) {
+                  return analyze(bitmap, progress, true);
+              }
+              public static Result analyze(Bitmap bitmap, java.util.function.Consumer<String> progress, boolean allowFallback) {''')
+          s=rep(s,'int[] sizes = detected == 0 ?', 'if (!allowFallback) return null;\n        int[] sizes = detected == 0 ?')
+          p.write_text(s)
+          p=root/'ScreenCaptureService.java'; s=p.read_text()
+          s=rep(s,'private long solveStarted;', 'private long solveStarted;\n    private boolean retried;')
+          s=rep(s,'busy = true;', 'busy = true;\n        retried = false;')
+          s=rep(s,'solveStarted = android.os.SystemClock.elapsedRealtime();','if (!retried) solveStarted = android.os.SystemClock.elapsedRealtime();')
+          s=rep(s,'BoardAnalyzer.analyze(screenshot, message -> handler.post(() -> { if (!finished && busy) progress(message); }));','''BoardAnalyzer.analyze(screenshot, message -> handler.post(() -> { if (!finished && busy) progress(message); }), retried);
+                              if (result == null || (!retried && result.solution == null)) {
+                                  handler.post(() -> {
+                                      if (finished || !busy) return;
+                                      retried = true;
+                                      progress("Waiting for board to settle...");
+                                      handler.postDelayed(() -> {
+                                          if (finished || !busy || reader == null) return;
+                                          try (Image stale = reader.acquireLatestImage()) { }
+                                          catch (Exception ignored) { }
+                                          attempts = 0;
+                                          awaitingFrame = true;
+                                          handler.postDelayed(this::readImage, 50);
+                                      }, 1000);
+                                  });
+                                  return;
+                              }''')
           p.write_text(s)
           PY
 
