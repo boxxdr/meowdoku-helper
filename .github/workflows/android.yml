@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper - Triple scan edition 0.33
+name: Build Meowdoku Helper - Expressive detective edition 0.34
 
 on:
   workflow_dispatch:
@@ -1075,8 +1075,8 @@ jobs:
           p.write_text(s)
           p=Path('app/build.gradle'); s=p.read_text()
           import re
-          s=re.sub(r'versionCode\s+\d+', 'versionCode 33',s)
-          s=re.sub(r"versionName\s+'[^']+'", "versionName '0.33'",s)
+          s=re.sub(r'versionCode\s+\d+', 'versionCode 34',s)
+          s=re.sub(r"versionName\s+'[^']+'", "versionName '0.34'",s)
           p.write_text(s)
           PY
 
@@ -1140,6 +1140,63 @@ jobs:
           xml=rep(xml,'M50,80 Q60,88 70,80 L70,83 Q60,91 50,83 Z','M46,87 Q60,67 74,87 L71,90 Q60,75 49,90 Z')
           xml=rep(xml,'</vector>','<path android:fillColor="#65B9F4" android:pathData="M35,62 Q25,77 35,81 Q45,77 35,62 Z M82,62 Q72,77 82,81 Q92,77 82,62 Z"/><path android:fillColor="#70402D" android:pathData="M30,46 L49,39 L51,43 L31,50 Z M69,43 L71,39 L90,46 L89,50 Z"/></vector>')
           (res/'cat_sad.xml').write_text(xml)
+          PY
+
+      - name: Expressive detective during automatic placement
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          root=Path('app/src/main/java/com/meowdoku/helper')
+          def rep(s,a,b):
+              assert s.count(a)==1,a
+              return s.replace(a,b,1)
+          p=root/'AutoPlaceService.java'; s=p.read_text()
+          s=rep(s,'private Runnable done;', 'private Runnable done;\n    private java.util.function.IntConsumer placed;')
+          s=rep(s,'Runnable callback=done; done=null;', 'Runnable callback=done; done=null; placed=null;')
+          s=rep(s,'float[] ys,Runnable callback)', 'float[] ys,java.util.function.IntConsumer placed,Runnable callback)')
+          s=rep(s,'a.done=callback;', 'a.done=callback; a.placed=placed;')
+          s=rep(s,'if(token==generation) h.postDelayed(()->next(xs,ys,i+1,token),350);','''if(token!=generation || !running) return;
+                          if(placed!=null) placed.accept(i+1);
+                          if(i+1==xs.length) stopRun();
+                          else h.postDelayed(()->next(xs,ys,i+1,token),350);''')
+          p.write_text(s)
+          p=root/'CatOverlayService.java'; s=p.read_text()
+          s=rep(s,'handler.postDelayed(sadReset, 2000);','handler.postDelayed(sadReset, 3000);')
+          s=rep(s,'if (solutionView == null) {\n            String status', 'if (solutionView == null && !AutoPlaceService.busy()) {\n            String status') if 'if (solutionView == null) {\n            String status' in s else s
+          # Match status guard independently of indentation.
+          if 'if (solutionView == null && !AutoPlaceService.busy())' not in s:
+              import re
+              s,n=re.subn(r'if \(solutionView == null\) \{(\s*String status = intent.getStringExtra)',r'if (solutionView == null && !AutoPlaceService.busy()) {\1',s)
+              assert n==1
+          s=rep(s,'if(!obstructed && AutoPlaceService.start(xs,ys,()->{','''final int total=count;
+                      final boolean[] completed={false};
+                      if(!obstructed && AutoPlaceService.start(xs,ys,placed->{
+                          if(placed==total) {
+                              completed[0]=true;
+                              setCatState(R.drawable.cat_triumph);
+                              sadReset=()->{ sadReset=null; setCatState(R.drawable.cat_ready); };
+                              handler.postDelayed(sadReset,3000);
+                          } else {
+                              setCatState(R.drawable.cat_solved);
+                              sadReset=()->{ sadReset=null; setCatState(R.drawable.cat_happy); };
+                              handler.postDelayed(sadReset,220);
+                          }
+                      },()->{
+                          if(!completed[0]) setCatState(R.drawable.cat_ready);''')
+          s=rep(s,'})) return;\n        }\n        solutionView', '})) { setCatState(R.drawable.cat_happy); return; }\n        }\n        solutionView') if '})) return;\n        }\n        solutionView' in s else s
+          if 'setCatState(R.drawable.cat_happy); return;' not in s:
+              import re
+              s,n=re.subn(r'\}\)\) return;(\s*\}\s*solutionView = new SolutionView)',r'})) { setCatState(R.drawable.cat_happy); return; }\1',s)
+              assert n==1
+          p.write_text(s)
+          res=Path('app/src/main/res/drawable')
+          xml=(res/'cat_solved.xml').read_text()
+          happy=rep(xml,'M44,78 Q60,105 76,78 Z','M48,79 Q60,92 72,79 L72,82 Q60,96 48,82 Z')
+          (res/'cat_happy.xml').write_text(happy)
+          triumph=rep(xml,'M44,78 Q60,105 76,78 Z','M37,75 Q60,84 83,75 Q80,101 60,101 Q40,101 37,75 Z')
+          triumph=rep(triumph,'</vector>','<path android:fillColor="#FFF8E9" android:pathData="M42,78 Q60,85 78,78 L76,85 Q60,90 44,85 Z"/><path android:fillColor="#F28C92" android:pathData="M48,94 Q60,86 72,94 Q60,101 48,94 Z"/></vector>')
+          (res/'cat_triumph.xml').write_text(triumph)
           PY
 
       - name: Build APK
