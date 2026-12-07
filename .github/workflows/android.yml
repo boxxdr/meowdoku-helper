@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper - Expressive detective edition 0.34
+name: Build Meowdoku Helper - Capture ready edition 0.35
 
 on:
   workflow_dispatch:
@@ -1075,8 +1075,8 @@ jobs:
           p.write_text(s)
           p=Path('app/build.gradle'); s=p.read_text()
           import re
-          s=re.sub(r'versionCode\s+\d+', 'versionCode 34',s)
-          s=re.sub(r"versionName\s+'[^']+'", "versionName '0.34'",s)
+          s=re.sub(r'versionCode\s+\d+', 'versionCode 35',s)
+          s=re.sub(r"versionName\s+'[^']+'", "versionName '0.35'",s)
           p.write_text(s)
           PY
 
@@ -1197,6 +1197,79 @@ jobs:
           triumph=rep(xml,'M44,78 Q60,105 76,78 Z','M37,75 Q60,84 83,75 Q80,101 60,101 Q40,101 37,75 Z')
           triumph=rep(triumph,'</vector>','<path android:fillColor="#FFF8E9" android:pathData="M42,78 Q60,85 78,78 L76,85 Q60,90 44,85 Z"/><path android:fillColor="#F28C92" android:pathData="M48,94 Q60,86 72,94 Q60,101 48,94 Z"/></vector>')
           (res/'cat_triumph.xml').write_text(triumph)
+          PY
+
+      - name: Prepare screen capture before playing
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          root=Path('app/src/main/java/com/meowdoku/helper')
+          def rep(s,a,b):
+              assert s.count(a)==1,a
+              return s.replace(a,b,1)
+          p=root/'MainActivity.java'; s=p.read_text()
+          s=rep(s,'public class MainActivity extends Activity {','''public class MainActivity extends Activity {
+              private TextView captureStatus;
+              private final android.os.Handler captureUi = new android.os.Handler(android.os.Looper.getMainLooper());
+              private final Runnable refreshCapture = new Runnable() {
+                  public void run() {
+                      int state = ScreenCaptureService.captureState();
+                      captureStatus.setText(state == 2 ? "Screen capture active and ready" : state == 1 ? "Testing screen capture..." : "Screen capture not active");
+                      captureStatus.setTextColor(state == 2 ? 0xFF237A36 : 0xFF666666);
+                      captureUi.postDelayed(this, 500);
+                  }
+              };
+              @Override protected void onResume() {
+                  super.onResume();
+                  captureUi.removeCallbacks(refreshCapture);
+                  captureUi.post(refreshCapture);
+              }
+              @Override protected void onPause() {
+                  captureUi.removeCallbacks(refreshCapture);
+                  super.onPause();
+              }''')
+          s=rep(s,'Button hide = new Button(this);','''Button prepare = new Button(this);
+                  prepare.setText("Enable / test screen capture");
+                  layout.addView(prepare);
+                  captureStatus = new TextView(this);
+                  captureStatus.setTextSize(15);
+                  layout.addView(captureStatus);
+                  prepare.setOnClickListener(v -> {
+                      if (ScreenCaptureService.captureState() != 0) return;
+                      Intent permission = new Intent(this, CapturePermissionActivity.class);
+                      permission.putExtra("prepareOnly", true);
+                      startActivity(permission);
+                  });
+                  Button hide = new Button(this);''')
+          p.write_text(s)
+          p=root/'CapturePermissionActivity.java'; s=p.read_text()
+          s=rep(s,'service.putExtra("resultCode", result);','service.putExtra("prepareOnly", getIntent().getBooleanExtra("prepareOnly", false));\n            service.putExtra("resultCode", result);')
+          s=rep(s,'moveTaskToBack(true);','if (!getIntent().getBooleanExtra("prepareOnly", false)) moveTaskToBack(true);')
+          p.write_text(s)
+          p=root/'ScreenCaptureService.java'; s=p.read_text()
+          s=rep(s,'private static ScreenCaptureService active;','''private static ScreenCaptureService active;
+              private boolean prepareOnly;
+              private boolean frameVerified;
+              public static int captureState() {
+                  return active == null || active.finished ? 0 : active.frameVerified ? 2 : 1;
+              }''')
+          s=rep(s,'int result = intent.getIntExtra("resultCode", 0);','prepareOnly = intent.getBooleanExtra("prepareOnly", false);\n        int result = intent.getIntExtra("resultCode", 0);')
+          s=rep(s,'active = this;\n            scan();','active = this;\n            if (prepareOnly) { busy = true; awaitingFrame = true; attempts = 0; handler.postDelayed(this::readImage, 350); } else scan();') if 'active = this;\n            scan();' in s else s
+          if 'if (prepareOnly) { busy = true;' not in s:
+              import re
+              s,n=re.subn(r'active = this;\s*scan\(\);','active = this;\n            if (prepareOnly) { busy = true; awaitingFrame = true; attempts = 0; handler.postDelayed(this::readImage, 350); } else scan();',s)
+              assert n==1
+          s=rep(s,'Image.Plane plane = image.getPlanes()[0];','''frameVerified = true;
+                      if (prepareOnly) {
+                          prepareOnly = false;
+                          awaitingFrame = false;
+                          busy = false;
+                          return;
+                      }
+                      Image.Plane plane = image.getPlanes()[0];''')
+          s=rep(s,'report("No screen image received. Please try again.");','if (prepareOnly) finish("Screen capture test failed. Please try again."); else report("No screen image received. Please try again.");')
+          p.write_text(s)
           PY
 
       - name: Build APK
