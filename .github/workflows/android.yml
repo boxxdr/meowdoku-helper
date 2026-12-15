@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper - Continuous Solve 0.38
+name: Build Meowdoku Helper - Reward Navigation 0.39
 
 on:
   workflow_dispatch:
@@ -1560,6 +1560,127 @@ jobs:
           p=Path('app/build.gradle'); s=p.read_text()
           s=rep(s,'versionCode 37','versionCode 38')
           s=rep(s,"versionName '0.37'","versionName '0.38'")
+          p.write_text(s)
+          PY
+
+      - name: Handle reward and milestone interstitials
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          root=Path('app/src/main/java/com/meowdoku/helper')
+          def rep(s,a,b):
+              assert s.count(a)==1,a
+              return s.replace(a,b,1)
+          p=root/'CompletionDetector.java'; s=p.read_text()
+          s=rep(s,'NONE=0, LEADERBOARD=1, LEVEL=2;', 'NONE=0, LEADERBOARD=1, LEVEL=2, COLLECT=3, MILESTONE=4;')
+          s=rep(s,'static int detect(Bitmap b) {','''private static final String[] COLLECT_TEXT={
+                  "000000000000000000000000000000000000000000000000",
+                  "000000000000000000000110100000000000000000000000",
+                  "000000000011110000000110100000000000000000000000",
+                  "000000000100000000000110100000000000001000000000",
+                  "000000001100000011110110100111100111011100000000",
+                  "000000001100000100010110100100100100001000000000",
+                  "000000001100000100010110100111001100001000000000",
+                  "000000000110010110010110100100000100001000000000",
+                  "000000000011110011100110100111100111001100000000",
+                  "000000000000000000000000000000000000000000000000",
+                  "000000000000000000000000000000000000000000000000",
+                  "000000000000000000000000000000000000000000000000"};
+              private static final String[] CONTINUE_TEXT={
+                  "000000000000000000000000000000000000000000000000",
+                  "000000001000000000000000001000000000000000000000",
+                  "000000111100000000000000001000000000000000000000",
+                  "000000100000000000000001000000000000000000000000",
+                  "000001100000111001111011101011110010010111100000",
+                  "000001000001000101001001001011011010010100100000",
+                  "000001100001000101001001001011011010010111100000",
+                  "000000100001100101001001001011011010010110000000",
+                  "000000111100111001001001101011011011110111100000",
+                  "000000000000000000000000000000000000000000000000",
+                  "000000000000000000000000000000000000000000000000",
+                  "000000000000000000000000000000000000000000000000"};
+              private static boolean textMatches(Bitmap b,String[] mask,double x1,double y1,double x2,double y2) {
+                  int w=b.getWidth(),h=b.getHeight();
+                  for(int dy=-2;dy<=2;dy++) for(int dx=-2;dx<=2;dx++) {
+                      int both=0,either=0;
+                      for(int j=0;j<12;j++) for(int i=0;i<48;i++) {
+                          int x=(int)((x1+(x2-x1)*(i+.5+dx)/48)*w);
+                          int y=(int)((y1+(y2-y1)*(j+.5+dy)/12)*h);
+                          int p=b.getPixel(x,y);
+                          boolean seen=Color.red(p)>225 && Color.green(p)>220 && Color.blue(p)>205;
+                          boolean expected=mask[j].charAt(i)=='1';
+                          if(seen && expected) both++;
+                          if(seen || expected) either++;
+                      }
+                      if(either>0 && both/(double)either>=.60) return true;
+                  }
+                  return false;
+              }
+              static int detect(Bitmap b) {''')
+          s=rep(s,'if(b.getHeight() < b.getWidth() || !dim(b)) return NONE;', '''if(b.getHeight() < b.getWidth() || !dim(b)) return NONE;
+                  if(ratio(b,.17,.754,.83,.804,ORANGE)>.68 &&
+                     textMatches(b,COLLECT_TEXT,.32,.762,.68,.800)) return COLLECT;
+                  if(ratio(b,.17,.769,.83,.814,ORANGE)>.68 &&
+                     textMatches(b,CONTINUE_TEXT,.30,.775,.70,.812)) return MILESTONE;''')
+          p.write_text(s)
+          p=root/'ScreenCaptureService.java'; s=p.read_text()
+          s=rep(s,'final boolean requireNewBoard=continuousBoard;','''if(continuousBoard) {
+                          int popup=CompletionDetector.detect(screenshot);
+                          if(popup!=CompletionDetector.NONE) {
+                              screenshot.recycle();
+                              report("Continuous navigation:"+popup);
+                              return;
+                          }
+                      }
+                      final boolean requireNewBoard=continuousBoard;''')
+          p.write_text(s)
+          p=root/'CatOverlayService.java'; s=p.read_text()
+          s=rep(s,'private int continuousToken, phase, transitionTries, levelsCompleted;','''private int continuousToken, phase, transitionTries, levelsCompleted, navigationTaps;
+              private void navigateInterstitial(int token,int screen) {
+                  if(!continuousRunning || token!=continuousToken) return;
+                  if(++navigationTaps>8) { stopContinuous("Too many completion popups"); return; }
+                  if(bubble!=null) bubble.setVisibility(View.INVISIBLE);
+                  android.util.DisplayMetrics dm=new android.util.DisplayMetrics();
+                  manager.getDefaultDisplay().getRealMetrics(dm);
+                  float x=dm.widthPixels*.5f;
+                  float y=dm.heightPixels*(screen==CompletionDetector.COLLECT?.778f:
+                      screen==CompletionDetector.MILESTONE?.791f:
+                      screen==CompletionDetector.LEADERBOARD?.911f:.786f);
+                  int[] location=new int[2]; cat.getLocationOnScreen(location);
+                  if(x>=location[0] && x<location[0]+cat.getWidth() && y>=location[1] && y<location[1]+cat.getHeight()) {
+                      stopContinuous("Move detective away from button"); return;
+                  }
+                  phase=3;
+                  if(!AutoPlaceService.tapOnce(x,y,ok->{
+                      if(!continuousRunning || token!=continuousToken) return;
+                      if(!ok) { stopContinuous("Navigation tap cancelled"); return; }
+                      phase=0;
+                      handler.postDelayed(()->scanNext(token),1400);
+                  })) stopContinuous("Navigation unavailable");
+              }''')
+          s=rep(s,'phase=1; transitionTries=0;', 'phase=1; transitionTries=0; navigationTaps=0;')
+          s=rep(s,'if(screen==CompletionDetector.LEVEL || (phase==1 && screen==CompletionDetector.LEADERBOARD)) {','''if(screen==CompletionDetector.COLLECT || screen==CompletionDetector.MILESTONE) {
+                          navigateInterstitial(token,screen);
+                          return;
+                      }
+                      if(screen==CompletionDetector.LEVEL || (phase==1 && screen==CompletionDetector.LEADERBOARD)) {''')
+          s=rep(s,'levelsCompleted++;\n                        phase=0;', 'phase=0;') if 'levelsCompleted++;\n                        phase=0;' in s else rep(s,'levelsCompleted++;','')
+          s=rep(s,'if(completed[0]) waitForCompletion();','if(completed[0]) { levelsCompleted++; waitForCompletion(); }')
+          s=rep(s,'continuousToken++; levelsCompleted=0; phase=0;', 'continuousToken++; levelsCompleted=0; phase=0; navigationTaps=0;')
+          s=rep(s,'String captureMessage=intent.getStringExtra("message");','''String captureMessage=intent.getStringExtra("message");
+                  if(continuousRunning && captureMessage!=null && captureMessage.startsWith("Continuous navigation:")) {
+                      scanInProgress=false; autoArmed=false;
+                      int popup=Integer.parseInt(captureMessage.substring("Continuous navigation:".length()));
+                      navigateInterstitial(continuousToken,popup);
+                      return;
+                  }''')
+          # If the user stops during an in-flight navigation, do not discard a nonexistent scan.
+          s=rep(s,'if(phase==0 && scanInProgress && !AutoPlaceService.busy()) discardScan=true;', 'if(phase==0 && scanInProgress && !AutoPlaceService.busy()) discardScan=true;')
+          p.write_text(s)
+          p=Path('app/build.gradle'); s=p.read_text()
+          s=rep(s,'versionCode 38','versionCode 39')
+          s=rep(s,"versionName '0.38'","versionName '0.39'")
           p.write_text(s)
           PY
 
