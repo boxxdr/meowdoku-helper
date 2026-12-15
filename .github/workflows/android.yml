@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper - Capture ready edition 0.35
+name: Build Meowdoku Helper - Continuous Solve 0.38
 
 on:
   workflow_dispatch:
@@ -1321,6 +1321,245 @@ jobs:
                       } catch(Exception ignored){}
                   }
                   if(!installed) cat.setCompoundDrawablesWithIntrinsicBounds(resource, 0, 0, 0);''')
+          p.write_text(s)
+          PY
+
+      - name: Continuous solve and verified completion navigation
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          root=Path('app/src/main/java/com/meowdoku/helper')
+          def rep(s,a,b):
+              assert s.count(a)==1, a
+              return s.replace(a,b,1)
+          (root/'CompletionDetector.java').write_text('''package com.meowdoku.helper;
+          import android.graphics.Bitmap;
+          import android.graphics.Color;
+          
+          final class CompletionDetector {
+              static final int NONE=0, LEADERBOARD=1, LEVEL=2;
+              private static final int DARK=0, ORANGE=1, YELLOW=2, WHITE=3;
+              private static double ratio(Bitmap b,double x1,double y1,double x2,double y2,int mode) {
+                  int w=b.getWidth(), h=b.getHeight(), count=0, hit=0;
+                  for(int j=0;j<18;j++) for(int i=0;i<36;i++) {
+                      int x=Math.min(w-1,(int)((x1+(x2-x1)*(i+.5)/36)*w));
+                      int y=Math.min(h-1,(int)((y1+(y2-y1)*(j+.5)/18)*h));
+                      int p=b.getPixel(x,y), r=Color.red(p), g=Color.green(p), bl=Color.blue(p);
+                      boolean match=mode==DARK?Math.max(r,Math.max(g,bl))<85:
+                          mode==ORANGE?r>200&&g>85&&g<195&&bl<95:
+                          mode==YELLOW?r>180&&g>155&&bl<160&&r>bl+60:
+                          r>225&&g>220&&bl>205;
+                      if(match) hit++;
+                      count++;
+                  }
+                  return hit/(double)count;
+              }
+              static boolean dim(Bitmap b) {
+                  return ratio(b,.12,.035,.25,.085,DARK)>.75 &&
+                         ratio(b,.74,.035,.87,.085,DARK)>.75;
+              }
+              static int detect(Bitmap b) {
+                  if(b.getHeight() < b.getWidth() || !dim(b)) return NONE;
+                  if(ratio(b,.17,.764,.83,.808,ORANGE)>.60 &&
+                     ratio(b,.31,.773,.69,.803,WHITE)>.08 &&
+                     ratio(b,.25,.116,.77,.177,ORANGE)>.16) return LEVEL;
+                  if(ratio(b,.30,.898,.70,.922,YELLOW)>.12 &&
+                     ratio(b,.30,.898,.70,.922,DARK)>.42 &&
+                     ratio(b,.22,.155,.78,.193,WHITE)>.12 &&
+                     ratio(b,.22,.155,.78,.193,DARK)>.20) return LEADERBOARD;
+                  return NONE;
+              }
+          }
+          ''')
+          p=root/'AutoPlaceService.java'; s=p.read_text()
+          s=rep(s,'private boolean inGame() {','''public static boolean gameVisible() { return active != null && active.inGame(); }
+              public static boolean tapOnce(float x,float y,java.util.function.Consumer<Boolean> callback) {
+                  AutoPlaceService a=active;
+                  if(a==null || a.running || !a.inGame()) return false;
+                  a.running=true;
+                  int token=++a.generation;
+                  final boolean[] completed={false};
+                  a.done=()->callback.accept(completed[0]);
+                  Path path=new Path(); path.moveTo(x,y);
+                  GestureDescription gesture=new GestureDescription.Builder()
+                      .addStroke(new GestureDescription.StrokeDescription(path,0,45)).build();
+                  boolean accepted=a.dispatchGesture(gesture,new GestureResultCallback() {
+                      @Override public void onCompleted(GestureDescription d) {
+                          if(token!=a.generation || !a.running) return;
+                          completed[0]=true;
+                          a.stopRun();
+                      }
+                      @Override public void onCancelled(GestureDescription d) {
+                          if(token==a.generation) a.stopRun();
+                      }
+                  },a.h);
+                  if(!accepted) a.stopRun();
+                  return true;
+              }
+              private boolean inGame() {''')
+          p.write_text(s)
+          p=root/'ScreenCaptureService.java'; s=p.read_text()
+          s=rep(s,'private int retryCount;','''private int retryCount;
+              private boolean continuousBoard;
+              private java.util.function.Consumer<Integer> transitionCallback;
+              public static boolean requestNextBoard() {
+                  ScreenCaptureService a=active;
+                  if(a==null || a.finished || a.busy || !AutoPlaceService.gameVisible()) return false;
+                  a.continuousBoard=true;
+                  a.scan();
+                  return true;
+              }
+              public static boolean requestTransition(java.util.function.Consumer<Integer> cb) {
+                  ScreenCaptureService a=active;
+                  if(a==null || a.finished || a.busy || !AutoPlaceService.gameVisible()) return false;
+                  a.transitionCallback=cb;
+                  a.busy=true; a.awaitingFrame=true; a.attempts=0;
+                  try (Image stale=a.reader.acquireLatestImage()) { } catch(Exception ignored) { }
+                  a.handler.postDelayed(a::readImage,150);
+                  return true;
+              }
+              private void deliverTransition(int screen) {
+                  java.util.function.Consumer<Integer> cb=transitionCallback;
+                  transitionCallback=null; awaitingFrame=false; busy=false;
+                  if(cb!=null) cb.accept(screen);
+              }''')
+          s=rep(s,'if (padded != screenshot) padded.recycle();','''if (padded != screenshot) padded.recycle();
+                      if (transitionCallback != null) {
+                          int screen=CompletionDetector.detect(screenshot);
+                          screenshot.recycle();
+                          deliverTransition(screen);
+                          return;
+                      }
+                      final boolean requireNewBoard=continuousBoard;''')
+          s=rep(s,'BoardAnalyzer.Result result = BoardAnalyzer.analyze(screenshot, message -> handler.post(() -> { if (!finished && busy) progress(message); }));','''BoardAnalyzer.Result result = requireNewBoard &&
+                                  (!AutoPlaceService.gameVisible() || CompletionDetector.dim(screenshot) ||
+                                   CompletionDetector.detect(screenshot)!=CompletionDetector.NONE) ? null :
+                                  BoardAnalyzer.analyze(screenshot, message -> handler.post(() -> { if (!finished && busy) progress(message); }));''')
+          # Avoid touching the accessibility tree off the UI thread; check again before sending gestures.
+          s=rep(s,'(!AutoPlaceService.gameVisible() || CompletionDetector.dim(screenshot) ||','(CompletionDetector.dim(screenshot) ||')
+          s=rep(s,'if (retryCount >= 2) {','if (retryCount >= (continuousBoard ? 9 : 2)) {')
+          s=rep(s,'report("Puzzle not detected after 3 attempts. Please try again.");','report(continuousBoard ? "Puzzle not detected after 10 attempts." : "Puzzle not detected after 3 attempts. Please try again.");')
+          s=rep(s,'private void report(String message) {','''private void report(String message) {
+                  if (transitionCallback != null) { deliverTransition(CompletionDetector.NONE); return; }
+                  continuousBoard=false;''')
+          p.write_text(s)
+          p=root/'CatOverlayService.java'; s=p.read_text()
+          s=rep(s,'private boolean autoArmed;','''private boolean autoArmed;
+              private boolean continuousRunning, discardScan;
+              private int continuousToken, phase, transitionTries, levelsCompleted;
+              private void stopContinuous(String reason) {
+                  if(!continuousRunning) return;
+                  continuousRunning=false; continuousToken++;
+                  if(phase==0 && scanInProgress && !AutoPlaceService.busy()) discardScan=true;
+                  autoArmed=false;
+                  AutoPlaceService.cancel();
+                  if(!discardScan) scanInProgress=false;
+                  setCatState(R.drawable.cat_ready);
+                  showBubble(reason+" • "+levelsCompleted+" completed");
+              }
+              private void waitForCompletion() {
+                  if(!continuousRunning) return;
+                  phase=1; transitionTries=0;
+                  scanInProgress=false;
+                  if(bubble!=null) bubble.setVisibility(View.INVISIBLE);
+                  final int token=continuousToken;
+                  handler.postDelayed(()->checkCompletion(token),1000);
+              }
+              private void checkCompletion(int token) {
+                  if(!continuousRunning || token!=continuousToken) return;
+                  if(!AutoPlaceService.gameVisible()) { stopContinuous("Game not in foreground"); return; }
+                  if(++transitionTries>10) { stopContinuous("Completion screen not recognized"); return; }
+                  if(!ScreenCaptureService.requestTransition(screen->{
+                      if(!continuousRunning || token!=continuousToken) return;
+                      if(screen==CompletionDetector.LEVEL || (phase==1 && screen==CompletionDetector.LEADERBOARD)) {
+                          boolean next=screen==CompletionDetector.LEVEL;
+                          android.util.DisplayMetrics dm=new android.util.DisplayMetrics();
+                          manager.getDefaultDisplay().getRealMetrics(dm);
+                          float x=dm.widthPixels*.5f, y=dm.heightPixels*(next?.786f:.911f);
+                          int[] location=new int[2]; cat.getLocationOnScreen(location);
+                          if(x>=location[0] && x<location[0]+cat.getWidth() && y>=location[1] && y<location[1]+cat.getHeight()) {
+                              stopContinuous("Move detective away from button"); return;
+                          }
+                          if(!AutoPlaceService.tapOnce(x,y,ok->{
+                              if(!continuousRunning || token!=continuousToken) return;
+                              if(!ok) { stopContinuous("Navigation tap cancelled"); return; }
+                              if(next) {
+                                  levelsCompleted++;
+                                  phase=0;
+                                  handler.postDelayed(()->scanNext(token),1000);
+                              } else {
+                                  phase=2; transitionTries=0;
+                                  handler.postDelayed(()->checkCompletion(token),1000);
+                              }
+                          })) stopContinuous("Navigation unavailable");
+                      } else handler.postDelayed(()->checkCompletion(token),1000);
+                  })) handler.postDelayed(()->checkCompletion(token),1000);
+              }
+              private void scanNext(int token) {
+                  if(!continuousRunning || token!=continuousToken) return;
+                  if(!AutoPlaceService.gameVisible()) { stopContinuous("Game not in foreground"); return; }
+                  autoArmed=true; scanInProgress=true;
+                  setCatState(R.drawable.cat_scanning);
+                  if(!ScreenCaptureService.requestNextBoard()) {
+                      scanInProgress=false;
+                      stopContinuous("Screen capture unavailable");
+                  }
+              }''')
+          s=rep(s,'menu.addView(auto);','''menu.addView(auto);
+                  android.widget.Switch advance=new android.widget.Switch(this);
+                  advance.setText("Auto advance puzzles");
+                  advance.setChecked(getSharedPreferences("detective",0).getBoolean("advance",false));
+                  menu.addView(advance);
+                  advance.setOnCheckedChangeListener((button,enabled)->{
+                      getSharedPreferences("detective",0).edit().putBoolean("advance",enabled).apply();
+                      if(!enabled) stopContinuous("Auto advance disabled");
+                  });''')
+          s=rep(s,'if (!enabled) { autoArmed=false; AutoPlaceService.cancel(); }','if (!enabled) { stopContinuous("Automatic placement disabled"); autoArmed=false; AutoPlaceService.cancel(); }')
+          s=rep(s,'if (AutoPlaceService.busy()) { AutoPlaceService.cancel(); return true; }','''if (continuousRunning) { stopContinuous("Continuous mode stopped"); return true; }
+                  if (discardScan) return true;
+                  if (AutoPlaceService.busy()) { AutoPlaceService.cancel(); return true; }''')
+          s=rep(s,'autoArmed=autoPlace && AutoPlaceService.available();','''autoArmed=autoPlace && AutoPlaceService.available();
+                  continuousRunning=autoArmed && getSharedPreferences("detective",0).getBoolean("advance",false);
+                  if(continuousRunning) { continuousToken++; levelsCompleted=0; phase=0; }''')
+          s=rep(s,'held = true;\n                showExitMenu();','held = true;\n                stopContinuous("Continuous mode stopped");\n                showExitMenu();') if 'held = true;\n                showExitMenu();' in s else re.sub(r'(held = true;\s*)(showExitMenu\(\);)',r'\1stopContinuous("Continuous mode stopped");\n                \2',s,count=1)
+          s=rep(s,'if ("com.meowdoku.helper.SCAN_PROGRESS".equals(action)) {','''if ("com.meowdoku.helper.SCAN_PROGRESS".equals(action)) {
+                  if(discardScan) return;''')
+          s=rep(s,'} else if ("com.meowdoku.helper.CAPTURE_STATUS".equals(action)) {','''} else if ("com.meowdoku.helper.CAPTURE_STATUS".equals(action)) {
+                  if(discardScan) { discardScan=false; scanInProgress=false; return; }
+                  String captureMessage=intent.getStringExtra("message");
+                  if(continuousRunning && (captureMessage==null || !captureMessage.startsWith("Solved "))) {
+                      scanInProgress=false;
+                      stopContinuous(captureMessage==null?"Capture stopped":captureMessage);
+                      setCatState(R.drawable.cat_sad);
+                      sadReset=()->{sadReset=null;setCatState(R.drawable.cat_ready);};
+                      handler.postDelayed(sadReset,3000);
+                      return;
+                  }''')
+          s=rep(s,'} else if ("com.meowdoku.helper.SOLUTION".equals(action)) {','''} else if ("com.meowdoku.helper.SOLUTION".equals(action)) {
+                  if(discardScan) return;''')
+          s=rep(s,'if(!completed[0]) setCatState(R.drawable.cat_ready);','''if(!completed[0]) setCatState(R.drawable.cat_ready);
+                  if(continuousRunning) {
+                      scanInProgress=false;
+                      if(completed[0]) waitForCompletion();
+                      else stopContinuous("Cat placement interrupted");
+                      return;
+                  }''')
+          s=rep(s,'solutionView = new SolutionView(this, n, columns,','''if(continuousRunning) {
+                  scanInProgress=false;
+                  stopContinuous("Could not start automatic placement");
+                  return;
+              }
+              solutionView = new SolutionView(this, n, columns,''')
+          s=rep(s,'autoArmed=false; AutoPlaceService.cancel();','autoArmed=false; AutoPlaceService.cancel();') if False else s
+          s=rep(s,'public void onDestroy() {','''public void onDestroy() {
+                  continuousRunning=false; continuousToken++;
+                  autoArmed=false;''')
+          p.write_text(s)
+          p=Path('app/build.gradle'); s=p.read_text()
+          s=rep(s,'versionCode 37','versionCode 38')
+          s=rep(s,"versionName '0.37'","versionName '0.38'")
           p.write_text(s)
           PY
 
