@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper - Reward Navigation 0.39
+name: Build Meowdoku Helper - Persistent Solve 0.40
 
 on:
   workflow_dispatch:
@@ -1681,6 +1681,121 @@ jobs:
           p=Path('app/build.gradle'); s=p.read_text()
           s=rep(s,'versionCode 38','versionCode 39')
           s=rep(s,"versionName '0.38'","versionName '0.39'")
+          p.write_text(s)
+          PY
+
+      - name: Persistent recovery and rating dialog dismissal
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          root=Path('app/src/main/java/com/meowdoku/helper')
+          def rep(s,a,b):
+              assert s.count(a)==1,a
+              return s.replace(a,b,1)
+          p=root/'CompletionDetector.java'; s=p.read_text()
+          s=rep(s,'COLLECT=3, MILESTONE=4;', 'COLLECT=3, MILESTONE=4, RATING=5;')
+          s=rep(s,'if(b.getHeight() < b.getWidth() || !dim(b)) return NONE;', '''if(b.getHeight() < b.getWidth() || !dim(b)) return NONE;
+                  // Recognize the complete rating dialog, never press its Rate Us button.
+                  if(ratio(b,.10,.36,.20,.68,WHITE)>.75 &&
+                     ratio(b,.80,.36,.90,.68,WHITE)>.75 &&
+                     ratio(b,.17,.50,.83,.54,YELLOW)>.30 &&
+                     ratio(b,.17,.61,.83,.66,ORANGE)>.70 &&
+                     ratio(b,.82,.337,.884,.365,WHITE)>.45 &&
+                     ratingClose(b)) return RATING;''')
+          s=rep(s,'static int detect(Bitmap b) {','''private static boolean ratingClose(Bitmap b) {
+                  int hits=0, total=0;
+                  for(int j=0;j<18;j++) for(int i=0;i<36;i++) {
+                      int x=(int)((.82+.064*(i+.5)/36)*b.getWidth());
+                      int y=(int)((.337+.028*(j+.5)/18)*b.getHeight());
+                      int p=b.getPixel(x,y),r=Color.red(p),g=Color.green(p),bl=Color.blue(p);
+                      if(r>95 && r<205 && r>g+20 && r>bl+15) hits++;
+                      total++;
+                  }
+                  return hits/(double)total>.15;
+              }
+              static int detect(Bitmap b) {''')
+          # Guard against malformed templates; an unmatched button must never crash a scan.
+          s=rep(s,"boolean expected=mask[j].charAt(i)=='1';","boolean expected=i<mask[j].length() && mask[j].charAt(i)=='1';")
+          p.write_text(s)
+          p=root/'CatOverlayService.java'; s=p.read_text()
+          s=rep(s,'private boolean continuousRunning, discardScan;', '''private boolean continuousRunning, discardScan, persistentRunning;
+              private void recoverContinuous(String reason) {
+                  if(!continuousRunning) return;
+                  if(!persistentRunning) { stopContinuous(reason); return; }
+                  final int token=continuousToken;
+                  phase=4; scanInProgress=false; autoArmed=false;
+                  transitionTries=0;
+                  setCatState(R.drawable.cat_scanning);
+                  showBubble("Persistent mode: "+reason+". Rechecking screen...");
+                  handler.postDelayed(()->recoverScreen(token),2000);
+              }
+              private void recoverScreen(int token) {
+                  if(!continuousRunning || token!=continuousToken) return;
+                  if(!AutoPlaceService.available() || ScreenCaptureService.captureState()!=2) {
+                      stopContinuous("Capture or accessibility permission unavailable"); return;
+                  }
+                  if(!AutoPlaceService.gameVisible()) {
+                      showBubble("Persistent mode: waiting for Meowdoku...");
+                      handler.postDelayed(()->recoverScreen(token),3000);
+                      return;
+                  }
+                  if(!ScreenCaptureService.requestTransition(screen->{
+                      if(!continuousRunning || token!=continuousToken) return;
+                      if(screen!=CompletionDetector.NONE) {
+                          navigationTaps=0;
+                          navigateInterstitial(token,screen);
+                      } else {
+                          phase=0;
+                          handler.postDelayed(()->scanNext(token),1000);
+                      }
+                  })) handler.postDelayed(()->recoverScreen(token),2000);
+              }''')
+          s=rep(s,'if(++navigationTaps>8) { stopContinuous("Too many completion popups"); return; }',
+              'if(++navigationTaps>8) { recoverContinuous("Repeated completion popups"); return; }')
+          s=rep(s,'float x=dm.widthPixels*.5f;\n        float y=dm.heightPixels*(screen==CompletionDetector.COLLECT?.778f:',
+              'float x=dm.widthPixels*(screen==CompletionDetector.RATING?.852f:.5f);\n        float y=dm.heightPixels*(screen==CompletionDetector.RATING?.351f:screen==CompletionDetector.COLLECT?.778f:')
+          s=rep(s,'if(screen==CompletionDetector.COLLECT || screen==CompletionDetector.MILESTONE) {',
+              'if(screen==CompletionDetector.RATING || screen==CompletionDetector.COLLECT || screen==CompletionDetector.MILESTONE) {')
+          s=rep(s,'if(++transitionTries>10) { stopContinuous("Completion screen not recognized"); return; }',
+              'if(++transitionTries>10) { recoverContinuous("Completion screen not recognized"); return; }')
+          s=s.replace('if(!AutoPlaceService.gameVisible()) { stopContinuous("Game not in foreground"); return; }',
+              'if(!AutoPlaceService.gameVisible()) { recoverContinuous("Game not in foreground"); return; }')
+          s=rep(s,'menu.addView(advance);','''menu.addView(advance);
+                  android.widget.Switch persistent=new android.widget.Switch(this);
+                  persistent.setText("Persistent solving (until stopped)");
+                  persistent.setChecked(getSharedPreferences("detective",0).getBoolean("persistent",false));
+                  menu.addView(persistent);
+                  persistent.setOnCheckedChangeListener((button,enabled)->{
+                      getSharedPreferences("detective",0).edit().putBoolean("persistent",enabled).apply();
+                      if(enabled) advance.setChecked(true);
+                      if(!enabled) persistentRunning=false;
+                  });''')
+          s=rep(s,'if(!enabled) stopContinuous("Auto advance disabled");','''if(!enabled) {
+                          persistent.setChecked(false);
+                          stopContinuous("Auto advance disabled");
+                      }''')
+          s=rep(s,'if(continuousRunning) { continuousToken++; levelsCompleted=0; phase=0; navigationTaps=0; }',
+              '''persistentRunning=continuousRunning && getSharedPreferences("detective",0).getBoolean("persistent",false);
+                  if(continuousRunning) { continuousToken++; levelsCompleted=0; phase=0; navigationTaps=0; }''')
+          s=rep(s,'if (!ScreenCaptureService.requestScan()) startActivity(capture);',
+              'if (!(continuousRunning ? ScreenCaptureService.requestNextBoard() : ScreenCaptureService.requestScan())) startActivity(capture);')
+          s=rep(s,'stopContinuous(captureMessage==null?"Capture stopped":captureMessage);','''if(persistentRunning && captureMessage!=null && captureMessage.startsWith("Puzzle not detected")) {
+                          recoverContinuous(captureMessage);
+                          return;
+                      }
+                      stopContinuous(captureMessage==null?"Capture stopped":captureMessage);''')
+          # A recognized popup can appear at any point; if it disappears before a gesture, keep the normal foreground guard.
+          # If the already completed board is still visible, do not send any further cat gestures.
+          s=rep(s,'stopContinuous("Could not start automatic placement");',
+              'if(count==0) recoverContinuous("No remaining cats detected"); else stopContinuous("Could not start automatic placement");') if 'int count=0;' in s and 'stopContinuous("Could not start automatic placement");' in s else s
+          # count is scoped to autoArmed, whereas this fallback is outside it; use columns instead.
+          s=s.replace('if(count==0) recoverContinuous("No remaining cats detected"); else stopContinuous("Could not start automatic placement");',
+              'boolean remaining=false; for(int col:columns) if(col>=0 && col<n) remaining=true;\n        if(!remaining) recoverContinuous("No remaining cats detected"); else stopContinuous("Could not start automatic placement");')
+          p.write_text(s)
+          p=Path('app/build.gradle'); s=p.read_text()
+          s=rep(s,'versionCode 39','versionCode 40')
+          s=rep(s,"versionName '0.39'","versionName '0.40'")
           p.write_text(s)
           PY
 
