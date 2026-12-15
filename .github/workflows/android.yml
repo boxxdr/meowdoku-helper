@@ -1024,7 +1024,7 @@ jobs:
               global s
               assert s.count(a)==1,a
               s=s.replace(a,b,1)
-          rep('private android.widget.PopupWindow exitMenu;', '''private boolean autoPlace;
+          rep('private android.widget.PopupWindow exitMenu;', '''private boolean autoPlace = true;
               private boolean autoArmed;
               private android.widget.PopupWindow exitMenu;''')
           rep('android.widget.Button exit = new android.widget.Button(this);','''android.widget.Switch auto = new android.widget.Switch(this);
@@ -1075,8 +1075,8 @@ jobs:
           p.write_text(s)
           p=Path('app/build.gradle'); s=p.read_text()
           import re
-          s=re.sub(r'versionCode\s+\d+', 'versionCode 35',s)
-          s=re.sub(r"versionName\s+'[^']+'", "versionName '0.35'",s)
+          s=re.sub(r'versionCode\s+\d+', 'versionCode 36',s)
+          s=re.sub(r"versionName\s+'[^']+'", "versionName '0.36'",s)
           p.write_text(s)
           PY
 
