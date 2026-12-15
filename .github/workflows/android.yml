@@ -1075,8 +1075,8 @@ jobs:
           p.write_text(s)
           p=Path('app/build.gradle'); s=p.read_text()
           import re
-          s=re.sub(r'versionCode\s+\d+', 'versionCode 36',s)
-          s=re.sub(r"versionName\s+'[^']+'", "versionName '0.36'",s)
+          s=re.sub(r'versionCode\s+\d+', 'versionCode 37',s)
+          s=re.sub(r"versionName\s+'[^']+'", "versionName '0.37'",s)
           p.write_text(s)
           PY
 
@@ -1269,6 +1269,58 @@ jobs:
                       }
                       Image.Plane plane = image.getPlanes()[0];''')
           s=rep(s,'report("No screen image received. Please try again.");','if (prepareOnly) finish("Screen capture test failed. Please try again."); else report("No screen image received. Please try again.");')
+          p.write_text(s)
+          PY
+
+      - name: Animated detective and placement speeds
+        run: |
+          set -euo pipefail
+          mkdir -p app/src/main/assets/detective
+          unzip -o detective-animations.zip -d app/src/main/assets/detective
+          python3 - <<'PY'
+          from pathlib import Path
+          root=Path('app/src/main/java/com/meowdoku/helper')
+          def rep(s,a,b):
+              assert s.count(a)==1,a
+              return s.replace(a,b,1)
+          p=root/'MainActivity.java'; s=p.read_text()
+          s=rep(s,'Enable / test screen capture','Enable screen capture')
+          p.write_text(s)
+          p=root/'AutoPlaceService.java'; s=p.read_text()
+          s=rep(s,'public class AutoPlaceService extends AccessibilityService {','''public class AutoPlaceService extends AccessibilityService {
+              private int speedDelay(int ms) {
+                  int speed=getSharedPreferences("detective",0).getInt("speed",0);
+                  return Math.round(ms/(speed==2?2f:speed==1?1.5f:1f));
+              }''')
+          s=rep(s,'next(xs,ys,i+1,token),350','next(xs,ys,i+1,token),speedDelay(350)')
+          s=rep(s,'StrokeDescription(p,125,45)','StrokeDescription(p,speedDelay(125),45)')
+          p.write_text(s)
+          p=root/'CatOverlayService.java'; s=p.read_text()
+          s=rep(s,'menu.addView(auto);','''menu.addView(auto);
+                  android.widget.TextView speedLabel=new android.widget.TextView(this);
+                  speedLabel.setText("Cat placement speed");
+                  menu.addView(speedLabel);
+                  android.widget.RadioGroup speeds=new android.widget.RadioGroup(this);
+                  String[] labels={"Normal (1x)","Fast (1.5x)","Turbo (2x)"};
+                  for(int i=0;i<3;i++){
+                      android.widget.RadioButton choice=new android.widget.RadioButton(this);
+                      choice.setId(100+i); choice.setText(labels[i]); speeds.addView(choice);
+                  }
+                  speeds.check(100+getSharedPreferences("detective",0).getInt("speed",0));
+                  speeds.setOnCheckedChangeListener((g,id)->getSharedPreferences("detective",0).edit().putInt("speed",id-100).apply());
+                  menu.addView(speeds);''')
+          s=rep(s,'cat.setCompoundDrawablesWithIntrinsicBounds(resource, 0, 0, 0);','''boolean installed=false;
+                  if(android.os.Build.VERSION.SDK_INT>=28){
+                      try {
+                          String name=resource==R.drawable.cat_scanning?"cat_searching":getResources().getResourceEntryName(resource);
+                          android.graphics.drawable.Drawable art=android.graphics.ImageDecoder.decodeDrawable(android.graphics.ImageDecoder.createSource(getAssets(),"detective/"+name+".webp"));
+                          android.graphics.drawable.Drawable original=getDrawable(resource);
+                          art.setBounds(0,0,original.getIntrinsicWidth(),original.getIntrinsicHeight());
+                          cat.setCompoundDrawables(art,null,null,null);
+                          installed=true;
+                      } catch(Exception ignored){}
+                  }
+                  if(!installed) cat.setCompoundDrawablesWithIntrinsicBounds(resource, 0, 0, 0);''')
           p.write_text(s)
           PY
 
