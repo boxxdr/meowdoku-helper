@@ -1,0 +1,76 @@
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 54
+-        versionName '0.54'
++        versionCode 55
++        versionName '0.55'
+     }
+ }
+ 
+--- a/app/src/main/java/com/meowdoku/helper/StallWatchdog.java
++++ b/app/src/main/java/com/meowdoku/helper/StallWatchdog.java
+@@ -2,7 +2,9 @@
+ 
+ /** One report per stall, rearmed only by actual progress or a new run. */
+ final class StallWatchdog {
+-    static final long STALL_MS=30000L;
++    // A normal long advertisement may run for a full minute.
++    // This deadline is for diagnostics only, not for ad-exit polling.
++    static final long STALL_MS=75000L;
+     static final int RETAIN=5;
+     private boolean running,reported;
+     private int completed;
+--- a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
++++ b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+@@ -88,9 +88,10 @@
+         }
+         if(selected==null)source+="\nNo image available. This report contains only metadata.";
+         final Bitmap image=selected;
+-        final StringBuilder body=new StringBuilder("Meowdoku Helper v0.54 diagnostic\n");
++        final StringBuilder body=new StringBuilder("Meowdoku Helper v0.55 diagnostic\n");
+         body.append("Captured at: ").append(new java.util.Date()).append('\n');
+-        body.append("Reason: no verified puzzle progress for 30 seconds\n");
++        body.append("Reason: no verified puzzle progress for at least ")
++            .append(StallWatchdog.STALL_MS/1000).append(" seconds (possible stall, not necessarily an error)\n");
+         body.append("Completed puzzles: ").append(completed).append("\nLast helper status: ").append(status).append('\n');
+         body.append(captureState).append('\n').append(accessState).append('\n').append(source).append('\n');
+         body.append("Last recognition age: ").append(lastRecognitionAt<0?"none":(now-lastRecognitionAt)+" ms").append("\n");
+--- a/tests/Diagnostics54Test.java
++++ b/tests/Diagnostics54Test.java
+@@ -47,16 +47,22 @@
+         var watchdog=new StallWatchdog();
+         check(!watchdog.tick(false,0,0),"Idle never captures");
+         check(!watchdog.tick(true,0,100),"Start monitoring");
+-        check(!watchdog.tick(true,0,30099),"Wait full 30 seconds");
+-        check(watchdog.tick(true,0,30100),"Capture after 30 seconds");
+-        check(!watchdog.tick(true,0,100000),"No repeated reports on same stall");
+-        watchdog.progress(1,100010);
+-        check(!watchdog.tick(true,1,120000),"Progress resets watchdog");
+-        check(watchdog.tick(true,1,130010),"Second incident after verified progress");
+-        check(!watchdog.tick(true,2,131000),"Completed level count resets");
+-        check(!watchdog.tick(false,2,200000),"Stopped helper never captures");
+-        check(!watchdog.tick(true,0,210000),"New run resets watchdog");
+-        check(watchdog.tick(true,0,240000),"New run can record a stall");
++        check(StallWatchdog.STALL_MS==75000L,"75-second diagnostic grace period");
++        check(!watchdog.tick(true,0,30100),"Do not flag an ordinary 30-second ad");
++        check(!watchdog.tick(true,0,60100),"Do not flag a full minute-long ad");
++        check(!watchdog.tick(true,0,75099),"Wait the full 75 seconds");
++        check(watchdog.tick(true,0,75100),"Capture after 75 seconds");
++        check(!watchdog.tick(true,0,150100),"No repeated reports on same stall");
++        watchdog.progress(1,150110);
++        check(!watchdog.tick(true,1,215110),"Long ad finishes within the grace period");
++        watchdog.progress(2,215110);
++        check(!watchdog.tick(true,2,290109),"Verified level progress renews the full grace period");
++        check(watchdog.tick(true,2,290110),"Second incident after verified progress");
++        check(!watchdog.tick(true,3,291000),"Completed level count resets");
++        check(!watchdog.tick(false,3,380000),"Stopped helper never captures");
++        check(!watchdog.tick(true,0,390000),"New run resets watchdog");
++        check(!watchdog.tick(true,0,464999),"New run receives full grace period");
++        check(watchdog.tick(true,0,465000),"New run can record a stall");
+         check(StallWatchdog.RETAIN==5,"Bounded report retention");
+         System.out.println("Number Match accessibility-only dismissal, direct modal provenance, one-use authorization and diagnostic watchdog checks passed.");
+     }
