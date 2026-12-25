@@ -47,7 +47,7 @@
      }
  
      // These are evidence of an ad, not targets to tap. OCR may combine the
-@@ -60,7 +65,59 @@
+@@ -60,7 +65,71 @@
  
      static boolean countdown(String text) { return COUNTDOWN.matcher(normalize(text)).matches(); }
  
@@ -62,17 +62,29 @@
 +    static boolean playableEvidence(List<Caption> captions,int w,int h) {
 +        if(w<=0 || h<=w) return false;
 +        boolean order=false,next=false,total=false,brand=false;
++        float orderY=-1,nextY=-1;
 +        for(Caption c:captions) {
 +            String s=normalize(c.text).replace('–','-').replace('—','-');
-+            float y=(c.top+c.bottom)*.5f;
++            float x=(c.left+c.right)*.5f,y=(c.top+c.bottom)*.5f;
 +            if(y>=h*.12f && y<=h*.40f) {
-+                if(s.contains("to-go order") || s.contains("to go order")) order=true;
-+                if(s.equals("next")) next=true;
++                if(s.contains("to-go order") || s.contains("to go order")) {
++                    order=true;
++                    if(x>=w*.30f && x<=w*.69f) orderY=y;
++                }
++                if(s.equals("next")) {
++                    next=true;
++                    if(x>=w*.72f && x<=w*.99f) nextY=y;
++                }
 +                if(s.startsWith("total")) total=true;
 +            }
 +            if(y>h*.80f && s.contains("tasty travels")) brand=true;
 +        }
-+        return order && (brand || (next && total));
++        // Actual screenshot OCR reads the two large headings much more
++        // reliably than the tiny total or stylized game logo. Require their
++        // signature central-receipt / upper-right NEXT geometry.
++        boolean matchingHeaders=orderY>=0 && nextY>=0 &&
++            Math.abs(orderY-nextY)<=h*.065f;
++        return order && (brand || (next && total) || matchingHeaders);
 +    }
 +
      static boolean hasEvidence(List<Caption> captions,int w,int h) {
@@ -107,7 +119,7 @@
          if(w<=0 || h<=w) return false;
          boolean positive=false,negative=false,get=false;
          boolean merchant=false,commerce=false;
-@@ -125,7 +182,8 @@
+@@ -125,7 +194,8 @@
              Target t=new Target(s,x,y,w,h,p);
              if(best==null || p>best.priority) best=t;
          }

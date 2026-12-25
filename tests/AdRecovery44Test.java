@@ -16,6 +16,11 @@ public final class AdRecovery44Test {
         var logo=text("Tasty Travels",28,1440,147,65);
         var cues=List.of(orders,next,total);
         check(AdExitRules.playableEvidence(cues,w,h),"Playable recognized even if branding OCR fails");
+        // Actual screenshot OCR returned To-Go Order and NEXT but missed
+        // both the tiny Total label and the stylized logo.
+        check(AdExitRules.playableEvidence(List.of(text("To-Go Order",280,283,138,46),text("NEXT",558,300,89,27)),w,h),"Actual large headings and layout suffice");
+        check(!AdExitRules.playableEvidence(List.of(orders,text("NEXT",40,750,89,27)),w,h),"Unrelated NEXT does not qualify");
+
         check(AdExitRules.backEligible(cues,w,h),"Corroborated playable eligible for Back");
         check(AdExitRules.playableEvidence(List.of(orders,logo),w,h),"Order + branding recognized");
         check(!AdExitRules.playableEvidence(List.of(next,total),w,h),"Ordinary next/total not enough");
