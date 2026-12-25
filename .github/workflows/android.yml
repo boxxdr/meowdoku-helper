@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper - Persistent Solve 0.40
+name: Build Meowdoku Helper - Cat-block Recovery 0.41
 
 on:
   workflow_dispatch:
@@ -1798,6 +1798,14 @@ jobs:
           s=rep(s,"versionName '0.39'","versionName '0.40'")
           p.write_text(s)
           PY
+
+      - name: Verify cat placements and test recovery
+        run: |
+          set -euo pipefail
+          patch --batch --forward --fuzz=0 -p1 < patches/placement-verification.patch
+          mkdir -p /tmp/meow-recovery-tests
+          javac -d /tmp/meow-recovery-tests app/src/main/java/com/meowdoku/helper/PlacementRecovery.java tests/PlacementRecoveryTest.java
+          java -cp /tmp/meow-recovery-tests com.meowdoku.helper.PlacementRecoveryTest
 
       - name: Build APK
         run: |

@@ -1,0 +1,572 @@
+--- a/app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java
++++ b/app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java
+@@ -10,6 +10,7 @@
+         public long mathNanos;
+         public int size;
+         public int[] solution;
++        public int[] regions, fixedColumns;
+         public String message;
+         public float leftFraction, topFraction, sideFraction;
+         public int screenWidth, screenHeight;
+@@ -53,6 +54,22 @@
+             if (direct != null) return direct;
+         }
+         return null;
++    }
++
++    // Fast verification first checks the known grid geometry. Only fall back to
++    // locating the grid again if it moved, disappeared, or looks different.
++    static Result recheck(Bitmap bitmap, Result previous) {
++        solveNanos.get()[0] = 0;
++        if (bitmap.getWidth() == previous.screenWidth &&
++            bitmap.getHeight() == previous.screenHeight) {
++            Result candidate = testPosition(bitmap, previous.size,
++                previous.leftFraction * bitmap.getWidth(),
++                previous.topFraction * bitmap.getHeight(),
++                previous.sideFraction * bitmap.getWidth());
++            if (candidate != null && java.util.Arrays.equals(candidate.regions, previous.regions))
++                return candidate;
++        }
++        return analyze(bitmap);
+     }
+ 
+     // Count regular coloured tile runs, separated by near-white gutters.
+@@ -297,6 +314,14 @@
+         result.size = n;
+         result.mathNanos = solveNanos.get()[0];
+         result.solution = solution;
++        result.regions = PlacementRecovery.canonicalRegions(regions, n);
++        result.fixedColumns = new int[n];
++        java.util.Arrays.fill(result.fixedColumns, -1);
++        for (int row = 0; row < n; row++) {
++            for (int col = 0; col < n; col++) {
++                if (fixed[row * n + col]) result.fixedColumns[row] = col;
++            }
++        }
+         result.leftFraction = (float)(left / bitmap.getWidth());
+         result.topFraction = (float)(top / bitmap.getHeight());
+         result.sideFraction = (float)(side / bitmap.getWidth());
+--- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
++++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+@@ -34,6 +34,31 @@
+     private int retryCount;
+     private boolean continuousBoard;
+     private java.util.function.Consumer<Integer> transitionCallback;
++    private java.util.function.BiConsumer<Integer, BoardAnalyzer.Result> verificationCallback;
++    private BoardAnalyzer.Result verificationBoard;
++
++    public static boolean verificationInFlight() {
++        return active!=null && !active.finished && active.verificationCallback!=null;
++    }
++
++    public static boolean requestVerification(BoardAnalyzer.Result previous,
++            java.util.function.BiConsumer<Integer, BoardAnalyzer.Result> cb) {
++        ScreenCaptureService a=active;
++        if(a==null || a.finished || a.busy || a.reader==null || !AutoPlaceService.gameVisible()) return false;
++        a.verificationBoard=previous;
++        a.verificationCallback=cb;
++        a.busy=true; a.awaitingFrame=true; a.attempts=0;
++        a.handler.postDelayed(a::readImage,150);
++        return true;
++    }
++
++    private void deliverVerification(int screen, BoardAnalyzer.Result board) {
++        if (finished) return;
++        java.util.function.BiConsumer<Integer, BoardAnalyzer.Result> cb=verificationCallback;
++        verificationCallback=null; verificationBoard=null; awaitingFrame=false; busy=false;
++        if(cb!=null) cb.accept(screen,board);
++    }
++
+     public static boolean requestNextBoard() {
+         ScreenCaptureService a=active;
+         if(a==null || a.finished || a.busy || !AutoPlaceService.gameVisible()) return false;
+@@ -218,6 +243,27 @@
+             Bitmap screenshot = Bitmap.createBitmap(
+                 padded, 0, 0, image.getWidth(), image.getHeight());
+             if (padded != screenshot) padded.recycle();
++            if (verificationCallback != null) {
++                // Release the capture buffer before doing recognition or calling back.
++                image.close();
++                image=null;
++                awaitingFrame=false;
++                final BoardAnalyzer.Result previous=verificationBoard;
++                new Thread(() -> {
++                    try {
++                        int screen=CompletionDetector.detect(screenshot);
++                        BoardAnalyzer.Result board=screen==CompletionDetector.NONE &&
++                            !CompletionDetector.dim(screenshot) ? BoardAnalyzer.recheck(screenshot, previous) : null;
++                        handler.post(() -> deliverVerification(screen,board));
++                    } catch (Throwable e) {
++                        android.util.Log.e("MeowdokuHelper", "Placement verification failed", e);
++                        handler.post(() -> deliverVerification(CompletionDetector.NONE,null));
++                    } finally {
++                        screenshot.recycle();
++                    }
++                }, "MeowVerify").start();
++                return;
++            }
+             if (transitionCallback != null) {
+                 int screen=CompletionDetector.detect(screenshot);
+                 screenshot.recycle();
+@@ -281,6 +327,7 @@
+     }
+ 
+     private void report(String message) {
++        if (verificationCallback != null) { deliverVerification(CompletionDetector.NONE,null); return; }
+         if (transitionCallback != null) { deliverTransition(CompletionDetector.NONE); return; }
+         continuousBoard=false;
+         if (finished) return;
+@@ -306,6 +353,8 @@
+                 solution.setPackage(getPackageName());
+                 solution.putExtra("size", result.size);
+                 solution.putExtra("columns", result.solution);
++                solution.putExtra("regions", result.regions);
++                solution.putExtra("fixedColumns", result.fixedColumns);
+                 solution.putExtra("left", result.leftFraction);
+                 solution.putExtra("top", result.topFraction);
+                 solution.putExtra("side", result.sideFraction);
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -37,11 +37,18 @@
+             String action = intent.getAction();
+ 
+             if ("com.meowdoku.helper.SCAN_PROGRESS".equals(action)) {
+-        if(discardScan) return;
++        if(discardScan || verifyingPlacement) return;
+     showBubble(intent.getStringExtra("message"));
+ } else if ("com.meowdoku.helper.CAPTURE_STATUS".equals(action)) {
+         if(discardScan) { discardScan=false; scanInProgress=false; return; }
+         String captureMessage=intent.getStringExtra("message");
++        if(verifyingPlacement) {
++            // The original scan's summary is not a placement confirmation.
++            if(captureMessage!=null && captureMessage.startsWith("Solved ")) {
++                placementSummary=captureMessage;
++            } else stopVerification(captureMessage==null?"Screen capture stopped":captureMessage);
++            return;
++        }
+         if(continuousRunning && captureMessage!=null && captureMessage.startsWith("Continuous navigation:")) {
+             scanInProgress=false; autoArmed=false;
+             int popup=Integer.parseInt(captureMessage.substring("Continuous navigation:".length()));
+@@ -82,8 +89,13 @@
+                 int screenHeight = intent.getIntExtra("screenHeight", 0);
+ 
+                 if (n > 0 && columns != null) {
+-                    showSolution(n, columns, left, top, side,
+-                        screenWidth, screenHeight);
++                    BoardAnalyzer.Result board=new BoardAnalyzer.Result();
++                    board.size=n; board.solution=columns;
++                    board.regions=intent.getIntArrayExtra("regions");
++                    board.fixedColumns=intent.getIntArrayExtra("fixedColumns");
++                    board.leftFraction=left; board.topFraction=top; board.sideFraction=side;
++                    board.screenWidth=screenWidth; board.screenHeight=screenHeight;
++                    showSolution(board);
+                 }
+             } else if ("com.meowdoku.helper.HIDE_SOLUTION".equals(action)) {
+                 hideSolution();
+@@ -138,7 +150,8 @@
+             boolean held, dragged;
+             final Runnable hold = () -> {
+                 held = true;
+-                stopContinuous("Continuous mode stopped");
++                if(verifyingPlacement) stopVerification("Automatic placement stopped");
++                else stopContinuous("Continuous mode stopped");
+                 showExitMenu();
+             };
+             float touchX, touchY;
+@@ -179,8 +192,9 @@
+                         float dy = Math.abs(event.getRawY() - touchY);
+ 
+                         if (dx < 25 && dy < 25) {
++                            if (verifyingPlacement) { stopVerification("Automatic placement stopped"); return true; }
+                             if (continuousRunning) { stopContinuous("Continuous mode stopped"); return true; }
+-        if (discardScan) return true;
++        if (discardScan || ScreenCaptureService.verificationInFlight()) return true;
+         if (AutoPlaceService.busy()) { AutoPlaceService.cancel(); return true; }
+                             if (solutionView != null &&
+                                 solutionView.isAttachedToWindow()) {
+@@ -212,6 +226,172 @@
+ 
+     private boolean autoPlace = true;
+     private boolean autoArmed;
++    private boolean verifyingPlacement, retryBackoff;
++    private int verificationToken, verificationChecks;
++    private BoardAnalyzer.Result verificationBoard, changedBoard;
++    private PlacementRecovery recovery;
++    private String placementSummary;
++
++    private void invalidateVerification() {
++        verifyingPlacement=false; retryBackoff=false; verificationToken++;
++        verificationBoard=null; recovery=null; changedBoard=null; placementSummary=null;
++    }
++
++    private void stopVerification(String reason) {
++        if(!verifyingPlacement) return;
++        if(continuousRunning) { stopContinuous(reason); return; }
++        invalidateVerification();
++        autoArmed=false; scanInProgress=false;
++        AutoPlaceService.cancel();
++        setCatState(R.drawable.cat_ready);
++        showBubble(reason);
++    }
++
++    private void beginVerification(BoardAnalyzer.Result board) {
++        if(board.regions==null || board.fixedColumns==null) {
++            scanInProgress=false; autoArmed=false;
++            if(continuousRunning) stopContinuous("Board verification unavailable");
++            else showBubble("Board verification unavailable");
++            return;
++        }
++        verifyingPlacement=true; retryBackoff=false;
++        verificationToken++; verificationChecks=0;
++        verificationBoard=board; changedBoard=null; placementSummary=null;
++        recovery=new PlacementRecovery(board.size,board.regions,board.solution,board.fixedColumns);
++        phase=5; scanInProgress=true; autoArmed=false; navigationTaps=0;
++        placeBatch(board,board.solution,verificationToken);
++    }
++
++    private void scheduleVerification(int token,long delay) {
++        if(!verifyingPlacement || token!=verificationToken) return;
++        if(bubble!=null) bubble.setVisibility(View.INVISIBLE);
++        setCatState(R.drawable.cat_scanning);
++        handler.postDelayed(()->verifyPlacement(token),delay);
++    }
++
++    private void verifyPlacement(int token) {
++        if(!verifyingPlacement || token!=verificationToken) return;
++        if(!AutoPlaceService.available() || ScreenCaptureService.captureState()!=2) {
++            stopVerification("Capture or accessibility permission unavailable"); return;
++        }
++        if(!persistentRunning && ++verificationChecks>12) {
++            stopVerification("Could not verify all cats. Check the board."); return;
++        }
++        if(!AutoPlaceService.gameVisible()) {
++            if(persistentRunning) scheduleVerification(token,3000);
++            else stopVerification("Game not in foreground");
++            return;
++        }
++        if(!ScreenCaptureService.requestVerification(verificationBoard,(screen,board)->{
++            if(!verifyingPlacement || token!=verificationToken) return;
++            if(screen==CompletionDetector.LEVEL || screen==CompletionDetector.LEADERBOARD) {
++                verifiedComplete();
++                return;
++            }
++            if(screen!=CompletionDetector.NONE) {
++                changedBoard=null; retryBackoff=false;
++                if(continuousRunning) navigateInterstitial(continuousToken,screen);
++                else scheduleVerification(token,1000);
++                return;
++            }
++            if(board==null) {
++                changedBoard=null; retryBackoff=false;
++                scheduleVerification(token,1000);
++                return;
++            }
++            if(!recovery.sameBoard(board.size,board.regions)) {
++                // Never retry positions from the old board on a different layout.
++                // Require a second clear, independently captured board before
++                // handing a changed puzzle back to continuous mode.
++                if(changedBoard!=null && changedBoard.size==board.size &&
++                        java.util.Arrays.equals(changedBoard.regions,board.regions)) {
++                    if(continuousRunning) beginVerification(board);
++                    else stopVerification("Puzzle changed. No further taps sent.");
++                } else {
++                    changedBoard=board;
++                    scheduleVerification(token,1000);
++                }
++                return;
++            }
++            changedBoard=null;
++            int before=recovery.confirmedCount();
++            int[] missing=recovery.missing(board.fixedColumns);
++            if(missing==null) {
++                retryBackoff=false;
++                scheduleVerification(token,1000);
++                return;
++            }
++            verificationBoard=board;
++            if(recovery.confirmedCount()==board.size) {
++                verifiedComplete();
++                return;
++            }
++            boolean progressed=recovery.confirmedCount()>before;
++            if(progressed) verificationChecks=0;
++            // After a no-progress pass, wait and take another fresh screenshot
++            // rather than tapping coordinates from a frame that may be stale.
++            if(!progressed && !retryBackoff) {
++                retryBackoff=true;
++                scheduleVerification(token,750);
++                return;
++            }
++            retryBackoff=false;
++            placeBatch(board,missing,token);
++        })) scheduleVerification(token,1000);
++    }
++
++    private void verifiedComplete() {
++        int size=recovery.size;
++        String summary=placementSummary;
++        invalidateVerification();
++        scanInProgress=false; autoArmed=false;
++        setCatState(R.drawable.cat_triumph);
++        sadReset=()->{sadReset=null;setCatState(R.drawable.cat_ready);};
++        handler.postDelayed(sadReset,3000);
++        if(continuousRunning) {
++            levelsCompleted++;
++            waitForCompletion();
++        } else {
++            String timings="";
++            if(summary!=null && summary.contains("Scan + solve:"))
++                timings="\n"+summary.substring(summary.indexOf("Scan + solve:"));
++            showBubble("All "+size+" cats verified!"+timings);
++        }
++    }
++
++    private void placeBatch(BoardAnalyzer.Result board,int[] columns,int token) {
++        if(!verifyingPlacement || token!=verificationToken) return;
++        if(!AutoPlaceService.gameVisible()) { scheduleVerification(token,1000); return; }
++        int n=board.size, count=0;
++        for(int col:columns) if(col>=0 && col<n) count++;
++        if(count==0) { scheduleVerification(token,350); return; }
++        float cell=board.sideFraction*board.screenWidth/n;
++        float[] xs=new float[count], ys=new float[count];
++        int j=0;
++        int[] loc=new int[2]; cat.getLocationOnScreen(loc);
++        for(int row=0;row<n;row++) {
++            int col=columns[row]; if(col<0 || col>=n) continue;
++            xs[j]=board.leftFraction*board.screenWidth+(col+.5f)*cell;
++            ys[j]=board.topFraction*board.screenHeight+(row+.5f)*cell;
++            if(xs[j]>=loc[0] && xs[j]<loc[0]+cat.getWidth() &&
++                ys[j]>=loc[1] && ys[j]<loc[1]+cat.getHeight()) {
++                stopVerification("Move detective away from the missing cats"); return;
++            }
++            j++;
++        }
++        if(bubble!=null) bubble.setVisibility(View.INVISIBLE);
++        if(AutoPlaceService.start(xs,ys,placed->{
++            if(!verifyingPlacement || token!=verificationToken) return;
++            setCatState(R.drawable.cat_solved);
++            sadReset=()->{sadReset=null;setCatState(R.drawable.cat_happy);};
++            handler.postDelayed(sadReset,220);
++        },()->{
++            // Gesture completion (or interruption) is not proof of placement.
++            // An explicit stop invalidates the token before cancelling gestures.
++            scheduleVerification(token,350);
++        })) setCatState(R.drawable.cat_happy);
++        else scheduleVerification(token,1000);
++    }
+     private boolean continuousRunning, discardScan, persistentRunning;
+     private void recoverContinuous(String reason) {
+         if(!continuousRunning) return;
+@@ -247,7 +427,14 @@
+     private int continuousToken, phase, transitionTries, levelsCompleted, navigationTaps;
+     private void navigateInterstitial(int token,int screen) {
+         if(!continuousRunning || token!=continuousToken) return;
+-        if(++navigationTaps>8) { recoverContinuous("Repeated completion popups"); return; }
++        if(++navigationTaps>8) {
++            if(verifyingPlacement) {
++                navigationTaps=0;
++                if(persistentRunning) scheduleVerification(verificationToken,3000);
++                else stopVerification("Repeated completion popups");
++            } else recoverContinuous("Repeated completion popups");
++            return;
++        }
+         if(bubble!=null) bubble.setVisibility(View.INVISIBLE);
+         android.util.DisplayMetrics dm=new android.util.DisplayMetrics();
+         manager.getDefaultDisplay().getRealMetrics(dm);
+@@ -262,14 +449,27 @@
+         phase=3;
+         if(!AutoPlaceService.tapOnce(x,y,ok->{
+             if(!continuousRunning || token!=continuousToken) return;
+-            if(!ok) { stopContinuous("Navigation tap cancelled"); return; }
+-            phase=0;
+-            handler.postDelayed(()->scanNext(token),1400);
+-        })) stopContinuous("Navigation unavailable");
++            if(!ok) {
++                if(verifyingPlacement) scheduleVerification(verificationToken,1000);
++                else stopContinuous("Navigation tap cancelled");
++                return;
++            }
++            if(verifyingPlacement) {
++                phase=5;
++                scheduleVerification(verificationToken,1400);
++            } else {
++                phase=0;
++                handler.postDelayed(()->scanNext(token),1400);
++            }
++        })) {
++            if(verifyingPlacement) scheduleVerification(verificationToken,1000);
++            else stopContinuous("Navigation unavailable");
++        }
+     }
+     private void stopContinuous(String reason) {
+         if(!continuousRunning) return;
+         continuousRunning=false; continuousToken++;
++        invalidateVerification();
+         if(phase==0 && scanInProgress && !AutoPlaceService.busy()) discardScan=true;
+         autoArmed=false;
+         AutoPlaceService.cancel();
+@@ -372,7 +572,11 @@
+         menu.addView(speeds);
+         auto.setOnCheckedChangeListener((button, enabled) -> {
+             autoPlace=enabled;
+-            if (!enabled) { stopContinuous("Automatic placement disabled"); autoArmed=false; AutoPlaceService.cancel(); }
++            if (!enabled) {
++                if(verifyingPlacement) stopVerification("Automatic placement disabled");
++                else stopContinuous("Automatic placement disabled");
++                autoArmed=false; AutoPlaceService.cancel();
++            }
+             if (enabled && !AutoPlaceService.available()) {
+                 autoPlace=false; auto.setChecked(false);
+                 exitMenu.dismiss();
+@@ -482,59 +686,22 @@
+         if (cat != null) setCatState(R.drawable.cat_ready);
+     }
+ 
+-    private void showSolution(
+-        int n, int[] columns, float left, float top, float side,
+-        int screenWidth, int screenHeight) {
+-
++    private void showSolution(BoardAnalyzer.Result board) {
++        int n=board.size;
++        int[] columns=board.solution;
++        float left=board.leftFraction, top=board.topFraction, side=board.sideFraction;
++        int screenWidth=board.screenWidth, screenHeight=board.screenHeight;
+         hideSolution();
+-        if (autoArmed) {
+-            autoArmed=false;
+-            float cell=side*screenWidth/n;
+-            int count=0;
+-            for(int col:columns) if(col>=0 && col<n) count++;
+-            float[] xs=new float[count], ys=new float[count];
+-            int j=0;
+-            int[] loc=new int[2]; cat.getLocationOnScreen(loc);
+-            boolean obstructed=false;
+-            for(int row=0;row<n;row++) {
+-                int col=columns[row]; if(col<0 || col>=n) continue;
+-                xs[j]=left*screenWidth+(col+0.5f)*cell;
+-                ys[j]=top*screenHeight+(row+0.5f)*cell;
+-                if(xs[j]>=loc[0] && xs[j]<loc[0]+cat.getWidth() && ys[j]>=loc[1] && ys[j]<loc[1]+cat.getHeight()) obstructed=true;
+-                j++;
+-            }
+-            final int total=count;
+-            final boolean[] completed={false};
+-            if(!obstructed && AutoPlaceService.start(xs,ys,placed->{
+-                if(placed==total) {
+-                    completed[0]=true;
+-                    setCatState(R.drawable.cat_triumph);
+-                    sadReset=()->{ sadReset=null; setCatState(R.drawable.cat_ready); };
+-                    handler.postDelayed(sadReset,3000);
+-                } else {
+-                    setCatState(R.drawable.cat_solved);
+-                    sadReset=()->{ sadReset=null; setCatState(R.drawable.cat_happy); };
+-                    handler.postDelayed(sadReset,220);
+-                }
+-            },()->{
+-                if(!completed[0]) setCatState(R.drawable.cat_ready);
++        if(autoArmed) {
++            beginVerification(board);
++            return;
++        }
+         if(continuousRunning) {
+             scanInProgress=false;
+-            if(completed[0]) { levelsCompleted++; waitForCompletion(); }
+-            else stopContinuous("Cat placement interrupted");
++            stopContinuous("Could not start automatic placement");
+             return;
+         }
+-                scanInProgress=false;
+-                showBubble("Auto placement stopped or finished. Check the board.");
+-            })) { setCatState(R.drawable.cat_happy); return; }
+-        }
+-        if(continuousRunning) {
+-        scanInProgress=false;
+-        boolean remaining=false; for(int col:columns) if(col>=0 && col<n) remaining=true;
+-        if(!remaining) recoverContinuous("No remaining cats detected"); else stopContinuous("Could not start automatic placement");
+-        return;
+-    }
+-    solutionView = new SolutionView(this, n, columns,
++        solutionView = new SolutionView(this, n, columns,
+             left, top, side, screenWidth, screenHeight);
+ 
+         WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+@@ -611,6 +778,7 @@
+     @Override
+     public void onDestroy() {
+         continuousRunning=false; continuousToken++;
++        invalidateVerification();
+         autoArmed=false;
+         autoArmed=false; AutoPlaceService.cancel();
+         if (cat != null) for (android.graphics.drawable.Drawable d : cat.getCompoundDrawables()) {
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/PlacementRecovery.java
+@@ -0,0 +1,58 @@
++package com.meowdoku.helper;
++
++import java.util.Arrays;
++
++/** The original plan and positively observed cats, independent of Android gestures. */
++final class PlacementRecovery {
++    final int size;
++    final int[] regions;
++    private final int[] expected;
++    private final int[] confirmed;
++
++    PlacementRecovery(int size, int[] regions, int[] suggestions, int[] fixed) {
++        this.size = size;
++        this.regions = regions.clone();
++        expected = suggestions.clone();
++        confirmed = fixed.clone();
++        for (int row = 0; row < size; row++) {
++            if (fixed[row] >= 0) expected[row] = fixed[row];
++        }
++    }
++
++    // Cluster numbers can change between screenshots even for the same partition.
++    static int[] canonicalRegions(int[] raw, int size) {
++        int[] mapping = new int[size], canonical = new int[raw.length];
++        Arrays.fill(mapping, -1);
++        int next = 0;
++        for (int i = 0; i < raw.length; i++) {
++            if (mapping[raw[i]] < 0) mapping[raw[i]] = next++;
++            canonical[i] = mapping[raw[i]];
++        }
++        return canonical;
++    }
++
++    boolean sameBoard(int size, int[] regions) {
++        return this.size == size && Arrays.equals(this.regions, regions);
++    }
++
++    int confirmedCount() {
++        int count = 0;
++        for (int col : confirmed) if (col >= 0) count++;
++        return count;
++    }
++
++    // Never resend a tap to a previously confirmed cat, and never trust a
++    // screenshot that loses a confirmed cat or shows an unexpected placement.
++    int[] missing(int[] fixed) {
++        if (fixed == null || fixed.length != size) return null;
++        int[] missing = expected.clone();
++        for (int row = 0; row < size; row++) {
++            if (fixed[row] < -1 || fixed[row] >= size ||
++                (fixed[row] >= 0 && fixed[row] != expected[row]) ||
++                (confirmed[row] >= 0 && fixed[row] != confirmed[row])) return null;
++            if (fixed[row] >= 0) missing[row] = -1;
++        }
++        System.arraycopy(fixed, 0, confirmed, 0, size);
++        return missing;
++    }
++}
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,7 +10,7 @@
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 40
+-        versionName '0.40'
++        versionCode 41
++        versionName '0.41'
+     }
+ }
