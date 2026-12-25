@@ -1,0 +1,396 @@
+--- a/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+@@ -19,7 +19,8 @@
+     static final class Scan {
+         final int width,height;
+         final List<AdExitRules.Caption> captions=new ArrayList<>();
+-        AdExitRules.Target cross;
++        AdExitRules.Target cross,next;
++        boolean adChoices,homeAllowed;
+         Scan(int w,int h) { width=w; height=h; }
+     }
+     private static void read(TextRecognizer recognizer,Bitmap bitmap,Scan scan) throws Exception {
+@@ -55,10 +56,13 @@
+     static Scan inspect(Bitmap bitmap) {
+         Scan scan=new Scan(bitmap.getWidth(),bitmap.getHeight());
+         if(scan.height<=scan.width) return scan;
++        scan.homeAllowed=!CompletionDetector.dim(bitmap);
+         TextRecognizer recognizer=null;
+         try {
+             recognizer=TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
+             read(recognizer,bitmap,scan);
++            if(scan.homeAllowed && !AdExitRules.hasEvidence(scan.captions,scan.width,scan.height) &&
++                HomeScreenRules.choose(scan.captions,scan.width,scan.height)!=null) return scan;
+             if(AdExitRules.choose(scan.captions,scan.width,scan.height,null)==null) {
+                 // Small corner text is easier to recognize in the cropped header.
+                 Bitmap header=Bitmap.createBitmap(bitmap,0,0,scan.width,Math.max(1,(int)(scan.height*.24)));
+@@ -74,10 +78,12 @@
+             try {
+                 int[] pixels=new int[w*h];
+                 small.getPixels(pixels,0,w,0,0,w,h);
++                scan.adChoices=SkipNextRules.adChoices(pixels,w,h);
+                 for(int i=0;i<pixels.length;i++) {
+                     int p=pixels[i];
+                     pixels[i]=((p>>16&255)*77+(p>>8&255)*150+(p&255)*29)>>8;
+                 }
++                scan.next=SkipNextRules.findNext(pixels,w,h,scan.width,scan.height);
+                 scan.cross=AdExitRules.findCross(pixels,w,h,scan.width,scan.height);
+             } finally { if(small!=bitmap) small.recycle(); }
+         }
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -178,11 +178,22 @@
+             android.util.Log.w("MeowdokuHelper","Ad accessibility inspection failed",e);
+             return AdExitRules.Detection.NONE;
+         } finally { root.recycle(); }
++        boolean adEvidence=AdExitRules.hasEvidence(scan.captions,scan.width,scan.height);
++        boolean nextEvidence=SkipNextRules.evidence(scan.captions,scan.width,scan.height,scan.adChoices);
++        if(scan.homeAllowed && !adEvidence && !nextEvidence && !scan.adChoices) {
++            AdExitRules.Target home=HomeScreenRules.choose(scan.captions,scan.width,scan.height);
++            if(home!=null) return new AdExitRules.Detection(false,home,false,false);
++        }
+         AdExitRules.Target target=AdExitRules.choose(scan.captions,scan.width,scan.height,scan.cross);
++        AdExitRules.Target next=SkipNextRules.choose(scan.captions,scan.width,scan.height,scan.adChoices,scan.next);
++        if(next!=null && (target==null || target.priority<=20)) target=next;
++        // AdChoices + Open can corroborate a genuine final X as well.
++        if(target==null && nextEvidence && !AdExitRules.hasCountdown(scan.captions,scan.height))
++            target=scan.cross;
+         AdExitRules.Target staged=PlayableAdFlow.action(scan.captions,scan.width,scan.height);
+         if(staged!=null && (target==null || target.priority<=20)) target=staged;
+         return new AdExitRules.Detection(
+-            AdExitRules.hasEvidence(scan.captions,scan.width,scan.height),
++            adEvidence || nextEvidence,
+             target,
+             AdExitRules.hasCountdown(scan.captions,scan.height),
+             AdExitRules.backEligible(scan.captions,scan.width,scan.height));
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -39,7 +39,7 @@
+             if ("com.meowdoku.helper.SCAN_PROGRESS".equals(action)) {
+         if(discardScan || verifyingPlacement) return;
+     String progressMessage=intent.getStringExtra("message");
+-    if(progressMessage!=null && progressMessage.startsWith("Looking for puzzle")) adGate.forgetPending();
++    if(progressMessage!=null && progressMessage.startsWith("Looking for puzzle")) { adGate.forgetPending(); homeGate.forgetPending(); }
+     showBubble(progressMessage);
+ } else if ("com.meowdoku.helper.CAPTURE_STATUS".equals(action)) {
+         if(discardScan) { discardScan=false; scanInProgress=false; return; }
+@@ -261,12 +261,13 @@
+     private boolean autoPlace = true;
+     private boolean autoArmed;
+     private final AdExitRules.Gate adGate=new AdExitRules.Gate();
++    private final AdExitRules.Gate homeGate=new AdExitRules.Gate();
+     private long adWaitStarted;
+     private final AdBackRecovery adBack=new AdBackRecovery();
+     private int adProbeCount;
+ 
+     private void resetAdState() {
+-        adGate.reset();
++        adGate.reset(); homeGate.reset();
+         AutoPlaceService.cancelStoreRecovery();
+         adBack.reset(); adProbeCount=0;
+         adWaitStarted=0;
+@@ -306,7 +307,7 @@
+             ScreenCaptureService.ScreenCheck result=(screen,board,ad)->{
+                 if(!active.getAsBoolean()) return;
+                 if(!ad.visible && ad.target==null) {
+-                    adBack.interrupt(); adGate.forgetPending();
++                    adBack.interrupt(); adGate.forgetPending(); homeGate.forgetPending();
+                     if(board!=null || screen!=CompletionDetector.NONE)
+                         showBubble("Advertisement cleared. Resuming...");
+                     recheck.run();
+@@ -356,6 +357,12 @@
+             Runnable recheck,Runnable stop) {
+         if(!active.getAsBoolean()) return;
+         AdExitRules.Target ad=detection.target;
++        boolean home=HomeScreenRules.isHome(ad);
++        if(home) {
++            adBack.interrupt();
++            adGate.forgetPending();
++            showBubble("Home screen detected. Confirming Level "+HomeScreenRules.level(ad)+"...");
++        } else homeGate.forgetPending();
+         if(adGate.usedSpecial(ad)) ad=null;
+         if(ad==null) {
+             // A confirmed ad is different from a failed puzzle scan.
+@@ -382,7 +389,7 @@
+         adBack.interrupt(); // Prefer a real exit over Back.
+         if(bubble!=null) bubble.setVisibility(View.INVISIBLE);
+         setCatState(R.drawable.cat_scanning);
+-        int decision=adGate.observe(ad);
++        int decision=(home?homeGate:adGate).observe(ad);
+         if(decision==AdExitRules.Gate.BLOCKED) {
+             if(persistentRunning) scheduleAdProbe(active,recheck,stop,3500,true);
+             else stop.run();
+@@ -409,11 +416,15 @@
+             })) scheduleAdProbe(active,recheck,stop,1000,true);
+             return;
+         }
+-        if(PlayableAdFlow.REVEAL.equals(ad.label)) showBubble("Revealing playable ad controls...");
++        if(home) showBubble("Opening Level "+HomeScreenRules.level(ad)+"...");
++        else if(SkipNextRules.NEXT.equals(ad.label)) showBubble("Skipping advertisement...");
++        else if(PlayableAdFlow.REVEAL.equals(ad.label)) showBubble("Revealing playable ad controls...");
+         // Ordinary gestures remain confined to Meowdoku. No Install taps.
+         if(!AutoPlaceService.tapOnce(ad.x,ad.y,ok->{
+             if(!active.getAsBoolean()) return;
+             if(ok) { transitionTries=0; verificationChecks=0; adWaitStarted=0; }
++            // Home and next-ad steps both require a fresh screen before
++            // proceeding. Never assume the requested screen opened.
+             scheduleAdProbe(active,recheck,stop,ok?1000:1500,true);
+         })) scheduleAdProbe(active,recheck,stop,1500,true);
+     }
+@@ -715,7 +726,7 @@
+                     ()->checkCompletion(token),()->stopContinuous("Ad close could not be verified"));
+                 return;
+             }
+-            boolean afterAd=adGate.hasTapped() || adBack.hasAttempted();
++            boolean afterAd=adGate.hasTapped() || homeGate.hasTapped() || adBack.hasAttempted();
+             adGate.forgetPending(); adBack.interrupt();
+             if(board!=null || screen!=CompletionDetector.NONE) resetAdState();
+             if(afterAd && board!=null && !java.util.Arrays.equals(board.regions,completedRegions)) {
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/HomeScreenRules.java
+@@ -0,0 +1,63 @@
++package com.meowdoku.helper;
++
++import java.util.List;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++
++/** Main menu, not a completed-level popup or the Daily Challenge. */
++final class HomeScreenRules {
++    private static final Pattern LEVEL=Pattern.compile("^level\\s+(\\d{1,7})$");
++    private static final Pattern NUMBER=Pattern.compile("^\\d{1,7}$");
++    private static final String PREFIX="home-level:";
++    static boolean isHome(AdExitRules.Target t) { return t!=null && t.label.startsWith(PREFIX); }
++    static String level(AdExitRules.Target t) { return t.label.substring(PREFIX.length()); }
++    private static float x(AdExitRules.Caption c) { return (c.left+c.right)*.5f; }
++    private static float y(AdExitRules.Caption c) { return (c.top+c.bottom)*.5f; }
++    private static boolean sane(AdExitRules.Caption c,int w,int h) {
++        return c.left>=0 && c.right<=w && c.top>=0 && c.bottom<=h &&
++            c.right>c.left && c.bottom>c.top && c.bottom-c.top<h*.13;
++    }
++    private static boolean adjacent(AdExitRules.Caption a,AdExitRules.Caption b,int w,int h) {
++        return Math.abs(y(a)-y(b))<=h*.025 && b.left>=a.right-w*.035 &&
++            b.left-a.right<w*.12;
++    }
++    static AdExitRules.Target choose(List<AdExitRules.Caption> captions,int w,int h) {
++        if(w<=0 || h<=w) return null;
++        for(AdExitRules.Caption c:captions) {
++            if(!sane(c,w,h) || y(c)<h*.54 || y(c)>h*.85) continue;
++            String label=AdExitRules.normalize(c.text);
++            Matcher m=LEVEL.matcher(label);
++            String n=m.matches()?m.group(1):null;
++            float lx=x(c),ly=y(c);
++            if(n==null && label.equals("level")) {
++                for(AdExitRules.Caption other:captions) {
++                    String number=AdExitRules.normalize(other.text);
++                    if(sane(other,w,h) && NUMBER.matcher(number).matches() && adjacent(c,other,w,h)) {
++                        n=number; lx=(c.left+other.right)*.5f; ly=(y(c)+y(other))*.5f; break;
++                    }
++                }
++            }
++            if(n==null || lx<w*.27 || lx>w*.73) continue;
++            for(AdExitRules.Caption daily:captions) {
++                if(!sane(daily,w,h)) continue;
++                String text=AdExitRules.normalize(daily.text);
++                float dx=x(daily),dy=y(daily);
++                boolean matched=text.equals("daily challenge") || text.matches("^daily challenge (?:top )?\\d+%$");
++                if(!matched && text.equals("daily")) {
++                    for(AdExitRules.Caption other:captions) {
++                        if(sane(other,w,h) && AdExitRules.normalize(other.text).equals("challenge") &&
++                            adjacent(daily,other,w,h)) {
++                            dx=(daily.left+other.right)*.5f; dy=(y(daily)+y(other))*.5f;
++                            matched=true; break;
++                        }
++                    }
++                }
++                if(matched && dx>=w*.24 && dx<=w*.76 && dy>=h*.65 && dy<=h*.96 &&
++                    Math.abs(lx-dx)<w*.20 && dy-ly>=h*.045 && dy-ly<=h*.19) {
++                    return new AdExitRules.Target(PREFIX+n,lx,ly,w,h,120);
++                }
++            }
++        }
++        return null;
++    }
++}
+--- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
++++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+@@ -331,7 +331,9 @@
+                         // full board check before any Back or close gesture.
+                         AdExitDetector.Scan ad=screen==CompletionDetector.NONE && light ?
+                             AdExitDetector.inspect(screenshot):null;
+-                        boolean stillAd=ad!=null && AdExitRules.hasEvidence(ad.captions,ad.width,ad.height);
++                        boolean stillAd=ad!=null && (AdExitRules.hasEvidence(ad.captions,ad.width,ad.height) ||
++                            SkipNextRules.evidence(ad.captions,ad.width,ad.height,ad.adChoices) ||
++                            (ad.homeAllowed && HomeScreenRules.choose(ad.captions,ad.width,ad.height)!=null));
+                         BoardAnalyzer.Result board=screen==CompletionDetector.NONE && !stillAd &&
+                             !CompletionDetector.dim(screenshot) ? BoardAnalyzer.analyze(screenshot):null;
+                         if(screen==CompletionDetector.NONE && board==null && ad==null)
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/SkipNextRules.java
+@@ -0,0 +1,153 @@
++package com.meowdoku.helper;
++
++import java.util.List;
++
++/** Recognize a real skip-next glyph and corroborate it with ad evidence. */
++final class SkipNextRules {
++    static final String NEXT="ad-skip-next";
++    private static int lum(int p) {
++        return ((p>>16&255)*77+(p>>8&255)*150+(p&255)*29)>>8;
++    }
++    private static boolean cyan(int p) {
++        int r=p>>16&255,g=p>>8&255,b=p&255;
++        return g-r>30 && b-r>36 && g>110 && b>110;
++    }
++    // AdChoices mark is a tiny cyan triangle on a white backing in an upper
++    // corner. A colored pixel or a generic blue button is not sufficient.
++    static boolean adChoices(int[] rgb,int w,int h) {
++        if(w<100 || h<=w || rgb.length!=w*h) return false;
++        int startY=(int)(h*.025),endY=(int)(h*.15),maxX=(int)(w*.09);
++        boolean[] seen=new boolean[maxX*(endY-startY)];
++        int[] queue=new int[seen.length];
++        for(int y=startY;y<endY;y++) for(int x=0;x<maxX;x++) {
++            int index=(y-startY)*maxX+x;
++            if(seen[index] || !cyan(rgb[y*w+x])) continue;
++            int head=0,tail=0; queue[tail++]=index; seen[index]=true;
++            int left=x,right=x,top=y,bottom=y;
++            while(head<tail) {
++                int i=queue[head++],px=i%maxX,py=i/maxX+startY;
++                left=Math.min(left,px);right=Math.max(right,px);top=Math.min(top,py);bottom=Math.max(bottom,py);
++                for(int dy=-1;dy<=1;dy++) for(int dx=-1;dx<=1;dx++) {
++                    int qx=px+dx,qy=py+dy;
++                    if(qx<0||qx>=maxX||qy<startY||qy>=endY) continue;
++                    int j=(qy-startY)*maxX+qx;
++                    if(!seen[j] && cyan(rgb[qy*w+qx])) { seen[j]=true;queue[tail++]=j; }
++                }
++            }
++            int bw=right-left+1,bh=bottom-top+1;
++            if(bw<w*.012 || bw>w*.052 || bh<w*.012 || bh>w*.052 ||
++                bw<bh*.58 || bw>bh*1.75 || tail<bw*bh*.23 || tail>bw*bh*.91) continue;
++            int edgeRows=0,midRight=0,endsRight=0,white=0,total=0;
++            for(int yy=top;yy<=bottom;yy++) {
++                boolean base=false;
++                for(int xx=left;xx<=right;xx++) {
++                    if(!cyan(rgb[yy*w+xx])) continue;
++                    if(xx<=left+bw*.25) base=true;
++                    if(xx>=left+bw*.63) {
++                        if(yy>=top+bh*.25 && yy<=top+bh*.75) midRight++;
++                        else endsRight++;
++                    }
++                }
++                if(base) edgeRows++;
++            }
++            for(int yy=Math.max(0,top-2);yy<=Math.min(h-1,bottom+2);yy++)
++                for(int xx=Math.max(0,left-2);xx<=Math.min(w-1,right+2);xx++) {
++                    int p=rgb[yy*w+xx];total++;
++                    if((p>>16&255)>208 && (p>>8&255)>208 && (p&255)>208) white++;
++                }
++            if(edgeRows>=bh*.65 && midRight>=2 && midRight>endsRight*1.4 && white>=total*.22) return true;
++        }
++        return false;
++    }
++
++    private static int point(int[] a,int w,int h,int x,int y) {
++        if(x<0 || x>=w || y<0 || y>=h) return 0;
++        return a[y*w+x];
++    }
++    private static int sample(int[] a,int w,int h,int x,int y,int r,double dx,double dy) {
++        return point(a,w,h,x+(int)Math.round(dx*r),y+(int)Math.round(dy*r));
++    }
++    private static int darkNear(int[] a,int w,int h,int x,int y,int r,double dx,double dy) {
++        int px=x+(int)Math.round(dx*r),py=y+(int)Math.round(dy*r);
++        int v=255;
++        for(int j=-1;j<=1;j++) for(int i=-1;i<=1;i++) v=Math.min(v,point(a,w,h,px+i,py+j));
++        return v;
++    }
++    /** Dark triangle + separated vertical bar within a small light disk.
++     * The caller independently checks advertising context and a fresh frame. */
++    static AdExitRules.Target findNext(int[] a,int w,int h,int fullW,int fullH) {
++        if(w<100 || h<=w || a.length!=w*h) return null;
++        AdExitRules.Target best=null; double bestScore=0;
++        int minR=Math.max(7,(int)(w*.020)),maxR=Math.max(minR,(int)(w*.045));
++        for(int r=minR;r<=maxR;r++) {
++            for(int y=Math.max(r+1,(int)(h*.035));y<Math.min(h-r-1,(int)(h*.21));y++)
++                for(int x=Math.max(r+1,(int)(w*.76));x<w-r-1;x++) {
++                    // A light circular backdrop is required. Reject text,
++                    // navigation arrows and arbitrary dark marks early.
++                    if(sample(a,w,h,x,y,r,0,-.78)<212 || sample(a,w,h,x,y,r,0,.78)<212 ||
++                        sample(a,w,h,x,y,r,-.78,0)<212 || sample(a,w,h,x,y,r,.78,0)<212) continue;
++                    int ring=0;
++                    for(int sx:new int[]{-1,1}) for(int sy:new int[]{-1,1})
++                        if(sample(a,w,h,x,y,r,sx*.55,sy*.55)>212) ring++;
++                    if(ring<4) continue;
++                    // Both glyph and bar need visible strokes, with a white
++                    // gap between them. A pause icon has no triangle tip.
++                    double[][] stroke={{-.38,-.30},{-.38,0},{-.38,.30},{-.13,-.17},{-.13,.17},
++                        {.14,0},{.42,-.29},{.42,0},{.42,.29}};
++                    int ink=0,contrast=0;
++                    for(double[] s:stroke) {
++                        int v=darkNear(a,w,h,x,y,r,s[0],s[1]);
++                        if(v<122) ink++;
++                        contrast+=255-v;
++                    }
++                    if(ink<9) continue;
++                    int gap=0;
++                    for(double dy:new double[]{-.22,0,.22})
++                        if(sample(a,w,h,x,y,r,.27,dy)>200) gap++;
++                    if(gap<2) continue;
++                    // Keep the silhouette isolated from other dark artwork.
++                    int clean=0;
++                    for(double dx:new double[]{-.60,0,.60}) for(double dy:new double[]{-.55,.55})
++                        if(sample(a,w,h,x,y,r,dx,dy)>205) clean++;
++                    if(clean<6) continue;
++                    double score=contrast/9.0 + gap*12;
++                    for(double[] s:new double[][]{{0,-1.10},{0,1.10},{-1.10,0},{1.10,0}})
++                        if(sample(a,w,h,x,y,r,s[0],s[1])<205) score+=6;
++                    if(score>bestScore) {
++                        bestScore=score;
++                        best=new AdExitRules.Target(NEXT,x*fullW/(float)w,y*fullH/(float)h,fullW,fullH,35);
++                    }
++                }
++        }
++        return best;
++    }
++
++    static boolean evidence(List<AdExitRules.Caption> captions,int w,int h,boolean adChoices) {
++        if(w<=0 || h<=w) return false;
++        boolean cta=false,explicitAd=false;
++        for(AdExitRules.Caption c:captions) {
++            String s=AdExitRules.normalize(c.text);
++            float x=(c.left+c.right)*.5f,y=(c.top+c.bottom)*.5f;
++            if(s.equals("adchoices") || s.equals("ad choices") || s.equals("advertisement") ||
++                s.equals("sponsored")) explicitAd=true;
++            if(y>=h*.82 && y<=h*.99 && x>=w*.03 && x<=w*.95 &&
++                (s.equals("open") || s.equals("install") || s.equals("install now") ||
++                 s.equals("learn more") || s.equals("shop now") || s.equals("download now") ||
++                 s.equals("get app"))) cta=true;
++        }
++        return (adChoices && cta) || explicitAd || (cta && AdExitRules.hasEvidence(captions,w,h));
++    }
++    static AdExitRules.Target choose(List<AdExitRules.Caption> captions,int w,int h,boolean adChoices,AdExitRules.Target visual) {
++        if(!evidence(captions,w,h,adChoices) || AdExitRules.hasCountdown(captions,h)) return null;
++        for(AdExitRules.Caption c:captions) {
++            String s=AdExitRules.normalize(c.text);
++            float x=(c.left+c.right)*.5f,y=(c.top+c.bottom)*.5f;
++            if(x>=w*.75 && y>=h*.025 && y<=h*.23 &&
++                c.right-c.left>0 && c.right-c.left<w*.22 && c.bottom-c.top>0 &&
++                c.bottom-c.top<h*.10 && (!c.accessible || c.clickable) &&
++                (s.equals("skip next") || s.equals("skip video") || s.equals("next ad") ||
++                 s.equals("skip ad") || s.equals("skip"))) return new AdExitRules.Target(NEXT,x,y,w,h,80);
++        }
++        return visual;
++    }
++}
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 45
+-        versionName '0.45'
++        versionCode 46
++        versionName '0.46'
+     }
+ }
+ 
