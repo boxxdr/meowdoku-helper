@@ -1,0 +1,323 @@
+--- a/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+@@ -19,7 +19,9 @@
+     static final class Scan {
+         final int width,height;
+         final List<AdExitRules.Caption> captions=new ArrayList<>();
+-        AdExitRules.Target cross,next,fastBadge;
++        AdExitRules.Target cross,next,fastBadge,labeledNext;
++        boolean compactEndCard;
++        int[] compactButton;
+         boolean adChoices,homeAllowed,busPlayable,visualInspected,videoHeader,videoCTA;
+         Scan(int w,int h) { width=w; height=h; }
+     }
+@@ -90,13 +92,21 @@
+             return FastPlayableRules.busBoard(pixels,w,h);
+         } finally { if(small!=bitmap) small.recycle(); }
+     }
++    private static boolean compactPlayableFooter(Bitmap bitmap) {
++        int w=Math.min(480,bitmap.getWidth()),h=Math.round(bitmap.getHeight()*w/(float)bitmap.getWidth());
++        Bitmap small=Bitmap.createScaledBitmap(bitmap,w,h,true);
++        try {
++            int[] pixels=new int[w*h];small.getPixels(pixels,0,w,0,0,w,h);
++            return CompactAdRules.playableFooter(pixels,w,h);
++        } finally { if(small!=bitmap) small.recycle(); }
++    }
+     static Scan inspectFastBadge(Bitmap bitmap) {
+         Scan scan=new Scan(bitmap.getWidth(),bitmap.getHeight());
+         if(scan.height<=scan.width) return scan;
+         int y0=(int)(scan.height*.035),y1=(int)(scan.height*.15),x1=(int)(scan.width*.34);
+         if(x1<20 || y1<=y0) return scan;
+         Bitmap header=Bitmap.createBitmap(bitmap,0,y0,x1,y1-y0);
+-        float scale=Math.min(720,scan.width)/(float)scan.width;
++        float scale=Math.min(720,Math.max(600,scan.width))/(float)scan.width;
+         Bitmap small=Bitmap.createScaledBitmap(header,Math.max(1,Math.round(header.getWidth()*scale)),
+             Math.max(1,Math.round(header.getHeight()*scale)),true);
+         int[] glyph;
+@@ -126,6 +136,11 @@
+                 // Click the verified badge near its text, not any other Play link.
+                 scan.fastBadge=new AdExitRules.Target(scan.busPlayable?FastPlayableRules.BUS_SKIP:FastPlayableRules.SKIP,
+                     gx+scan.width*.105f,gy,scan.width,scan.height,130);
++            } else if(CompactAdRules.nextLabel(ocr.captions) && compactPlayableFooter(bitmap)) {
++                // Not a store link: wait for the normal full-frame scan
++                // to check for countdowns and a possible final close.
++                scan.labeledNext=new AdExitRules.Target(SkipNextRules.NEXT,
++                    gx+scan.width*.065f,gy,scan.width,scan.height,90);
+             }
+         } catch(Exception e) { Log.w("MeowdokuHelper","Fast playable header unavailable",e); }
+         finally { if(enlarged!=crop) enlarged.recycle(); if(crop!=bitmap) crop.recycle(); }
+@@ -139,7 +154,7 @@
+         try {
+             recognizer=TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
+             read(recognizer,bitmap,scan);
+-            if(scan.homeAllowed && !AdExitRules.hasEvidence(scan.captions,scan.width,scan.height) &&
++            if(scan.homeAllowed && scan.labeledNext==null && !AdExitRules.hasEvidence(scan.captions,scan.width,scan.height) &&
+                 HomeScreenRules.choose(scan.captions,scan.width,scan.height)!=null) return scan;
+             if(AdExitRules.choose(scan.captions,scan.width,scan.height,null)==null) {
+                 // Small corner text is easier to recognize in the cropped header.
+@@ -148,6 +163,25 @@
+                 finally { if(header!=bitmap) header.recycle(); }
+                 if(AdExitRules.choose(scan.captions,scan.width,scan.height,null)==null) {
+                     inspectVisual(bitmap,scan);
++                    if(scan.compactEndCard && scan.cross!=null &&
++                        !CompactAdRules.endCardEvidence(scan.captions,scan.width,scan.height,scan.cross,true)) {
++                        // Full-screen OCR often misses the three letters on
++                        // the green button. Enlarge just that verified crop.
++                        // Remap OCR bounds to original screenshot coordinates.
++                        int[] b=scan.compactButton;
++                        Bitmap crop=Bitmap.createBitmap(bitmap,b[0],b[1],b[2]-b[0],b[3]-b[1]);
++                        float zoom=Math.max(1,620f/crop.getWidth());
++                        Bitmap enlarged=Bitmap.createScaledBitmap(crop,Math.round(crop.getWidth()*zoom),
++                            Math.round(crop.getHeight()*zoom),true);
++                        try {
++                            Scan words=new Scan(enlarged.getWidth(),enlarged.getHeight());
++                            read(recognizer,enlarged,words);
++                            for(AdExitRules.Caption c:words.captions)
++                                scan.captions.add(new AdExitRules.Caption(c.text,
++                                    b[0]+Math.round(c.left/zoom),b[1]+Math.round(c.top/zoom),
++                                    b[0]+Math.round(c.right/zoom),b[1]+Math.round(c.bottom/zoom),false,false));
++                        } finally { if(enlarged!=crop) enlarged.recycle(); if(crop!=bitmap) crop.recycle(); }
++                    }
+                     // Only spend an extra OCR pass on the footer when there
+                     // is independent visual ad evidence but text is missing.
+                     if((scan.adChoices || (scan.videoHeader && scan.next!=null)) &&
+@@ -178,11 +212,23 @@
+             scan.busPlayable=FastPlayableRules.busBoard(pixels,w,h);
+             scan.videoHeader=SkipNextRules.videoHeader(pixels,w,h);
+             scan.videoCTA=scan.videoHeader && SkipNextRules.videoCTA(pixels,w,h);
++            int[] b=CompactAdRules.endCardButton(pixels,w,h);
++            if(b!=null) {
++                scan.compactEndCard=true;
++                scan.compactButton=new int[]{
++                    Math.max(0,(int)(b[0]*scan.width/(float)w-scan.width*.015f)),
++                    Math.max(0,(int)(b[1]*scan.height/(float)h-scan.height*.008f)),
++                    Math.min(scan.width,(int)(b[2]*scan.width/(float)w+scan.width*.015f)),
++                    Math.min(scan.height,(int)(b[3]*scan.height/(float)h+scan.height*.008f))};
++            }
++            boolean playableFooter=scan.labeledNext==null && CompactAdRules.playableFooter(pixels,w,h);
+             for(int i=0;i<pixels.length;i++) {
+                 int p=pixels[i];
+                 pixels[i]=((p>>16&255)*77+(p>>8&255)*150+(p&255)*29)>>8;
+             }
+             scan.next=SkipNextRules.findNext(pixels,w,h,scan.width,scan.height);
++            if(scan.labeledNext==null)
++                scan.labeledNext=CompactAdRules.labeledNext(scan.captions,scan.width,scan.height,scan.next,playableFooter);
+             scan.cross=AdExitRules.findCross(pixels,w,h,scan.width,scan.height);
+         } finally { if(small!=bitmap) small.recycle(); }
+     }
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -270,7 +270,8 @@
+             android.util.Log.w("MeowdokuHelper","Ad accessibility inspection failed",e);
+             return AdExitRules.Detection.NONE;
+         } finally { root.recycle(); }
+-        boolean adEvidence=AdExitRules.hasEvidence(scan.captions,scan.width,scan.height);
++        boolean compactEvidence=CompactAdRules.endCardEvidence(scan.captions,scan.width,scan.height,scan.cross,scan.compactEndCard);
++        boolean adEvidence=AdExitRules.hasEvidence(scan.captions,scan.width,scan.height) || compactEvidence || scan.labeledNext!=null;
+         boolean nextEvidence=SkipNextRules.evidence(scan.captions,scan.width,scan.height,scan.adChoices,
+             scan.videoHeader,scan.videoCTA,scan.next);
+         if(scan.homeAllowed && !adEvidence && !nextEvidence && !scan.adChoices) {
+@@ -280,17 +281,22 @@
+         AdExitRules.Target target=AdExitRules.choose(scan.captions,scan.width,scan.height,scan.cross);
+         AdExitRules.Target next=SkipNextRules.choose(scan.captions,scan.width,scan.height,scan.adChoices,scan.next,
+             scan.videoHeader,scan.videoCTA);
++        AdExitRules.Target compactCross=CompactAdRules.close(scan.captions,scan.width,scan.height,scan.cross,scan.compactEndCard);
++        AdExitRules.Target badge=CompactAdRules.next(scan.captions,scan.width,scan.height,scan.labeledNext);
+         // A commercial footer with a verified X is a closeable end card,
+         // not a reason to choose a lower-confidence next glyph in artwork.
+         AdExitRules.Target footerCross=SkipNextRules.footerCross(scan.captions,scan.width,scan.height,scan.adChoices,scan.cross);
+         if(footerCross!=null && (target==null || target.priority<=20))
+             target=footerCross;
+         else if(next!=null && (target==null || target.priority<=20)) target=next;
++        // A confirmed final X wins over a skip glyph in the dimmed art.
++        if(compactCross!=null) target=compactCross;
++        else if(badge!=null && (target==null || target.priority<=32)) target=badge;
+         // AdChoices + a commercial footer can corroborate a genuine final X.
+         if(target==null && nextEvidence && !AdExitRules.hasCountdown(scan.captions,scan.height))
+             target=scan.cross;
+         AdExitRules.Target staged=PlayableAdFlow.action(scan.captions,scan.width,scan.height);
+-        if(staged!=null && (target==null || target.priority<=20)) target=staged;
++        if(compactCross==null && staged!=null && (target==null || target.priority<=20)) target=staged;
+         if(scan.busPlayable && target==null && !AdExitRules.hasCountdown(scan.captions,scan.height))
+             target=new AdExitRules.Target(FastPlayableRules.BUS_REVEAL,scan.width*.50f,scan.height*.435f,scan.width,scan.height,30);
+         return new AdExitRules.Detection(
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/CompactAdRules.java
+@@ -0,0 +1,152 @@
++package com.meowdoku.helper;
++
++import java.util.List;
++
++/** Two common full-screen playable-ad layouts, without brand-specific art.
++ * CTA geometry is corroboration only: never return a CTA as a target. */
++final class CompactAdRules {
++    private static boolean black(int p) {
++        return Math.max(p>>16&255,Math.max(p>>8&255,p&255))<43;
++    }
++    private static boolean dark(int p) {
++        return Math.max(p>>16&255,Math.max(p>>8&255,p&255))<79;
++    }
++    private static boolean green(int p) {
++        int r=p>>16&255,g=p>>8&255,b=p&255;
++        return g>95 && g-r>35 && g-b>20;
++    }
++    private static boolean white(int p) {
++        return Math.min(p>>16&255,Math.min(p>>8&255,p&255))>190;
++    }
++    private static boolean vivid(int p) {
++        int r=p>>16&255,g=p>>8&255,b=p&255;
++        int hi=Math.max(r,Math.max(g,b)),lo=Math.min(r,Math.min(g,b));
++        return hi>125 && hi-lo>65;
++    }
++    private static double fraction(int[] a,int w,int h,double l,double t,double r,double b,int kind) {
++        int n=0,hit=0;
++        for(int y=(int)(h*t);y<(int)(h*b);y+=2)
++            for(int x=(int)(w*l);x<(int)(w*r);x+=2) {
++                int p=a[y*w+x];n++;
++                if(kind==0?black(p):kind==1?dark(p):vivid(p)) hit++;
++            }
++        return n==0?0:hit/(double)n;
++    }
++    private static boolean valid(int[] a,int w,int h) {
++        return w>=150 && h>w && a.length==w*h;
++    }
++    private static boolean blackTop(int[] a,int w,int h) {
++        return fraction(a,w,h,.20,.005,.80,.037,0)>=.92;
++    }
++    // Search for an isolated green pill with white lettering. The component
++    // must have the proportions of a button, not scattered green artwork.
++    private static int[] greenButton(int[] a,int w,int h,double l,double t,double r,double b) {
++        int x0=(int)(w*l),x1=(int)(w*r),y0=(int)(h*t),y1=(int)(h*b),stride=x1-x0;
++        boolean[] seen=new boolean[stride*(y1-y0)]; int[] queue=new int[seen.length];
++        for(int y=y0;y<y1;y++) for(int x=x0;x<x1;x++) {
++            int i=(y-y0)*stride+x-x0;
++            if(seen[i] || !green(a[y*w+x])) continue;
++            seen[i]=true;queue[0]=i;int head=0,tail=1,left=x,right=x,top=y,bottom=y;
++            while(head<tail) {
++                int k=queue[head++],px=k%stride+x0,py=k/stride+y0;
++                left=Math.min(left,px);right=Math.max(right,px);
++                top=Math.min(top,py);bottom=Math.max(bottom,py);
++                for(int dy=-1;dy<=1;dy++) for(int dx=-1;dx<=1;dx++) {
++                    int qx=px+dx,qy=py+dy;
++                    if(qx<x0 || qx>=x1 || qy<y0 || qy>=y1) continue;
++                    int j=(qy-y0)*stride+qx-x0;
++                    if(!seen[j] && green(a[qy*w+qx])) {seen[j]=true;queue[tail++]=j;}
++                }
++            }
++            int bw=right-left+1,bh=bottom-top+1;
++            if(left<=x0 || right>=x1-1 || top<=y0 || bottom>=y1-1 ||
++                bw<w*.14 || bw>w*.42 || bh<h*.022 || bh>h*.082 ||
++                bw<bh*1.55 || bw>bh*4.8 || tail<bw*bh*.48 || tail>bw*bh*.94) continue;
++            int text=0,n=0;
++            for(int yy=top+bh/4;yy<bottom-bh/4;yy++)
++                for(int xx=left+bw/8;xx<right-bw/8;xx++) {
++                    n++;if(white(a[yy*w+xx])) text++;
++                }
++            if(n==0 || text<n*.045 || text>n*.64) continue;
++            // Both outer edges narrow towards rounded top/bottom corners.
++            int corners=0;
++            for(int yy:new int[]{top+bh/15,bottom-bh/15})
++                for(int xx:new int[]{left+bw/16,right-bw/16})
++                    if(!green(a[yy*w+xx])) corners++;
++            if(corners<2) continue;
++            return new int[]{left,top,right+1,bottom+1};
++        }
++        return null;
++    }
++    static boolean playableFooter(int[] a,int w,int h) {
++        return valid(a,w,h) && blackTop(a,w,h) &&
++            greenButton(a,w,h,.60,.86,.995,.995)!=null;
++    }
++    /** Exact word adjacent to an independently found skip glyph. Cropped OCR
++     * may prepend the glyph as punctuation or a short spurious character. */
++    static boolean nextLabel(List<AdExitRules.Caption> captions) {
++        for(AdExitRules.Caption c:captions) {
++            String s=AdExitRules.normalize(c.text);
++            if(s.matches("^(?:[^a-z0-9]*|[a-z0-9]{1,2} +)next(?: *[^a-z0-9]*)$")) return true;
++        }
++        return false;
++    }
++    // Fallback when full-frame OCR reads the label but the tiny header crop
++    // did not. Match it to the glyph immediately to its left.
++    static AdExitRules.Target labeledNext(List<AdExitRules.Caption> captions,int w,int h,
++            AdExitRules.Target glyph,boolean footer) {
++        if(!footer || glyph==null || glyph.x<w*.025 || glyph.x>w*.14 ||
++            glyph.y<h*.035 || glyph.y>h*.14) return null;
++        for(AdExitRules.Caption c:captions) {
++            float x=(c.left+c.right)*.5f,y=(c.top+c.bottom)*.5f;
++            if(c.left>=0 && c.right<=w*.28 && c.right>c.left &&
++                c.bottom>c.top && c.bottom-c.top<h*.038 &&
++                x>=glyph.x+w*.018 && x<=glyph.x+w*.15 &&
++                Math.abs(y-glyph.y)<=h*.012 && nextLabel(java.util.Collections.singletonList(c)))
++                return new AdExitRules.Target(SkipNextRules.NEXT,x,y,w,h,90);
++        }
++        return null;
++    }
++    // Layout evidence for the simpler final cards (no feedback buttons).
++    // Both dark side panels, an isolated vivid app icon and a centered
++    // rounded CTA have to agree. Return only the CTA's crop for OCR.
++    static int[] endCardButton(int[] a,int w,int h) {
++        if(!valid(a,w,h) || !blackTop(a,w,h) ||
++            fraction(a,w,h,.04,.19,.22,.88,1)<.89 ||
++            fraction(a,w,h,.78,.19,.96,.88,1)<.89 ||
++            fraction(a,w,h,.37,.35,.63,.49,2)<.25 ||
++            fraction(a,w,h,.10,.35,.25,.49,1)<.89 ||
++            fraction(a,w,h,.75,.35,.90,.49,1)<.89) return null;
++        int[] box=greenButton(a,w,h,.24,.58,.76,.79);
++        if(box==null || Math.abs((box[0]+box[2])*.5-w*.5)>w*.065) return null;
++        return box;
++    }
++    static boolean endCardEvidence(List<AdExitRules.Caption> captions,int w,int h,
++            AdExitRules.Target cross,boolean layout) {
++        if(!layout || cross==null || cross.x<w*.80 || cross.y<h*.035 || cross.y>h*.16) return false;
++        boolean title=false,get=false;
++        for(AdExitRules.Caption c:captions) {
++            String s=AdExitRules.normalize(c.text);
++            float x=(c.left+c.right)*.5f,y=(c.top+c.bottom)*.5f;
++            int cw=c.right-c.left,ch=c.bottom-c.top;
++            if(c.left<0 || c.top<0 || c.right>w || c.bottom>h || cw<=0 || ch<=0) continue;
++            if(x>=w*.34 && x<=w*.66 && y>=h*.49 && y<=h*.61 &&
++                cw>=w*.26 && cw<=w*.96 && ch>=h*.018 && ch<=h*.075 &&
++                s.length()>=6 && s.matches(".*[a-z].*")) title=true;
++            if(x>=w*.36 && x<=w*.64 && y>=h*.59 && y<=h*.78 &&
++                cw>=w*.065 && cw<=w*.38 && ch>=h*.012 && ch<=h*.065 &&
++                (s.equals("get") || s.equals("get app") || s.equals("install"))) get=true;
++        }
++        return title && get;
++    }
++    static AdExitRules.Target close(List<AdExitRules.Caption> captions,int w,int h,
++            AdExitRules.Target cross,boolean layout) {
++        return endCardEvidence(captions,w,h,cross,layout) &&
++            !AdExitRules.hasCountdown(captions,h)?cross:null;
++    }
++    static AdExitRules.Target next(List<AdExitRules.Caption> captions,int w,int h,
++            AdExitRules.Target candidate) {
++        return candidate!=null && SkipNextRules.NEXT.equals(candidate.label) &&
++            !AdExitRules.hasCountdown(captions,h)?candidate:null;
++    }
++}
+--- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
++++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+@@ -393,7 +393,8 @@
+                         // full board check before any Back or close gesture.
+                         AdExitDetector.Scan ad=screen==CompletionDetector.NONE && light ?
+                             AdExitDetector.inspect(screenshot):null;
+-                        boolean stillAd=ad!=null && (ad.fastBadge!=null || ad.busPlayable || AdExitRules.hasEvidence(ad.captions,ad.width,ad.height) ||
++                        boolean stillAd=ad!=null && (ad.fastBadge!=null || ad.labeledNext!=null || ad.busPlayable ||
++                            CompactAdRules.endCardEvidence(ad.captions,ad.width,ad.height,ad.cross,ad.compactEndCard) || AdExitRules.hasEvidence(ad.captions,ad.width,ad.height) ||
+                             SkipNextRules.evidence(ad.captions,ad.width,ad.height,ad.adChoices,ad.videoHeader,ad.videoCTA,ad.next) ||
+                             (ad.homeAllowed && HomeScreenRules.choose(ad.captions,ad.width,ad.height)!=null));
+                         BoardAnalyzer.Result board=screen==CompletionDetector.NONE && !stillAd &&
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 51
+-        versionName '0.51'
++        versionCode 52
++        versionName '0.52'
+     }
+ }
+ 
