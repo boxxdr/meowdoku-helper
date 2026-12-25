@@ -1835,6 +1835,18 @@ jobs:
           java -cp /tmp/meow-v44-tests com.meowdoku.helper.AdRecovery44Test
           java -cp /tmp/meow-v44-tests com.meowdoku.helper.PlacementRecoveryTest
 
+      - name: Multi-stage playable ad and restricted store recovery tests
+        run: |
+          set -euo pipefail
+          patch --batch --forward --fuzz=0 -p1 < patches/multi-stage-ad-recovery.patch
+          mkdir -p /tmp/meow-v45-tests
+          javac -d /tmp/meow-v45-tests app/src/main/java/com/meowdoku/helper/AdExitRules.java app/src/main/java/com/meowdoku/helper/AdBackRecovery.java app/src/main/java/com/meowdoku/helper/PlacementRecovery.java app/src/main/java/com/meowdoku/helper/PlayableAdFlow.java app/src/main/java/com/meowdoku/helper/StoreExitRules.java tests/AdExitRulesTest.java tests/AdEscape43Test.java tests/AdRecovery44Test.java tests/PlacementRecoveryTest.java tests/MultiStageAd45Test.java
+          java -cp /tmp/meow-v45-tests com.meowdoku.helper.AdExitRulesTest
+          java -cp /tmp/meow-v45-tests com.meowdoku.helper.AdEscape43Test
+          java -cp /tmp/meow-v45-tests com.meowdoku.helper.AdRecovery44Test
+          java -cp /tmp/meow-v45-tests com.meowdoku.helper.PlacementRecoveryTest
+          java -cp /tmp/meow-v45-tests com.meowdoku.helper.MultiStageAd45Test
+
       - name: Build APK
         run: |
           set -euo pipefail

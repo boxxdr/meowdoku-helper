@@ -1,0 +1,491 @@
+--- a/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+@@ -39,6 +39,19 @@
+             }
+         }
+     }
++    // The store probe is authorized only for a short, identified listing.
++    // It does not run the game analyzer or search for generic click targets.
++    static Scan inspectStore(Bitmap bitmap) {
++        Scan scan=new Scan(bitmap.getWidth(),bitmap.getHeight());
++        TextRecognizer recognizer=null;
++        try {
++            recognizer=TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
++            read(recognizer,bitmap,scan);
++        } catch(Exception e) {
++            Log.w("MeowdokuHelper","Store listing recognition unavailable",e);
++        } finally { if(recognizer!=null) recognizer.close(); }
++        return scan;
++    }
+     static Scan inspect(Bitmap bitmap) {
+         Scan scan=new Scan(bitmap.getWidth(),bitmap.getHeight());
+         if(scan.height<=scan.width) return scan;
+--- a/app/src/main/java/com/meowdoku/helper/AdExitRules.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+@@ -81,7 +81,7 @@
+             String s=normalize(c.text).replace('–','-').replace('—','-');
+             float x=(c.left+c.right)*.5f,y=(c.top+c.bottom)*.5f;
+             if(y>=h*.12f && y<=h*.40f) {
+-                if(s.contains("to-go order") || s.contains("to go order")) {
++                if(s.contains("to-go order") || s.contains("to go order") || s.contains("torgo order")) {
+                     order=true;
+                     if(x>=w*.30f && x<=w*.69f) orderY=y;
+                 }
+@@ -246,17 +246,24 @@
+         static final int WAIT=0,TAP=1,BLOCKED=2;
+         private Target pending,last;
+         private int total,repeats;
++        private boolean revealUsed,skipUsed;
++        boolean usedSpecial(Target target) {
++            return target!=null && (("playable-reveal".equals(target.label) && revealUsed) || ("playable-skip".equals(target.label) && skipUsed));
++        }
+         int observe(Target target) {
+             if(target==null) { pending=null; return WAIT; }
++            if(usedSpecial(target)) return BLOCKED;
+             if((last!=null && last.same(target) && repeats>=2) || total>=8) return BLOCKED;
+             if(pending==null || !pending.same(target)) { pending=target; return WAIT; }
+             pending=null;
+             repeats=last!=null && last.same(target)?repeats+1:1;
+             last=target; total++;
++            if("playable-reveal".equals(target.label)) revealUsed=true;
++            if("playable-skip".equals(target.label)) skipUsed=true;
+             return TAP;
+         }
+         boolean hasTapped() { return total>0; }
+-        void reset() { pending=null; last=null; total=0; repeats=0; }
++        void reset() { pending=null; last=null; total=0; repeats=0; revealUsed=false; skipUsed=false; }
+         void forgetPending() { pending=null; }
+     }
+ }
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -14,24 +14,51 @@
+     private static AutoPlaceService active;
+     private final Handler h = new Handler(Looper.getMainLooper());
+     private int generation;
++    private final StoreExitRules.Session storeSession=new StoreExitRules.Session();
+     private boolean running;
+     private Runnable done;
+     private java.util.function.IntConsumer placed;
+     public static boolean available() { return active != null; }
+     public static boolean busy() { return active != null && active.running; }
+-    public static void cancel() { if (active != null) active.stopRun(); }
++    public static void cancel() { if (active != null) { active.storeSession.cancel(); active.stopRun(); } }
++    public static void cancelStoreRecovery() { if(active!=null) active.storeSession.cancel(); }
+     private void stopRun() {
+         generation++; running=false; h.removeCallbacksAndMessages(null);
+         Runnable callback=done; done=null; placed=null; if(callback!=null) callback.run();
+     }
+     @Override protected void onServiceConnected() { active=this; }
+     @Override public void onAccessibilityEvent(AccessibilityEvent e) {
++        if(storeSession.active(now())) {
++            // Revoke immediately on any unrelated window-state event, even
++            // before Android has refreshed the active-window root.
++            CharSequence eventPackage=e.getPackageName();
++            if(eventPackage!=null && eventPackage.length()>0 &&
++                !StoreExitRules.GAME.contentEquals(eventPackage) &&
++                !StoreExitRules.STORE.contentEquals(eventPackage) &&
++                !getPackageName().contentEquals(eventPackage)) storeSession.cancel();
++            AccessibilityNodeInfo root=getRootInActiveWindow();
++            if(root!=null) {
++                try { storeSession.observe(packageOf(root),now()); }
++                finally { root.recycle(); }
++            }
++        }
+         if(running && !inGame()) stopRun();
+     }
+-    @Override public void onInterrupt() { stopRun(); }
+-    @Override public void onDestroy() { stopRun(); if(active==this) active=null; super.onDestroy(); }
++    @Override public void onInterrupt() { storeSession.cancel(); stopRun(); }
++    @Override public void onDestroy() { storeSession.cancel(); stopRun(); if(active==this) active=null; super.onDestroy(); }
++    private static long now() { return android.os.SystemClock.elapsedRealtime(); }
++    private static String packageOf(AccessibilityNodeInfo root) {
++        return root==null || root.getPackageName()==null?"":root.getPackageName().toString();
++    }
+     public static boolean gameVisible() { return active != null && active.inGame(); }
+     public static boolean tapOnce(float x,float y,java.util.function.Consumer<Boolean> callback) {
++        return tapOnce(x,y,callback,false);
++    }
++    // Only called after the two-frame verified special skip target.
++    public static boolean tapPlayableSkip(float x,float y,java.util.function.Consumer<Boolean> callback) {
++        return tapOnce(x,y,callback,true);
++    }
++    private static boolean tapOnce(float x,float y,java.util.function.Consumer<Boolean> callback,boolean storeSkip) {
+         AutoPlaceService a=active;
+         if(a==null || a.running || !a.inGame()) return false;
+         a.running=true;
+@@ -41,6 +68,7 @@
+         Path path=new Path(); path.moveTo(x,y);
+         GestureDescription gesture=new GestureDescription.Builder()
+             .addStroke(new GestureDescription.StrokeDescription(path,0,45)).build();
++        if(storeSkip) a.storeSession.arm(now());
+         boolean accepted=a.dispatchGesture(gesture,new GestureResultCallback() {
+             @Override public void onCompleted(GestureDescription d) {
+                 if(token!=a.generation || !a.running) return;
+@@ -51,8 +79,84 @@
+                 if(token==a.generation) a.stopRun();
+             }
+         },a.h);
+-        if(!accepted) a.stopRun();
++        if(!accepted) { if(storeSkip) a.storeSession.cancel(); a.stopRun(); }
+         return true;
++    }
++
++    public static boolean storeRecoveryPending() {
++        AutoPlaceService a=active;
++        if(a==null || !a.storeSession.active(now())) return false;
++        storeWindow();
++        return a.storeSession.active(now());
++    }
++    /** Return an eligible Play Store window id, or -1. Reading the active
++     * package is not permission to inspect any unrelated application. */
++    public static int storeWindow() {
++        AutoPlaceService a=active;
++        if(a==null || !a.storeSession.active(now())) return -1;
++        AccessibilityNodeInfo root=a.getRootInActiveWindow();
++        if(root==null) return -1;
++        try {
++            return a.storeSession.observe(packageOf(root),now())?root.getWindowId():-1;
++        } finally { root.recycle(); }
++    }
++    public static void inspectStoreAndClose(AdExitDetector.Scan scan,int expectedWindow) {
++        AutoPlaceService a=active;
++        if(a==null || scan==null || a.running || expectedWindow<0 || storeWindow()!=expectedWindow) return;
++        AccessibilityNodeInfo root=a.getRootInActiveWindow();
++        if(root==null) return;
++        try {
++            if(!StoreExitRules.STORE.equals(packageOf(root)) || root.getWindowId()!=expectedWindow) {
++                a.storeSession.cancel(); return;
++            }
++            collectAdCaptions(root,scan,new int[]{0},0);
++            boolean listing=StoreExitRules.listing(scan.captions,scan.width,scan.height);
++            // Only two matching fresh observations in the same authorized
++            // window permit one close. No searching, installing or tapping
++            // arbitrary coordinates in an external app.
++            if(!a.storeSession.confirm(packageOf(root),expectedWindow,now(),listing)) return;
++            AccessibilityNodeInfo current=a.getRootInActiveWindow();
++            if(current==null) return;
++            try {
++                if(!StoreExitRules.STORE.equals(packageOf(current)) || current.getWindowId()!=expectedWindow) return;
++                if(!clickStoreClose(current,scan.width,scan.height,new int[]{0},expectedWindow) &&
++                    currentStoreWindow(expectedWindow)) a.performGlobalAction(GLOBAL_ACTION_BACK);
++            } finally { current.recycle(); }
++        } catch(RuntimeException e) {
++            a.storeSession.cancel();
++            android.util.Log.w("MeowdokuHelper","Store dismissal unavailable",e);
++        } finally { root.recycle(); }
++    }
++    private static boolean currentStoreWindow(int expectedWindow) {
++        AutoPlaceService a=active;
++        if(a==null || a.running) return false;
++        AccessibilityNodeInfo root=a.getRootInActiveWindow();
++        if(root==null) return false;
++        try { return StoreExitRules.STORE.equals(packageOf(root)) && root.getWindowId()==expectedWindow; }
++        finally { root.recycle(); }
++    }
++    private static boolean clickStoreClose(AccessibilityNodeInfo node,int w,int h,int[] visited,int expectedWindow) {
++        if(++visited[0]>350) return false;
++        if(node.isVisibleToUser() && node.isEnabled() && node.isClickable()) {
++            android.graphics.Rect b=new android.graphics.Rect(); node.getBoundsInScreen(b);
++            for(CharSequence label:new CharSequence[]{node.getText(),node.getContentDescription()}) {
++                String s=AdExitRules.normalize(label==null?"":label.toString());
++                if((s.equals("close") || s.equals("close google play") || s.equals("dismiss") || AdExitRules.crossLabel(s)) &&
++                    b.centerX()>=w*.84 && b.centerY()>=h*.19 && b.centerY()<=h*.35 &&
++                    b.width()>0 && b.width()<w*.18 && b.height()>0 && b.height()<h*.12) {
++                    return StoreExitRules.STORE.equals(packageOf(node)) && node.getWindowId()==expectedWindow &&
++                        currentStoreWindow(expectedWindow) && node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
++                }
++            }
++        }
++        for(int i=0;i<node.getChildCount() && visited[0]<350;i++) {
++            AccessibilityNodeInfo child=node.getChild(i);
++            if(child!=null) {
++                try { if(clickStoreClose(child,w,h,visited,expectedWindow)) return true; }
++                finally { child.recycle(); }
++            }
++        }
++        return false;
+     }
+     // A single, guarded global Back: never send this outside Meowdoku or
+     // during another gesture. The caller must establish a fresh ad-only frame.
+@@ -74,9 +178,12 @@
+             android.util.Log.w("MeowdokuHelper","Ad accessibility inspection failed",e);
+             return AdExitRules.Detection.NONE;
+         } finally { root.recycle(); }
++        AdExitRules.Target target=AdExitRules.choose(scan.captions,scan.width,scan.height,scan.cross);
++        AdExitRules.Target staged=PlayableAdFlow.action(scan.captions,scan.width,scan.height);
++        if(staged!=null && (target==null || target.priority<=20)) target=staged;
+         return new AdExitRules.Detection(
+             AdExitRules.hasEvidence(scan.captions,scan.width,scan.height),
+-            AdExitRules.choose(scan.captions,scan.width,scan.height,scan.cross),
++            target,
+             AdExitRules.hasCountdown(scan.captions,scan.height),
+             AdExitRules.backEligible(scan.captions,scan.width,scan.height));
+     }
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -267,6 +267,7 @@
+ 
+     private void resetAdState() {
+         adGate.reset();
++        AutoPlaceService.cancelStoreRecovery();
+         adBack.reset(); adProbeCount=0;
+         adWaitStarted=0;
+     }
+@@ -331,10 +332,31 @@
+         },delay);
+     }
+ 
++    // The only route to a store probe is our own verified skip gesture.
++    // An expired/revoked lease falls back to normal foreground waiting.
++    private void watchExpectedStore(java.util.function.BooleanSupplier active,Runnable recheck,Runnable stop) {
++        if(!active.getAsBoolean()) { AutoPlaceService.cancelStoreRecovery(); return; }
++        if(!AutoPlaceService.storeRecoveryPending()) {
++            if(AutoPlaceService.gameVisible()) scheduleAdProbe(active,recheck,stop,700,true);
++            else recheck.run();
++            return;
++        }
++        if(AutoPlaceService.storeWindow()<0) {
++            handler.postDelayed(()->watchExpectedStore(active,recheck,stop),450);
++            return;
++        }
++        if(bubble!=null) bubble.setVisibility(View.INVISIBLE);
++        if(!ScreenCaptureService.requestStoreProbe(()->{
++            if(active.getAsBoolean()) handler.postDelayed(()->watchExpectedStore(active,recheck,stop),500);
++            else AutoPlaceService.cancelStoreRecovery();
++        })) handler.postDelayed(()->watchExpectedStore(active,recheck,stop),600);
++    }
++
+     private void handleAd(AdExitRules.Detection detection,java.util.function.BooleanSupplier active,
+             Runnable recheck,Runnable stop) {
+         if(!active.getAsBoolean()) return;
+         AdExitRules.Target ad=detection.target;
++        if(adGate.usedSpecial(ad)) ad=null;
+         if(ad==null) {
+             // A confirmed ad is different from a failed puzzle scan.
+             // Only a fresh full frame can authorize the guarded Back fallback.
+@@ -379,7 +401,16 @@
+              ad.y>=location[1] && ad.y<location[1]+cat.getHeight())) {
+             stop.run(); return;
+         }
+-        // A real exit is preferred. Never tap install, store or blind corners.
++        if(PlayableAdFlow.SKIP.equals(ad.label)) {
++            showBubble("Skipping recognized playable ad...");
++            if(!AutoPlaceService.tapPlayableSkip(ad.x,ad.y,ok->{
++                if(active.getAsBoolean()) handler.postDelayed(()->watchExpectedStore(active,recheck,stop),500);
++                else AutoPlaceService.cancelStoreRecovery();
++            })) scheduleAdProbe(active,recheck,stop,1000,true);
++            return;
++        }
++        if(PlayableAdFlow.REVEAL.equals(ad.label)) showBubble("Revealing playable ad controls...");
++        // Ordinary gestures remain confined to Meowdoku. No Install taps.
+         if(!AutoPlaceService.tapOnce(ad.x,ad.y,ok->{
+             if(!active.getAsBoolean()) return;
+             if(ok) { transitionTries=0; verificationChecks=0; adWaitStarted=0; }
+@@ -979,6 +1010,7 @@
+ 
+     @Override
+     public void onDestroy() {
++        AutoPlaceService.cancelStoreRecovery();
+         continuousRunning=false; continuousToken++;
+         singleAdRecovery=false; singleAdToken++;
+         invalidateVerification();
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/PlayableAdFlow.java
+@@ -0,0 +1,36 @@
++package com.meowdoku.helper;
++
++import java.util.List;
++
++/** Only the reported Tasty Travels playable, not arbitrary ad links. */
++final class PlayableAdFlow {
++    static final String REVEAL="playable-reveal", SKIP="playable-skip";
++    static boolean special(AdExitRules.Target t) {
++        return t!=null && (REVEAL.equals(t.label) || SKIP.equals(t.label));
++    }
++    static AdExitRules.Target action(List<AdExitRules.Caption> captions,int w,int h) {
++        if(!AdExitRules.playableEvidence(captions,w,h) || AdExitRules.hasCountdown(captions,h)) return null;
++        // A dark install/end card may expose underlying playable text. It
++        // must never be mistaken for the interactive tray.
++        for(AdExitRules.Caption c:captions) {
++            String s=AdExitRules.normalize(c.text);
++            float y=(c.top+c.bottom)*.5f;
++            if(y>=h*.32f && y<=h*.94f &&
++                (s.contains("interested") || s.contains("tasty travels: merge") ||
++                 s.equals("install") || s.equals("get") || s.equals("download now"))) return null;
++        }
++        for(AdExitRules.Caption c:captions) {
++            String s=AdExitRules.normalize(c.text);
++            float x=(c.left+c.right)*.5f,y=(c.top+c.bottom)*.5f;
++            // OCR may include the small skip triangle/bar before Google Play.
++            if(s.matches(".{0,5}google play") && c.left>=0 && c.left<w*.15f &&
++                c.right<=w*.40f && y>=h*.045f && y<=h*.14f &&
++                (!c.accessible || c.clickable)) {
++                return new AdExitRules.Target(SKIP,x,y,w,h,110);
++            }
++        }
++        // One neutral tap in the confirmed gameplay tray, away from the logo,
++        // bottom-right download CTA, and any screen edge.
++        return new AdExitRules.Target(REVEAL,w*.50f,h*.65f,w,h,30);
++    }
++}
+--- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
++++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+@@ -37,6 +37,8 @@
+         void accept(int screen, BoardAnalyzer.Result board, AdExitRules.Detection ad);
+     }
+     private ScreenCheck transitionCallback;
++    private Runnable storeCallback;
++    private int storeWindowId=-1;
+     private boolean lightweightAdProbe;
+     private ScreenCheck verificationCallback;
+     private BoardAnalyzer.Result verificationBoard;
+@@ -89,6 +91,27 @@
+         ScreenCheck cb=transitionCallback;
+         transitionCallback=null; lightweightAdProbe=false; awaitingFrame=false; busy=false;
+         if(cb!=null) cb.accept(screen,board,AutoPlaceService.adDetection(ad));
++    }
++    public static boolean requestStoreProbe(Runnable cb) {
++        ScreenCaptureService a=active;
++        if(a==null || a.finished || a.busy || a.reader==null) return false;
++        int window=AutoPlaceService.storeWindow();
++        if(window<0) return false;
++        a.storeCallback=cb; a.storeWindowId=window;
++        a.busy=true; a.awaitingFrame=true; a.attempts=0;
++        try(Image stale=a.reader.acquireLatestImage()) {} catch(Exception ignored) {}
++        a.handler.postDelayed(a::readImage,180);
++        return true;
++    }
++    private void deliverStore(AdExitDetector.Scan scan,int window) {
++        if(finished) return;
++        Runnable cb=storeCallback;
++        storeCallback=null; storeWindowId=-1; awaitingFrame=false; busy=false;
++        if(cb!=null) {
++            if(scan!=null && AutoPlaceService.storeWindow()==window)
++                AutoPlaceService.inspectStoreAndClose(scan,window);
++            cb.run();
++        }
+     }
+     private static ScreenCaptureService active;
+     private boolean prepareOnly;
+@@ -220,6 +243,9 @@
+ 
+     private void readImage() {
+         if (finished || reader == null) return;
++        if(storeCallback!=null && AutoPlaceService.storeWindow()!=storeWindowId) {
++            deliverStore(null,storeWindowId); return;
++        }
+         Image image = null;
+ 
+         try {
+@@ -255,6 +281,22 @@
+             Bitmap screenshot = Bitmap.createBitmap(
+                 padded, 0, 0, image.getWidth(), image.getHeight());
+             if (padded != screenshot) padded.recycle();
++            if (storeCallback != null) {
++                image.close(); image=null; awaitingFrame=false;
++                final int window=storeWindowId;
++                if(AutoPlaceService.storeWindow()!=window) {
++                    screenshot.recycle(); deliverStore(null,window); return;
++                }
++                new Thread(()->{
++                    try {
++                        AdExitDetector.Scan ad=AdExitDetector.inspectStore(screenshot);
++                        handler.post(()->deliverStore(ad,window));
++                    } catch(Throwable e) {
++                        handler.post(()->deliverStore(null,window));
++                    } finally { screenshot.recycle(); }
++                },"MeowStoreClose").start();
++                return;
++            }
+             if (verificationCallback != null) {
+                 // Release the capture buffer before doing recognition or calling back.
+                 image.close();
+@@ -386,6 +428,7 @@
+         sendBroadcast(status);
+     }
+     private void report(String message) {
++        if (storeCallback != null) { deliverStore(null,storeWindowId); return; }
+         if (verificationCallback != null) { deliverVerification(CompletionDetector.NONE,null,null); return; }
+         if (transitionCallback != null) { deliverTransition(CompletionDetector.NONE,null,null); return; }
+         continuousBoard=false;
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/StoreExitRules.java
+@@ -0,0 +1,64 @@
++package com.meowdoku.helper;
++
++import java.util.List;
++
++/** Narrow Play Store exception: an expiring, one-use lease explicitly
++ * created by the helper's verified Tasty Travels skip gesture. */
++final class StoreExitRules {
++    static final String GAME="com.oakever.meowdoku";
++    static final String STORE="com.android.vending";
++    static final long ARRIVAL_MS=8000L, EXPIRY_MS=22000L;
++    static final class Session {
++        private long armedAt=-1;
++        private boolean arrived;
++        private int confirmedWindow=-1, confirmations;
++        void arm(long now) { cancel(); armedAt=now; }
++        void cancel() { armedAt=-1; arrived=false; confirmedWindow=-1; confirmations=0; }
++        boolean active(long now) {
++            if(armedAt<0) return false;
++            if(now-armedAt>=EXPIRY_MS || (!arrived && now-armedAt>=ARRIVAL_MS)) {
++                cancel(); return false;
++            }
++            return true;
++        }
++        boolean observe(String pkg,long now) {
++            if(!active(now)) return false;
++            if(pkg==null || pkg.isEmpty()) return false;
++            if(STORE.equals(pkg)) { arrived=true; return true; }
++            if(GAME.equals(pkg) && !arrived) return false;
++            // Returning to the game or opening another app irrevocably
++            // cancels the lease. Never rearm from an external screen.
++            cancel(); return false;
++        }
++        boolean confirm(String pkg,int window,long now,boolean correctListing) {
++            if(!observe(pkg,now) || window<0) return false;
++            if(confirmedWindow>=0 && confirmedWindow!=window) { cancel(); return false; }
++            confirmedWindow=window;
++            if(!correctListing) { confirmations=0; return false; }
++            if(++confirmations<2) return false;
++            cancel(); // one action, even if the store ignores it
++            return true;
++        }
++    }
++    static boolean listing(List<AdExitRules.Caption> captions,int w,int h) {
++        if(w<=0 || h<=w) return false;
++        boolean header=false,title=false,publisher=false,details=false;
++        float partialY=-1,gameY=-1;
++        for(AdExitRules.Caption c:captions) {
++            String s=AdExitRules.normalize(c.text);
++            float x=(c.left+c.right)*.5f,y=(c.top+c.bottom)*.5f;
++            if(y>=h*.15f && y<=h*.38f && x<w*.65f && s.matches(".{0,5}google play")) header=true;
++            if(y>=h*.24f && y<=h*.53f) {
++                if(s.contains("tasty travels: merge game")) title=true;
++                if(s.contains("tasty travels: merge")) partialY=y;
++                if(s.equals("game")) gameY=y;
++                if(s.contains("century games")) publisher=true;
++            }
++            if(y>=h*.40f && y<=h*.73f &&
++                (s.equals("install") || s.contains("contains ads") || s.contains("in-app purchases") ||
++                 s.contains("reviews"))) details=true;
++        }
++        title|=partialY>=0 && gameY>=partialY && gameY-partialY<h*.09f;
++        return header && title && publisher && details;
++    }
++}
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 44
+-        versionName '0.44'
++        versionCode 45
++        versionName '0.45'
+     }
+ }
+ 
