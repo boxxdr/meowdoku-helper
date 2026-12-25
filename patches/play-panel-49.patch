@@ -1,0 +1,400 @@
+--- a/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+@@ -54,6 +54,15 @@
+         } catch(Exception e) {
+             Log.w("MeowdokuHelper","Store listing recognition unavailable",e);
+         } finally { if(recognizer!=null) recognizer.close(); }
++        int w=Math.min(480,scan.width),h=Math.round(scan.height*w/(float)scan.width);
++        Bitmap small=Bitmap.createScaledBitmap(bitmap,w,h,true);
++        try {
++            int[] pixels=new int[w*h];small.getPixels(pixels,0,w,0,0,w,h);
++            for(int i=0;i<pixels.length;i++) {
++                int p=pixels[i];pixels[i]=((p>>16&255)*77+(p>>8&255)*150+(p&255)*29)>>8;
++            }
++            scan.cross=AdExitRules.findStoreCross(pixels,w,h,scan.width,scan.height);
++        } finally { if(small!=bitmap) small.recycle(); }
+         return scan;
+     }
+     // Keep a dedicated recognizer warm for the small, transient header.
+--- a/app/src/main/java/com/meowdoku/helper/AdExitRules.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+@@ -202,12 +202,21 @@
+      * This is only a candidate; choose() still requires separate ad evidence.
+      * The supplied luminance raster is downsampled to a modest fixed width. */
+     static Target findCross(int[] lum,int w,int h,int fullW,int fullH) {
++        return findCrossIn(lum,w,h,fullW,fullH,.032,.205,0,1);
++    }
++    // Play Store ad panels have a lower header; avoid game artwork entirely.
++    static Target findStoreCross(int[] lum,int w,int h,int fullW,int fullH) {
++        return findCrossIn(lum,w,h,fullW,fullH,.19,.35,.84,.98);
++    }
++    private static Target findCrossIn(int[] lum,int w,int h,int fullW,int fullH,
++            double minY,double maxY,double minX,double maxX) {
+         if(w<100 || h<=w || lum.length!=w*h) return null;
+         Target best=null; double bestScore=0;
+         int minR=Math.max(3,w/110), maxR=Math.max(minR,w/43);
+         for(int r=minR;r<=maxR;r++) {
+-            int startY=Math.max(r+1,(int)(h*.032)), endY=Math.min(h-r-1,(int)(h*.205));
+-            for(int y=startY;y<endY;y++) for(int x=r+1;x<w-r-1;x++) {
++            int startY=Math.max(r+1,(int)(h*minY)), endY=Math.min(h-r-1,(int)(h*maxY));
++            int startX=Math.max(r+1,(int)(w*minX)),endX=Math.min(w-r-1,(int)(w*maxX));
++            for(int y=startY;y<endY;y++) for(int x=startX;x<endX;x++) {
+                 if(x>w*.20 && x<w*.80) continue;
+                 // The horizontal/vertical arms must be background, not a plus.
+                 int bg1=lum[y*w+x-r],bg2=lum[y*w+x+r],bg3=lum[(y-r)*w+x],bg4=lum[(y+r)*w+x];
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -62,16 +62,20 @@
+         } finally { root.recycle(); }
+     }
+     public static boolean tapOnce(float x,float y,java.util.function.Consumer<Boolean> callback) {
+-        return tapOnce(x,y,callback,false,false);
++        return tapOnce(x,y,callback,0);
+     }
+     // Only called after the two-frame verified special skip target.
+     public static boolean tapPlayableSkip(float x,float y,java.util.function.Consumer<Boolean> callback) {
+-        return tapOnce(x,y,callback,true,false);
++        return tapOnce(x,y,callback,1);
+     }
+     public static boolean tapBusSkip(float x,float y,java.util.function.Consumer<Boolean> callback) {
+-        return tapOnce(x,y,callback,true,true);
+-    }
+-    private static boolean tapOnce(float x,float y,java.util.function.Consumer<Boolean> callback,boolean storeSkip,boolean bus) {
++        return tapOnce(x,y,callback,2);
++    }
++    public static boolean tapGenericAdSkip(float x,float y,java.util.function.Consumer<Boolean> callback) {
++        return tapOnce(x,y,callback,3);
++    }
++    private static boolean tapOnce(float x,float y,java.util.function.Consumer<Boolean> callback,int mode) {
++        boolean storeSkip=mode!=0;
+         AutoPlaceService a=active;
+         if(a==null || a.running || !a.inGame() || !ScreenCaptureService.uiActionsAllowed()) return false;
+         a.running=true;
+@@ -81,7 +85,8 @@
+         Path path=new Path(); path.moveTo(x,y);
+         GestureDescription gesture=new GestureDescription.Builder()
+             .addStroke(new GestureDescription.StrokeDescription(path,0,45)).build();
+-        if(storeSkip) a.storeSession.arm(now(),bus);
++        if(mode==3) a.storeSession.armPanel(now());
++        else if(storeSkip) a.storeSession.arm(now(),mode==2);
+         boolean accepted=a.dispatchGesture(gesture,new GestureResultCallback() {
+             @Override public void onCompleted(GestureDescription d) {
+                 if(token!=a.generation || !a.running) return;
+@@ -96,6 +101,26 @@
+         return true;
+     }
+ 
++    public static boolean playStoreForeground() {
++        AutoPlaceService a=active;
++        if(a==null || a.running) return false;
++        AccessibilityNodeInfo root=a.getRootInActiveWindow();
++        if(root==null) return false;
++        try { return StoreExitRules.STORE.equals(packageOf(root)); }
++        finally { root.recycle(); }
++    }
++    // Explicit overlay menu request, bound to the currently open Play window.
++    public static boolean armCurrentPlayPanel() {
++        AutoPlaceService a=active;
++        if(a==null || a.running) return false;
++        AccessibilityNodeInfo root=a.getRootInActiveWindow();
++        if(root==null) return false;
++        try {
++            if(!StoreExitRules.STORE.equals(packageOf(root)) || root.getWindowId()<0) return false;
++            a.storeSession.armManualPanel(now(),root.getWindowId());
++            return true;
++        } finally { root.recycle(); }
++    }
+     public static boolean storeRecoveryPending() {
+         AutoPlaceService a=active;
+         if(a==null || !a.storeSession.active(now())) return false;
+@@ -127,7 +152,10 @@
+             // Only two matching fresh observations in the same authorized
+             // window permit one close. No searching, installing or tapping
+             // arbitrary coordinates in an external app.
+-            if(!a.storeSession.confirm(packageOf(root),expectedWindow,now(),listing)) return;
++            if(a.storeSession.panel()) {
++                AdExitRules.Target close=StoreExitRules.panelClose(scan.captions,scan.width,scan.height,scan.cross);
++                if(!a.storeSession.confirmPanel(packageOf(root),expectedWindow,now(),close)) return;
++            } else if(!a.storeSession.confirm(packageOf(root),expectedWindow,now(),listing)) return;
+             AccessibilityNodeInfo current=a.getRootInActiveWindow();
+             if(current==null) return;
+             try {
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -233,6 +233,9 @@
+                                 hideSolution();
+                                 showBubble("Solution hidden. Tap again for the next puzzle.");
+                             } else if (!scanInProgress) {
++                                if(AutoPlaceService.playStoreForeground()) {
++                                    closeCurrentPlayPanel(); return true;
++                                }
+                                 scanInProgress = true;
+                                 resetAdState();
+                                 autoArmed=autoPlace && AutoPlaceService.available();
+@@ -301,7 +304,12 @@
+             Runnable stop,long delay,boolean forceFull) {
+         handler.postDelayed(()->{
+             if(!active.getAsBoolean()) return;
+-            if(!AutoPlaceService.gameVisible()) { adBack.interrupt(); recheck.run(); return; }
++            if(!AutoPlaceService.gameVisible()) {
++                adBack.interrupt();
++                if(AutoPlaceService.storeRecoveryPending()) watchExpectedStore(active,recheck,stop);
++                else recheck.run();
++                return;
++            }
+             if(bubble!=null) bubble.setVisibility(View.INVISIBLE);
+             boolean full=forceFull || ++adProbeCount%3==0 ||
+                 adBack.due(android.os.SystemClock.elapsedRealtime());
+@@ -339,8 +347,8 @@
+         },delay);
+     }
+ 
+-    // The only route to a store probe is our own verified skip gesture.
+-    // An expired/revoked lease falls back to normal foreground waiting.
++    // A store probe needs a verified skip gesture or explicit one-time
++    // recovery request. An expired lease falls back to foreground waiting.
+     private void watchExpectedStore(java.util.function.BooleanSupplier active,Runnable recheck,Runnable stop) {
+         if(!active.getAsBoolean()) { AutoPlaceService.cancelStoreRecovery(); return; }
+         if(!AutoPlaceService.storeRecoveryPending()) {
+@@ -349,7 +357,11 @@
+             return;
+         }
+         if(AutoPlaceService.storeWindow()<0) {
+-            handler.postDelayed(()->watchExpectedStore(active,recheck,stop),450);
++            // A skip can go straight to an end card without opening Play.
++            // Resume in-game observation; the short lease remains available
++            // if a delayed Play panel arrives before the next probe.
++            if(AutoPlaceService.gameVisible()) scheduleAdProbe(active,recheck,stop,450,true);
++            else handler.postDelayed(()->watchExpectedStore(active,recheck,stop),450);
+             return;
+         }
+         if(bubble!=null) bubble.setVisibility(View.INVISIBLE);
+@@ -381,7 +393,8 @@
+         AdExitRules.Target ad=detection.target;
+         boolean fast=FastPlayableRules.fast(ad);
+         // Only an already recognized Tasty playable supplies its expected
+-        // listing identity. Unknown badges never grant a Play Store lease.
++        // listing identity. Other verified badges grant only a strict
++        // one-use ad-panel lease, never permission to browse Google Play.
+         if(fast && tastyPlayable && FastPlayableRules.SKIP.equals(ad.label))
+             ad=new AdExitRules.Target(PlayableAdFlow.SKIP,ad.x,ad.y,ad.width,ad.height,ad.priority);
+         boolean home=HomeScreenRules.isHome(ad);
+@@ -436,14 +449,15 @@
+              ad.y>=location[1] && ad.y<location[1]+cat.getHeight())) {
+             stop.run(); return;
+         }
+-        if(PlayableAdFlow.SKIP.equals(ad.label) || FastPlayableRules.storeBus(ad)) {
++        if(PlayableAdFlow.SKIP.equals(ad.label) || fast) {
+             showBubble("Skipping recognized playable ad...");
+             java.util.function.Consumer<Boolean> done=ok->{
+                 if(active.getAsBoolean()) handler.postDelayed(()->watchExpectedStore(active,recheck,stop),500);
+                 else AutoPlaceService.cancelStoreRecovery();
+             };
+             boolean sent=FastPlayableRules.storeBus(ad)?
+-                AutoPlaceService.tapBusSkip(ad.x,ad.y,done):AutoPlaceService.tapPlayableSkip(ad.x,ad.y,done);
++                AutoPlaceService.tapBusSkip(ad.x,ad.y,done):PlayableAdFlow.SKIP.equals(ad.label)?
++                AutoPlaceService.tapPlayableSkip(ad.x,ad.y,done):AutoPlaceService.tapGenericAdSkip(ad.x,ad.y,done);
+             if(!sent) scheduleAdProbe(active,recheck,stop,1000,true);
+             return;
+         }
+@@ -455,14 +469,17 @@
+             showBubble("Revealing playable ad controls...");
+         }
+         else tastyPlayable=false;
+-        // Ordinary gestures remain confined to Meowdoku. No Install taps.
+-        if(!AutoPlaceService.tapOnce(ad.x,ad.y,ok->{
++        // Verified ad-exit gestures can also trigger a Play panel. Grant only
++        // the strict short-lived panel lease; never for home or gameplay reveal.
++        java.util.function.Consumer<Boolean> afterTap=ok->{
+             if(!active.getAsBoolean()) return;
+             if(ok) { transitionTries=0; verificationChecks=0; adWaitStarted=0; }
+-            // Watch the transient header immediately after the single reveal.
+             if(ok && reveal) watchFastBadge(active,recheck,stop,5);
+             else scheduleAdProbe(active,recheck,stop,ok?1000:1500,true);
+-        })) scheduleAdProbe(active,recheck,stop,1500,true);
++        };
++        boolean sent=home || reveal ? AutoPlaceService.tapOnce(ad.x,ad.y,afterTap):
++            AutoPlaceService.tapGenericAdSkip(ad.x,ad.y,afterTap);
++        if(!sent) scheduleAdProbe(active,recheck,stop,1500,true);
+     }
+     private boolean verifyingPlacement, retryBackoff;
+     private int verificationToken, verificationChecks;
+@@ -665,6 +682,11 @@
+             stopContinuous("Capture or accessibility permission unavailable"); return;
+         }
+         if(!AutoPlaceService.gameVisible()) {
++            if(AutoPlaceService.storeRecoveryPending()) {
++                watchExpectedStore(()->continuousRunning && token==continuousToken,
++                    ()->scanNext(token),()->stopContinuous("Play ad panel could not be verified"));
++                return;
++            }
+             showBubble("Persistent mode: waiting for Meowdoku...");
+             handler.postDelayed(()->recoverScreen(token),3000);
+             return;
+@@ -805,6 +827,31 @@
+         if(!ScreenCaptureService.requestNextBoard()) {
+             scanInProgress=false;
+             stopContinuous("Screen capture unavailable");
++        }
++    }
++    // User explicitly requests this only when an ad panel is already open.
++    // It also works after updating, when the old skip lease is no longer valid.
++    private void closeCurrentPlayPanel() {
++        if(!autoPlace || !AutoPlaceService.available()) { showBubble("Enable automatic placement first."); return; }
++        if(!ScreenCaptureService.fullDisplayCaptureReady()) {
++            showBubble("Enable full-screen capture, then retry Close Play ad panel."); return;
++        }
++        resetAdState();
++        if(!AutoPlaceService.armCurrentPlayPanel()) { showBubble("No Google Play panel is active."); return; }
++        autoArmed=true;
++        continuousRunning=getSharedPreferences("detective",0).getBoolean("advance",false);
++        persistentRunning=continuousRunning && getSharedPreferences("detective",0).getBoolean("persistent",false);
++        scanInProgress=false; phase=4; navigationTaps=0; transitionTries=0; unfamiliarCycles=0;
++        setCatState(R.drawable.cat_scanning);
++        showBubble("Verifying Google Play ad panel...");
++        if(continuousRunning) {
++            int token=++continuousToken;
++            watchExpectedStore(()->continuousRunning && token==continuousToken,
++                ()->scanNext(token),()->stopContinuous("Play ad panel could not be verified"));
++        } else {
++            singleAdRecovery=true; int token=++singleAdToken;
++            watchExpectedStore(()->singleAdRecovery && token==singleAdToken,
++                ()->resumeSingleAd(token),()->stopSingleAd("Play ad panel could not be verified"));
+         }
+     }
+     private android.widget.PopupWindow exitMenu;
+@@ -866,6 +913,15 @@
+                 startActivity(settings);
+             }
+         });
++        if(AutoPlaceService.playStoreForeground()) {
++            android.widget.Button closePanel=new android.widget.Button(this);
++            closePanel.setText("Close Play ad panel");
++            menu.addView(closePanel);
++            closePanel.setOnClickListener(v->{
++                exitMenu.dismiss();
++                handler.postDelayed(this::closeCurrentPlayPanel,350);
++            });
++        }
+         android.widget.Button exit = new android.widget.Button(this);
+         exit.setText("Exit Helper");
+         android.widget.Button cancel = new android.widget.Button(this);
+--- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
++++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+@@ -97,6 +97,11 @@
+         ScreenCheck cb=transitionCallback;
+         transitionCallback=null; lightweightAdProbe=false; fastBadgeProbe=false; awaitingFrame=false; busy=false;
+         if(cb!=null) cb.accept(screen,board,AutoPlaceService.adDetection(ad));
++    }
++    public static boolean fullDisplayCaptureReady() {
++        ScreenCaptureService a=active;
++        return a!=null && !a.finished && a.frameVerified && a.reader!=null && a.captureVisible &&
++            a.capturedW==a.reader.getWidth() && a.capturedH==a.reader.getHeight();
+     }
+     public static boolean requestStoreProbe(Runnable cb) {
+         ScreenCaptureService a=active;
+--- a/app/src/main/java/com/meowdoku/helper/StoreExitRules.java
++++ b/app/src/main/java/com/meowdoku/helper/StoreExitRules.java
+@@ -3,19 +3,28 @@
+ import java.util.List;
+ 
+ /** Narrow Play Store exception: an expiring, one-use lease explicitly
+- * created by the helper's verified Tasty Travels skip gesture. */
++ * created by a verified ad skip, or an explicit one-time user request.
++ * Generic listings require the actual Play ad-panel layout and close icon. */
+ final class StoreExitRules {
+     static final String GAME="com.oakever.meowdoku";
+     static final String STORE="com.android.vending";
+     static final long ARRIVAL_MS=8000L, EXPIRY_MS=22000L;
+     static final class Session {
+         private long armedAt=-1;
+-        private boolean arrived,bus;
++        private boolean arrived,bus,panel;
++        private AdExitRules.Target pendingClose;
+         private int confirmedWindow=-1, confirmations;
+         void arm(long now) { arm(now,false); }
+         void arm(long now,boolean forBus) { cancel(); armedAt=now; bus=forBus; }
++        void armPanel(long now) { cancel(); armedAt=now; panel=true; }
++        void armManualPanel(long now,int window) {
++            armPanel(now);
++            if(window<0) { cancel(); return; }
++            arrived=true; confirmedWindow=window;
++        }
+         boolean bus() { return bus; }
+-        void cancel() { armedAt=-1; arrived=false; bus=false; confirmedWindow=-1; confirmations=0; }
++        boolean panel() { return panel; }
++        void cancel() { armedAt=-1; arrived=false; bus=false; panel=false; confirmedWindow=-1; confirmations=0; pendingClose=null; }
+         boolean active(long now) {
+             if(armedAt<0) return false;
+             if(now-armedAt>=EXPIRY_MS || (!arrived && now-armedAt>=ARRIVAL_MS)) {
+@@ -32,6 +41,15 @@
+             // cancels the lease. Never rearm from an external screen.
+             cancel(); return false;
+         }
++        boolean confirmPanel(String pkg,int window,long now,AdExitRules.Target close) {
++            if(!panel || !observe(pkg,now) || window<0) return false;
++            if(confirmedWindow>=0 && confirmedWindow!=window) { cancel(); return false; }
++            confirmedWindow=window;
++            if(close==null) { pendingClose=null; return false; }
++            if(pendingClose==null || !pendingClose.same(close)) { pendingClose=close; return false; }
++            cancel(); // One close, not general Play Store permission.
++            return true;
++        }
+         boolean confirm(String pkg,int window,long now,boolean correctListing) {
+             if(!observe(pkg,now) || window<0) return false;
+             if(confirmedWindow>=0 && confirmedWindow!=window) { cancel(); return false; }
+@@ -41,6 +59,41 @@
+             cancel(); // one action, even if the store ignores it
+             return true;
+         }
++    }
++    // Recognize the ad's app-install sheet rather than a normal Play Store
++    // page. Google Play header must line up with a verified close button,
++    // with a title and listing details BELOW it. Never select Install.
++    static AdExitRules.Target panelClose(List<AdExitRules.Caption> captions,int w,int h,AdExitRules.Target visual) {
++        if(w<=0 || h<=w) return null;
++        AdExitRules.Target close=visual;
++        for(AdExitRules.Caption c:captions) {
++            String s=AdExitRules.normalize(c.text);
++            float x=(c.left+c.right)*.5f,y=(c.top+c.bottom)*.5f;
++            if(c.accessible && c.clickable && (s.equals("close") || s.equals("close google play") ||
++                s.equals("dismiss") || AdExitRules.crossLabel(s)) && x>=w*.84 && x<=w*.98 &&
++                y>=h*.19 && y<=h*.35 && c.right-c.left>0 && c.right-c.left<w*.18 &&
++                c.bottom-c.top>0 && c.bottom-c.top<h*.12)
++                close=new AdExitRules.Target("store-close",x,y,w,h,100);
++        }
++        if(close==null || close.width!=w || close.height!=h || close.x<w*.84 || close.x>w*.98 ||
++            close.y<h*.19 || close.y>h*.35) return null;
++        boolean header=false,title=false,install=false,disclosure=false,review=false,about=false;
++        for(AdExitRules.Caption c:captions) {
++            String s=AdExitRules.normalize(c.text);
++            float x=(c.left+c.right)*.5f,y=(c.top+c.bottom)*.5f;
++            int cw=c.right-c.left,ch=c.bottom-c.top;
++            if(cw<=0 || ch<=0 || c.left<0 || c.top<0 || c.right>w || c.bottom>h) continue;
++            if(x>=w*.07 && x<=w*.57 && Math.abs(y-close.y)<=h*.028 &&
++                s.matches(".{0,5}google play")) header=true;
++            if(y>close.y+h*.062f && y<close.y+h*.205f && c.left<w*.19 &&
++                cw>w*.19 && ch>=h*.025 && s.length()>=4) title=true;
++            if(y>=h*.43 && y<=h*.67 && x>=w*.22 && x<=w*.78 && s.equals("install")) install=true;
++            if(y>=h*.43 && y<=h*.76 && (s.contains("contains ads") || s.contains("in-app purchases"))) disclosure=true;
++            if(y>=h*.38 && y<=h*.64 && s.contains("reviews")) review=true;
++            if(y>=h*.70 && y<=h*.96 && (s.equals("about this game") || s.equals("about this app"))) about=true;
++        }
++        return header && title && disclosure && (install || (review && about)) ?
++            new AdExitRules.Target("store-close",close.x,close.y,w,h,close.priority):null;
+     }
+     static boolean listing(List<AdExitRules.Caption> captions,int w,int h) {
+         return listing(captions,w,h,false);
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 48
+-        versionName '0.48'
++        versionCode 49
++        versionName '0.49'
+     }
+ }
+ 

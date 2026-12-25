@@ -1889,6 +1889,22 @@ jobs:
           java -cp /tmp/meow-v48-tests com.meowdoku.helper.FastPlayable47Test
           java -cp /tmp/meow-v48-tests com.meowdoku.helper.CommercialAd48Test
 
+      - name: Generic Play ad panel and one-time recovery tests
+        run: |
+          set -euo pipefail
+          patch --batch --forward --fuzz=0 -p1 < patches/play-panel-49.patch
+          mkdir -p /tmp/meow-v49-tests
+          javac -d /tmp/meow-v49-tests app/src/main/java/com/meowdoku/helper/AdExitRules.java app/src/main/java/com/meowdoku/helper/AdBackRecovery.java app/src/main/java/com/meowdoku/helper/PlacementRecovery.java app/src/main/java/com/meowdoku/helper/PlayableAdFlow.java app/src/main/java/com/meowdoku/helper/StoreExitRules.java app/src/main/java/com/meowdoku/helper/HomeScreenRules.java app/src/main/java/com/meowdoku/helper/SkipNextRules.java app/src/main/java/com/meowdoku/helper/FastPlayableRules.java app/src/main/java/com/meowdoku/helper/CaptureFrameRules.java tests/AdExitRulesTest.java tests/AdEscape43Test.java tests/AdRecovery44Test.java tests/PlacementRecoveryTest.java tests/MultiStageAd45Test.java tests/HomeAndSkip46Test.java tests/FastPlayable47Test.java tests/CommercialAd48Test.java tests/StorePanel49Test.java
+          java -cp /tmp/meow-v49-tests com.meowdoku.helper.AdExitRulesTest
+          java -cp /tmp/meow-v49-tests com.meowdoku.helper.AdEscape43Test
+          java -cp /tmp/meow-v49-tests com.meowdoku.helper.AdRecovery44Test
+          java -cp /tmp/meow-v49-tests com.meowdoku.helper.PlacementRecoveryTest
+          java -cp /tmp/meow-v49-tests com.meowdoku.helper.MultiStageAd45Test
+          java -cp /tmp/meow-v49-tests com.meowdoku.helper.HomeAndSkip46Test
+          java -cp /tmp/meow-v49-tests com.meowdoku.helper.FastPlayable47Test
+          java -cp /tmp/meow-v49-tests com.meowdoku.helper.CommercialAd48Test
+          java -cp /tmp/meow-v49-tests com.meowdoku.helper.StorePanel49Test
+
       - name: Build APK
         run: |
           set -euo pipefail
