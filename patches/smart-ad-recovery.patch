@@ -1,0 +1,540 @@
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/AdBackRecovery.java
+@@ -0,0 +1,26 @@
++package com.meowdoku.helper;
++
++/** One guarded Back attempt per ad episode, never while a timer is visible.
++ * Call observe only for full scans that have excluded a puzzle/completion screen. */
++final class AdBackRecovery {
++    static final long WAIT_MS=30000L;
++    private long since=-1;
++    private int observations;
++    private boolean attempted;
++    void reset() { interrupt(); attempted=false; }
++    void interrupt() { since=-1; observations=0; }
++    boolean hasAttempted() { return attempted; }
++    boolean due(long now) {
++        return !attempted && since>=0 && now-since>=WAIT_MS;
++    }
++    boolean observe(long now, boolean visible, boolean countdown, boolean hasTarget) {
++        if(!visible || countdown || hasTarget) { interrupt(); return false; }
++        if(since<0) since=now;
++        observations++;
++        if(observations>=2 && due(now)) {
++            attempted=true;
++            return true;
++        }
++        return false;
++    }
++}
+--- a/app/src/main/java/com/meowdoku/helper/AdExitRules.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+@@ -43,10 +43,15 @@
+             s.equals("adchoices") || explicit(s);
+     }
+     static final class Detection {
+-        static final Detection NONE=new Detection(false,null);
++        static final Detection NONE=new Detection(false,null,false);
+         final boolean visible;
+         final Target target;
+-        Detection(boolean visible,Target target) { this.visible=visible; this.target=target; }
++        final boolean countdown,backEligible;
++        Detection(boolean visible,Target target) { this(visible,target,false,false); }
++        Detection(boolean visible,Target target,boolean countdown) { this(visible,target,countdown,false); }
++        Detection(boolean visible,Target target,boolean countdown,boolean backEligible) {
++            this.visible=visible; this.target=target; this.countdown=countdown; this.backEligible=backEligible;
++        }
+     }
+ 
+     // These are evidence of an ad, not targets to tap. OCR may combine the
+@@ -60,7 +65,59 @@
+ 
+     static boolean countdown(String text) { return COUNTDOWN.matcher(normalize(text)).matches(); }
+ 
++    static boolean hasCountdown(List<Caption> captions,int h) {
++        for(Caption c:captions)
++            if(countdown(c.text) && (c.top+c.bottom)*.5f<h*.30f) return true;
++        return false;
++    }
++
++    // Playable-game artwork has no reliable close symbol. Require several
++    // independent text cues before classifying this reported ad family.
++    static boolean playableEvidence(List<Caption> captions,int w,int h) {
++        if(w<=0 || h<=w) return false;
++        boolean order=false,next=false,total=false,brand=false;
++        for(Caption c:captions) {
++            String s=normalize(c.text).replace('–','-').replace('—','-');
++            float y=(c.top+c.bottom)*.5f;
++            if(y>=h*.12f && y<=h*.40f) {
++                if(s.contains("to-go order") || s.contains("to go order")) order=true;
++                if(s.equals("next")) next=true;
++                if(s.startsWith("total")) total=true;
++            }
++            if(y>h*.80f && s.contains("tasty travels")) brand=true;
++        }
++        return order && (brand || (next && total));
++    }
++
+     static boolean hasEvidence(List<Caption> captions,int w,int h) {
++        return endCardEvidence(captions,w,h) || playableEvidence(captions,w,h);
++    }
++
++    // Back has a higher evidence threshold than merely watching for an X.
++    // An ordinary banner, Install text, or a shop label is insufficient.
++    static boolean backEligible(List<Caption> captions,int w,int h) {
++        if(playableEvidence(captions,w,h)) return true;
++        if(w<=0 || h<=w) return false;
++        boolean store=false,cta=false,positive=false,negative=false,adLabel=false;
++        for(Caption c:captions) {
++            String s=normalize(c.text);
++            float x=(c.left+c.right)*.5f,y=(c.top+c.bottom)*.5f;
++            if(y>=h*.30f && y<=h*.85f && x>=w*.15f && x<=w*.85f) {
++                if(s.contains("google play") || s.contains("app store")) store=true;
++                if(s.equals("install") || s.equals("install now") || s.equals("get") ||
++                    s.equals("get app") || s.equals("download now")) cta=true;
++            }
++            if(y>=h*.58f && y<=h*.96f) {
++                if(NEGATIVE_FEEDBACK.matcher(s).find()) negative=true;
++                if(POSITIVE_FEEDBACK.matcher(NEGATIVE_FEEDBACK.matcher(s).replaceAll(" ")).find()) positive=true;
++            }
++            if(y>=h*.025f && y<=h*.22f && (s.equals("advertisement") || s.equals("sponsored")))
++                adLabel=true;
++        }
++        return (store && cta) || (positive && negative) || (adLabel && cta);
++    }
++
++    private static boolean endCardEvidence(List<Caption> captions,int w,int h) {
+         if(w<=0 || h<=w) return false;
+         boolean positive=false,negative=false,get=false;
+         boolean merchant=false,commerce=false;
+@@ -125,7 +182,8 @@
+             Target t=new Target(s,x,y,w,h,p);
+             if(best==null || p>best.priority) best=t;
+         }
+-        return best!=null?best:(ad?cross:null);
++        // Gameplay evidence alone never authorizes clicking a geometric cross in artwork.
++        return best!=null?best:(endCardEvidence(captions,w,h)?cross:null);
+     }
+ 
+     /** Locate a small, isolated, high-contrast diagonal cross in a top corner.
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -54,6 +54,12 @@
+         if(!accepted) a.stopRun();
+         return true;
+     }
++    // A single, guarded global Back: never send this outside Meowdoku or
++    // during another gesture. The caller must establish a fresh ad-only frame.
++    public static boolean backFromAd() {
++        AutoPlaceService a=active;
++        return a!=null && !a.running && a.inGame() && a.performGlobalAction(GLOBAL_ACTION_BACK);
++    }
+     // The tree is read only in Meowdoku, and only for a failed board scan.
+     static AdExitRules.Detection adDetection(AdExitDetector.Scan scan) {
+         AutoPlaceService service=active;
+@@ -70,7 +76,9 @@
+         } finally { root.recycle(); }
+         return new AdExitRules.Detection(
+             AdExitRules.hasEvidence(scan.captions,scan.width,scan.height),
+-            AdExitRules.choose(scan.captions,scan.width,scan.height,scan.cross));
++            AdExitRules.choose(scan.captions,scan.width,scan.height,scan.cross),
++            AdExitRules.hasCountdown(scan.captions,scan.height),
++            AdExitRules.backEligible(scan.captions,scan.width,scan.height));
+     }
+ 
+     private static void collectAdCaptions(AccessibilityNodeInfo node,AdExitDetector.Scan scan,int[] count,int depth) {
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -39,7 +39,7 @@
+             if ("com.meowdoku.helper.SCAN_PROGRESS".equals(action)) {
+         if(discardScan || verifyingPlacement) return;
+     String progressMessage=intent.getStringExtra("message");
+-    if("Waiting for board to settle...".equals(progressMessage)) adGate.forgetPending();
++    if(progressMessage!=null && progressMessage.startsWith("Looking for puzzle")) adGate.forgetPending();
+     showBubble(progressMessage);
+ } else if ("com.meowdoku.helper.CAPTURE_STATUS".equals(action)) {
+         if(discardScan) { discardScan=false; scanInProgress=false; return; }
+@@ -51,14 +51,16 @@
+                 new AdExitRules.Target(intent.getStringExtra("adLabel"),
+                     intent.getFloatExtra("adX",-1),intent.getFloatExtra("adY",-1),
+                     intent.getIntExtra("adWidth",0),intent.getIntExtra("adHeight",0),0):null;
++            AdExitRules.Detection detection=new AdExitRules.Detection(true,ad,
++                intent.getBooleanExtra("adCountdown",false),intent.getBooleanExtra("backEligible",false));
+             if(continuousRunning) {
+                 final int token=continuousToken;
+-                handleAd(ad,()->continuousRunning && token==continuousToken,
++                handleAd(detection,()->continuousRunning && token==continuousToken,
+                     ()->scanNext(token),()->stopContinuous("Ad close could not be verified"));
+             } else {
+                 singleAdRecovery=true;
+                 final int token=singleAdToken;
+-                handleAd(ad,()->singleAdRecovery && token==singleAdToken,
++                handleAd(detection,()->singleAdRecovery && token==singleAdToken,
+                     ()->resumeSingleAd(token),()->stopSingleAd("Ad close could not be verified"));
+             }
+             return;
+@@ -82,8 +84,8 @@
+         }
+         if(continuousRunning && (captureMessage==null || !captureMessage.startsWith("Solved "))) {
+             scanInProgress=false;
+-            if(persistentRunning && captureMessage!=null && captureMessage.startsWith("Puzzle not detected")) {
+-                recoverContinuous(captureMessage);
++            if(captureMessage!=null && captureMessage.startsWith("Puzzle not detected")) {
++                reassessUnfamiliar(captureMessage);
+                 return;
+             }
+             stopContinuous(captureMessage==null?"Capture stopped":captureMessage);
+@@ -105,6 +107,7 @@
+                 showBubble(intent.getStringExtra("message"));
+             } else if ("com.meowdoku.helper.SOLUTION".equals(action)) {
+         if(discardScan) return;
++                unfamiliarCycles=0;
+                 int n = intent.getIntExtra("size", 0);
+                 int[] columns = intent.getIntArrayExtra("columns");
+                 float left = intent.getFloatExtra("left", 0.03f);
+@@ -235,7 +238,7 @@
+                                 autoArmed=autoPlace && AutoPlaceService.available();
+         continuousRunning=autoArmed && getSharedPreferences("detective",0).getBoolean("advance",false);
+         persistentRunning=continuousRunning && getSharedPreferences("detective",0).getBoolean("persistent",false);
+-        if(continuousRunning) { continuousToken++; levelsCompleted=0; phase=0; navigationTaps=0; }
++        if(continuousRunning) { continuousToken++; levelsCompleted=0; phase=0; navigationTaps=0; unfamiliarCycles=0; }
+                             setCatState(R.drawable.cat_scanning);
+                                 showBubble("Starting puzzle scan...");
+                                 Intent capture = new Intent(
+@@ -259,9 +262,12 @@
+     private boolean autoArmed;
+     private final AdExitRules.Gate adGate=new AdExitRules.Gate();
+     private long adWaitStarted;
++    private final AdBackRecovery adBack=new AdBackRecovery();
++    private int adProbeCount;
+ 
+     private void resetAdState() {
+         adGate.reset();
++        adBack.reset(); adProbeCount=0;
+         adWaitStarted=0;
+     }
+     private boolean singleAdRecovery;
+@@ -285,12 +291,53 @@
+         scanInProgress=true;
+     }
+ 
+-    private void handleAd(AdExitRules.Target ad,java.util.function.BooleanSupplier active,
++    // Ad-only polling owns the delay while the ad is present. Two out of
++    // every three checks may skip the expensive full puzzle analyzer; light
++    // results never authorize any gesture, even if a candidate is found.
++    private void scheduleAdProbe(java.util.function.BooleanSupplier active,Runnable recheck,
++            Runnable stop,long delay,boolean forceFull) {
++        handler.postDelayed(()->{
++            if(!active.getAsBoolean()) return;
++            if(!AutoPlaceService.gameVisible()) { adBack.interrupt(); recheck.run(); return; }
++            if(bubble!=null) bubble.setVisibility(View.INVISIBLE);
++            boolean full=forceFull || ++adProbeCount%3==0 ||
++                adBack.due(android.os.SystemClock.elapsedRealtime());
++            ScreenCaptureService.ScreenCheck result=(screen,board,ad)->{
++                if(!active.getAsBoolean()) return;
++                if(!ad.visible && ad.target==null) {
++                    adBack.interrupt(); adGate.forgetPending();
++                    if(board!=null || screen!=CompletionDetector.NONE)
++                        showBubble("Advertisement cleared. Resuming...");
++                    recheck.run();
++                    return;
++                }
++                if(full) {
++                    handleAd(ad,active,recheck,stop);
++                } else if(ad.target!=null) {
++                    scheduleAdProbe(active,recheck,stop,350,true);
++                } else {
++                    if(ad.countdown || !ad.backEligible) adBack.interrupt();
++                    showBubble(ad.countdown?"Ad countdown. Waiting...":"Advertisement detected. Watching for exit...");
++                    scheduleAdProbe(active,recheck,stop,1500,false);
++                }
++            };
++            boolean accepted=full?ScreenCaptureService.requestTransition(result):
++                ScreenCaptureService.requestAdProbe(result);
++            if(!accepted) {
++                adBack.interrupt();
++                if(!AutoPlaceService.available() || ScreenCaptureService.captureState()!=2) stop.run();
++                else scheduleAdProbe(active,recheck,stop,1500,true);
++            }
++        },delay);
++    }
++
++    private void handleAd(AdExitRules.Detection detection,java.util.function.BooleanSupplier active,
+             Runnable recheck,Runnable stop) {
+         if(!active.getAsBoolean()) return;
++        AdExitRules.Target ad=detection.target;
+         if(ad==null) {
+-            // A detected ad is different from a failed puzzle scan. Wait for
+-            // its real close control without interacting with the creative.
++            // A confirmed ad is different from a failed puzzle scan.
++            // Only a fresh full frame can authorize the guarded Back fallback.
+             adGate.forgetPending();
+             long now=android.os.SystemClock.elapsedRealtime();
+             if(adWaitStarted==0) adWaitStarted=now;
+@@ -299,25 +346,28 @@
+             }
+             transitionTries=0; verificationChecks=0;
+             setCatState(R.drawable.cat_scanning);
+-            showBubble("Ad detected. Waiting for close button...");
+-            handler.postDelayed(()->{
+-                if(active.getAsBoolean()) {
+-                    if(bubble!=null) bubble.setVisibility(View.INVISIBLE);
+-                    recheck.run();
+-                }
+-            },1500);
+-            return;
+-        }
++            if(adBack.observe(now,detection.backEligible,detection.countdown,false)) {
++                showBubble("Attempting Back button...");
++                AutoPlaceService.backFromAd();
++                scheduleAdProbe(active,recheck,stop,1200,true);
++                return;
++            }
++            showBubble(detection.countdown?"Ad countdown. Waiting...":
++                adBack.hasAttempted()?"Back tried. Watching for exit...":"Advertisement detected. Watching for exit...");
++            scheduleAdProbe(active,recheck,stop,1500,false);
++            return;
++        }
++        adBack.interrupt(); // Prefer a real exit over Back.
+         if(bubble!=null) bubble.setVisibility(View.INVISIBLE);
+         setCatState(R.drawable.cat_scanning);
+         int decision=adGate.observe(ad);
+         if(decision==AdExitRules.Gate.BLOCKED) {
+-            if(persistentRunning) handler.postDelayed(()->{if(active.getAsBoolean()) recheck.run();},3500);
++            if(persistentRunning) scheduleAdProbe(active,recheck,stop,3500,true);
+             else stop.run();
+             return;
+         }
+         if(decision==AdExitRules.Gate.WAIT) {
+-            handler.postDelayed(()->{if(active.getAsBoolean()) recheck.run();},450);
++            scheduleAdProbe(active,recheck,stop,450,true);
+             return;
+         }
+         android.util.DisplayMetrics dm=new android.util.DisplayMetrics();
+@@ -329,12 +379,12 @@
+              ad.y>=location[1] && ad.y<location[1]+cat.getHeight())) {
+             stop.run(); return;
+         }
+-        // No Back key, install, store navigation or blind corner taps.
++        // A real exit is preferred. Never tap install, store or blind corners.
+         if(!AutoPlaceService.tapOnce(ad.x,ad.y,ok->{
+             if(!active.getAsBoolean()) return;
+             if(ok) { transitionTries=0; verificationChecks=0; adWaitStarted=0; }
+-            handler.postDelayed(()->{if(active.getAsBoolean()) recheck.run();},ok?1000:1500);
+-        })) handler.postDelayed(()->{if(active.getAsBoolean()) recheck.run();},1500);
++            scheduleAdProbe(active,recheck,stop,ok?1000:1500,true);
++        })) scheduleAdProbe(active,recheck,stop,1500,true);
+     }
+     private boolean verifyingPlacement, retryBackoff;
+     private int verificationToken, verificationChecks;
+@@ -396,11 +446,11 @@
+         if(!ScreenCaptureService.requestVerification(verificationBoard,(screen,board,ad)->{
+             if(!verifyingPlacement || token!=verificationToken) return;
+             if(ad.visible || ad.target!=null) {
+-                handleAd(ad.target,()->verifyingPlacement && token==verificationToken,
++                handleAd(ad,()->verifyingPlacement && token==verificationToken,
+                     ()->scheduleVerification(token,0),()->stopVerification("Ad close could not be verified"));
+                 return;
+             }
+-            adGate.forgetPending();
++            adGate.forgetPending(); adBack.interrupt();
+             if(board!=null || screen!=CompletionDetector.NONE) resetAdState();
+             if(screen==CompletionDetector.LEVEL || screen==CompletionDetector.LEADERBOARD) {
+                 verifiedComplete();
+@@ -512,14 +562,23 @@
+         else scheduleVerification(token,1000);
+     }
+     private boolean continuousRunning, discardScan, persistentRunning;
++    private int unfamiliarCycles;
++    private void reassessUnfamiliar(String reason) {
++        if(!continuousRunning) return;
++        if(!persistentRunning && ++unfamiliarCycles>3) { stopContinuous(reason); return; }
++        beginScreenRecovery();
++    }
+     private void recoverContinuous(String reason) {
+         if(!continuousRunning) return;
+         if(!persistentRunning) { stopContinuous(reason); return; }
++        beginScreenRecovery();
++    }
++    private void beginScreenRecovery() {
+         final int token=continuousToken;
+         phase=4; scanInProgress=false; autoArmed=false;
+         transitionTries=0;
+         setCatState(R.drawable.cat_scanning);
+-        showBubble("Persistent mode: "+reason+". Rechecking screen...");
++        showBubble("Analyzing unfamiliar screen...");
+         handler.postDelayed(()->recoverScreen(token),2000);
+     }
+     private void recoverScreen(int token) {
+@@ -532,14 +591,16 @@
+             handler.postDelayed(()->recoverScreen(token),3000);
+             return;
+         }
+-        if(!ScreenCaptureService.requestTransition((screen,board,ad)->{
++        if(!ScreenCaptureService.requestAdProbe((screen,board,ad)->{
+             if(!continuousRunning || token!=continuousToken) return;
+             if(ad.visible || ad.target!=null) {
+-                handleAd(ad.target,()->continuousRunning && token==continuousToken,
+-                    ()->recoverScreen(token),()->stopContinuous("Ad close could not be verified"));
+-                return;
+-            }
+-            adGate.forgetPending();
++                // Reassessment is ad-first and non-actionable. Confirm with
++                // a full scan before entering the actionable recovery loop.
++                scheduleAdProbe(()->continuousRunning && token==continuousToken,
++                    ()->{phase=0; scanNext(token);},()->stopContinuous("Ad close could not be verified"),0,true);
++                return;
++            }
++            adGate.forgetPending(); adBack.interrupt();
+             if(board!=null || screen!=CompletionDetector.NONE) resetAdState();
+             if(screen!=CompletionDetector.NONE) {
+                 navigationTaps=0;
+@@ -553,6 +614,7 @@
+     private int continuousToken, phase, transitionTries, levelsCompleted, navigationTaps;
+     private void navigateInterstitial(int token,int screen) {
+         if(!continuousRunning || token!=continuousToken) return;
++        unfamiliarCycles=0;
+         if(++navigationTaps>8) {
+             if(verifyingPlacement) {
+                 navigationTaps=0;
+@@ -614,16 +676,16 @@
+     private void checkCompletion(int token) {
+         if(!continuousRunning || token!=continuousToken) return;
+         if(!AutoPlaceService.gameVisible()) { recoverContinuous("Game not in foreground"); return; }
+-        if(++transitionTries>10) { recoverContinuous("Completion screen not recognized"); return; }
++        if(++transitionTries>3) { reassessUnfamiliar("Completion screen not recognized"); return; }
+         if(!ScreenCaptureService.requestTransition((screen,board,ad)->{
+             if(!continuousRunning || token!=continuousToken) return;
+             if(ad.visible || ad.target!=null) {
+-                handleAd(ad.target,()->continuousRunning && token==continuousToken,
++                handleAd(ad,()->continuousRunning && token==continuousToken,
+                     ()->checkCompletion(token),()->stopContinuous("Ad close could not be verified"));
+                 return;
+             }
+-            boolean afterAd=adGate.hasTapped();
+-            adGate.forgetPending();
++            boolean afterAd=adGate.hasTapped() || adBack.hasAttempted();
++            adGate.forgetPending(); adBack.interrupt();
+             if(board!=null || screen!=CompletionDetector.NONE) resetAdState();
+             if(afterAd && board!=null && !java.util.Arrays.equals(board.regions,completedRegions)) {
+                 for(int col:board.solution) if(col>=0) {
+--- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
++++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+@@ -37,6 +37,7 @@
+         void accept(int screen, BoardAnalyzer.Result board, AdExitRules.Detection ad);
+     }
+     private ScreenCheck transitionCallback;
++    private boolean lightweightAdProbe;
+     private ScreenCheck verificationCallback;
+     private BoardAnalyzer.Result verificationBoard;
+ 
+@@ -70,9 +71,15 @@
+         return true;
+     }
+     public static boolean requestTransition(ScreenCheck cb) {
++        return requestTransition(cb,false);
++    }
++    public static boolean requestAdProbe(ScreenCheck cb) {
++        return requestTransition(cb,true);
++    }
++    private static boolean requestTransition(ScreenCheck cb,boolean light) {
+         ScreenCaptureService a=active;
+         if(a==null || a.finished || a.busy || !AutoPlaceService.gameVisible()) return false;
+-        a.transitionCallback=cb;
++        a.transitionCallback=cb; a.lightweightAdProbe=light;
+         a.busy=true; a.awaitingFrame=true; a.attempts=0;
+         try (Image stale=a.reader.acquireLatestImage()) { } catch(Exception ignored) { }
+         a.handler.postDelayed(a::readImage,150);
+@@ -80,7 +87,7 @@
+     }
+     private void deliverTransition(int screen,BoardAnalyzer.Result board,AdExitDetector.Scan ad) {
+         ScreenCheck cb=transitionCallback;
+-        transitionCallback=null; awaitingFrame=false; busy=false;
++        transitionCallback=null; lightweightAdProbe=false; awaitingFrame=false; busy=false;
+         if(cb!=null) cb.accept(screen,board,AutoPlaceService.adDetection(ad));
+     }
+     private static ScreenCaptureService active;
+@@ -273,14 +280,22 @@
+             }
+             if (transitionCallback != null) {
+                 image.close(); image=null; awaitingFrame=false;
++                final boolean light=lightweightAdProbe;
+                 new Thread(() -> {
+                     try {
+                         int screen=CompletionDetector.detect(screenshot);
+-                        BoardAnalyzer.Result board=screen==CompletionDetector.NONE &&
++                        // Known-ad polling checks exit text first. It is
++                        // non-actionable: the overlay always requests a fresh
++                        // full board check before any Back or close gesture.
++                        AdExitDetector.Scan ad=screen==CompletionDetector.NONE && light ?
++                            AdExitDetector.inspect(screenshot):null;
++                        boolean stillAd=ad!=null && AdExitRules.hasEvidence(ad.captions,ad.width,ad.height);
++                        BoardAnalyzer.Result board=screen==CompletionDetector.NONE && !stillAd &&
+                             !CompletionDetector.dim(screenshot) ? BoardAnalyzer.analyze(screenshot):null;
+-                        AdExitDetector.Scan ad=screen==CompletionDetector.NONE && board==null ?
+-                            AdExitDetector.inspect(screenshot):null;
+-                        handler.post(() -> deliverTransition(screen,board,ad));
++                        if(screen==CompletionDetector.NONE && board==null && ad==null)
++                            ad=AdExitDetector.inspect(screenshot);
++                        final AdExitDetector.Scan resultAd=board==null?ad:null;
++                        handler.post(() -> deliverTransition(screen,board,resultAd));
+                     } catch(Throwable e) {
+                         android.util.Log.w("MeowdokuHelper","Transition scan failed",e);
+                         handler.post(() -> deliverTransition(CompletionDetector.NONE,null,null));
+@@ -301,7 +316,7 @@
+ 
+             awaitingFrame = false;
+             if (retryCount == 0) solveStarted = android.os.SystemClock.elapsedRealtime();
+-            progress("Screenshot received. Locating and solving puzzle...");
++            progress("Looking for puzzle ("+(retryCount+1)+"/3)...");
+             image.close();
+             image = null;
+             new Thread(() -> {
+@@ -316,13 +331,13 @@
+                             if (finished || !busy) return;
+                             AdExitRules.Detection detection=AutoPlaceService.adDetection(ad);
+                             if(detection.target!=null) { reportAd(detection.target); return; }
+-                            if(detection.visible) { report("Ad waiting for close"); return; }
+-                            if (retryCount >= (continuousBoard ? 9 : 2)) {
+-                                report(continuousBoard ? "Puzzle not detected after 10 attempts." : "Puzzle not detected after 3 attempts. Please try again.");
++                            if(detection.visible) { reportAdWaiting(detection.countdown,detection.backEligible); return; }
++                            if (retryCount >= 2) {
++                                report(continuousBoard ? "Puzzle not detected after 3 attempts." : "Puzzle not detected after 3 attempts. Please try again.");
+                                 return;
+                             }
+                             retryCount++;
+-                            progress("Waiting for board to settle...");
++                            progress("Looking for puzzle ("+(retryCount+1)+"/3)...");
+                             handler.postDelayed(() -> {
+                                 if (finished || !busy || reader == null) return;
+                                 try (Image stale = reader.acquireLatestImage()) { }
+@@ -349,6 +364,16 @@
+         }
+     }
+ 
++    private void reportAdWaiting(boolean countdown,boolean backEligible) {
++        if(finished) return;
++        continuousBoard=false; awaitingFrame=false; busy=false;
++        Intent status=new Intent("com.meowdoku.helper.CAPTURE_STATUS");
++        status.setPackage(getPackageName());
++        status.putExtra("message","Ad waiting for close");
++        status.putExtra("adCountdown",countdown);
++        status.putExtra("backEligible",backEligible);
++        sendBroadcast(status);
++    }
+     private void reportAd(AdExitRules.Target target) {
+         if(finished) return;
+         continuousBoard=false; awaitingFrame=false; busy=false;
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 43
+-        versionName '0.43'
++        versionCode 44
++        versionName '0.44'
+     }
+ }
+ 
