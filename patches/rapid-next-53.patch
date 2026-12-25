@@ -1,0 +1,404 @@
+--- a/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+@@ -19,7 +19,8 @@
+     static final class Scan {
+         final int width,height;
+         final List<AdExitRules.Caption> captions=new ArrayList<>();
+-        AdExitRules.Target cross,next,fastBadge,labeledNext;
++        AdExitRules.Target cross,next,fastBadge,labeledNext,rapidBadge;
++        boolean rapidWrapper,rapidReveal,rapidCountdown;
+         boolean compactEndCard;
+         int[] compactButton;
+         boolean adChoices,homeAllowed,busPlayable,visualInspected,videoHeader,videoCTA;
+@@ -100,6 +101,47 @@
+             return CompactAdRules.playableFooter(pixels,w,h);
+         } finally { if(small!=bitmap) small.recycle(); }
+     }
++    private static boolean rapidWrapper(Bitmap bitmap) {
++        int w=Math.min(480,bitmap.getWidth()),h=Math.round(bitmap.getHeight()*w/(float)bitmap.getWidth());
++        Bitmap small=Bitmap.createScaledBitmap(bitmap,w,h,true);
++        try {
++            int[] pixels=new int[w*h];small.getPixels(pixels,0,w,0,0,w,h);
++            return RapidNextRules.wrapper(pixels,w,h);
++        } finally { if(small!=bitmap) small.recycle(); }
++    }
++    // Check the exact word immediately after the glyph, rather than the
++    // surrounding game text. A candidate still needs the SDK info mark,
++    // black strip, and a fresh independent confirmation before any tap.
++    private static boolean inspectRapidNext(Bitmap bitmap,Scan scan,float gx,float gy) {
++        int[] b=RapidNextRules.labelCrop(scan.width,scan.height,gx,gy);
++        if(b==null || !rapidWrapper(bitmap)) return false;
++        scan.rapidWrapper=true;
++        Bitmap crop=Bitmap.createBitmap(bitmap,b[0],b[1],b[2]-b[0],b[3]-b[1]);
++        float zoom=Math.max(1,360f/crop.getWidth());
++        Bitmap enlarged=Bitmap.createScaledBitmap(crop,Math.round(crop.getWidth()*zoom),
++            Math.round(crop.getHeight()*zoom),true);
++        try {
++            Scan words=new Scan(enlarged.getWidth(),enlarged.getHeight());
++            synchronized(AdExitDetector.class) {
++                if(quickRecognizer==null) quickRecognizer=TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
++                read(quickRecognizer,enlarged,words);
++                if(!RapidNextRules.nextLabel(words.captions)) return false;
++                // The small label crop cannot see a separate countdown in
++                // another corner. Inspect the top strip before authorizing.
++                int height=Math.max(1,(int)(scan.height*.30f));
++                Bitmap top=Bitmap.createBitmap(bitmap,0,0,scan.width,height);
++                try { read(quickRecognizer,top,scan); }
++                finally { if(top!=bitmap) top.recycle(); }
++            }
++            scan.rapidCountdown=AdExitRules.hasCountdown(scan.captions,scan.height);
++            scan.rapidBadge=RapidNextRules.badge(words.captions,scan.captions,scan.width,scan.height,gx,gy,true);
++            return true;
++        } catch(Exception e) {
++            // Do not authorize our rapid candidate if any OCR step failed.
++            Log.w("MeowdokuHelper","Rapid Next recognition unavailable",e);
++            return false;
++        } finally { if(enlarged!=crop) enlarged.recycle(); if(crop!=bitmap) crop.recycle(); }
++    }
+     static Scan inspectFastBadge(Bitmap bitmap) {
+         Scan scan=new Scan(bitmap.getWidth(),bitmap.getHeight());
+         if(scan.height<=scan.width) return scan;
+@@ -117,6 +159,7 @@
+         } finally { if(small!=header) small.recycle(); if(header!=bitmap) header.recycle(); }
+         if(glyph==null) return scan;
+         float gx=glyph[0]/scale,gy=y0+glyph[1]/scale;
++        if(inspectRapidNext(bitmap,scan,gx,gy)) return scan;
+         int left=Math.max(0,Math.round(gx-scan.width*.013f));
+         int right=Math.min(scan.width,Math.round(gx+scan.width*.212f));
+         int top=Math.max(0,Math.round(gy-scan.height*.0105f));
+@@ -148,13 +191,13 @@
+     }
+     static Scan inspect(Bitmap bitmap) {
+         Scan scan=inspectFastBadge(bitmap);
+-        if(scan.height<=scan.width || scan.fastBadge!=null) return scan;
++        if(scan.height<=scan.width || scan.fastBadge!=null || scan.rapidBadge!=null || scan.rapidCountdown) return scan;
+         scan.homeAllowed=!CompletionDetector.dim(bitmap);
+         TextRecognizer recognizer=null;
+         try {
+             recognizer=TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
+             read(recognizer,bitmap,scan);
+-            if(scan.homeAllowed && scan.labeledNext==null && !AdExitRules.hasEvidence(scan.captions,scan.width,scan.height) &&
++            if(scan.homeAllowed && scan.labeledNext==null && !scan.rapidWrapper && !AdExitRules.hasEvidence(scan.captions,scan.width,scan.height) &&
+                 HomeScreenRules.choose(scan.captions,scan.width,scan.height)!=null) return scan;
+             if(AdExitRules.choose(scan.captions,scan.width,scan.height,null)==null) {
+                 // Small corner text is easier to recognize in the cropped header.
+@@ -212,6 +255,8 @@
+             scan.busPlayable=FastPlayableRules.busBoard(pixels,w,h);
+             scan.videoHeader=SkipNextRules.videoHeader(pixels,w,h);
+             scan.videoCTA=scan.videoHeader && SkipNextRules.videoCTA(pixels,w,h);
++            scan.rapidWrapper=RapidNextRules.wrapper(pixels,w,h);
++            scan.rapidReveal=RapidNextRules.playableReveal(pixels,w,h,scan.rapidWrapper);
+             int[] b=CompactAdRules.endCardButton(pixels,w,h);
+             if(b!=null) {
+                 scan.compactEndCard=true;
+--- a/app/src/main/java/com/meowdoku/helper/AdExitRules.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+@@ -61,7 +61,7 @@
+     private static final java.util.regex.Pattern POSITIVE_FEEDBACK=
+         java.util.regex.Pattern.compile("(?<![a-z])interested(?![a-z])");
+     private static final java.util.regex.Pattern COUNTDOWN=
+-        java.util.regex.Pattern.compile("^(?:skip(?: (?:ad|advertisement))?|close(?: (?:ad|advertisement))?|ad (?:ends|finishes)|reward(?: available)?)(?: +in)? *[:(]? *(?:0*[1-9][0-9]?)(?: *s(?:ec(?:onds?)?)?)? *[)]?$");
++        java.util.regex.Pattern.compile("^(?:skip(?: (?:ad|advertisement))?|close(?: (?:ad|advertisement))?|next(?: ad)?|ad (?:ends|finishes)|reward(?: available)?)(?: +in)? *[:(]? *(?:0*[1-9][0-9]?)(?: *s(?:ec(?:onds?)?)?)? *[)]?$");
+ 
+     static boolean countdown(String text) { return COUNTDOWN.matcher(normalize(text)).matches(); }
+ 
+@@ -262,7 +262,10 @@
+         int observe(Target target) {
+             if(target==null) { pending=null; return WAIT; }
+             if(usedSpecial(target)) return BLOCKED;
+-            if((last!=null && last.same(target) && repeats>=2) || total>=8) return BLOCKED;
++            // Multiple SDK Next stages may use exactly the same badge position.
++            // Permit up to four confirmed taps there; still bound total attempts.
++            int repeatLimit=RapidNextRules.rapid(target)?4:2;
++            if((last!=null && last.same(target) && repeats>=repeatLimit) || total>=8) return BLOCKED;
+             if(pending==null || !pending.same(target)) { pending=target; return WAIT; }
+             pending=null;
+             repeats=last!=null && last.same(target)?repeats+1:1;
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -259,6 +259,8 @@
+     static AdExitRules.Detection adDetection(AdExitDetector.Scan scan) {
+         AutoPlaceService service=active;
+         if(scan==null || service==null || !service.inGame()) return AdExitRules.Detection.NONE;
++        if(scan.rapidCountdown) return new AdExitRules.Detection(true,null,true,false);
++        if(scan.rapidBadge!=null) return new AdExitRules.Detection(true,scan.rapidBadge,false,false);
+         if(scan.fastBadge!=null) return new AdExitRules.Detection(true,scan.fastBadge,false,false);
+         AccessibilityNodeInfo root=service.getRootInActiveWindow();
+         if(root==null) return AdExitRules.Detection.NONE;
+@@ -271,7 +273,7 @@
+             return AdExitRules.Detection.NONE;
+         } finally { root.recycle(); }
+         boolean compactEvidence=CompactAdRules.endCardEvidence(scan.captions,scan.width,scan.height,scan.cross,scan.compactEndCard);
+-        boolean adEvidence=AdExitRules.hasEvidence(scan.captions,scan.width,scan.height) || compactEvidence || scan.labeledNext!=null;
++        boolean adEvidence=AdExitRules.hasEvidence(scan.captions,scan.width,scan.height) || compactEvidence || scan.labeledNext!=null || scan.rapidWrapper;
+         boolean nextEvidence=SkipNextRules.evidence(scan.captions,scan.width,scan.height,scan.adChoices,
+             scan.videoHeader,scan.videoCTA,scan.next);
+         if(scan.homeAllowed && !adEvidence && !nextEvidence && !scan.adChoices) {
+@@ -297,6 +299,8 @@
+             target=scan.cross;
+         AdExitRules.Target staged=PlayableAdFlow.action(scan.captions,scan.width,scan.height);
+         if(compactCross==null && staged!=null && (target==null || target.priority<=20)) target=staged;
++        if(target==null && scan.rapidReveal)
++            target=RapidNextRules.reveal(scan.width,scan.height,true,scan.captions);
+         if(scan.busPlayable && target==null && !AdExitRules.hasCountdown(scan.captions,scan.height))
+             target=new AdExitRules.Target(FastPlayableRules.BUS_REVEAL,scan.width*.50f,scan.height*.435f,scan.width,scan.height,30);
+         return new AdExitRules.Detection(
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -328,7 +328,7 @@
+                 }
+                 if(full) {
+                     handleAd(ad,active,recheck,stop);
+-                } else if(FastPlayableRules.fast(ad.target)) {
++                } else if(FastPlayableRules.fast(ad.target) || RapidNextRules.rapid(ad.target)) {
+                     // A lightweight observation never itself taps. Force a
+                     // new independent crop before the skip is authorized.
+                     adGate.forgetPending();
+@@ -338,7 +338,8 @@
+                 } else {
+                     if(ad.countdown || !ad.backEligible) adBack.interrupt();
+                     showBubble(ad.countdown?"Ad countdown. Waiting...":"Advertisement detected. Watching for exit...");
+-                    scheduleAdProbe(active,recheck,stop,1500,false);
++                    if(ad.countdown) scheduleAdProbe(active,recheck,stop,1500,false);
++                    else watchFastBadge(active,recheck,stop,4);
+                 }
+             };
+             boolean accepted=full?ScreenCaptureService.requestTransition(result):
+@@ -378,14 +379,19 @@
+     private void watchFastBadge(java.util.function.BooleanSupplier active,Runnable recheck,Runnable stop,int tries) {
+         handler.postDelayed(()->{
+             if(!active.getAsBoolean()) return;
+-            if(!AutoPlaceService.gameVisible()) { recheck.run(); return; }
++            if(!AutoPlaceService.gameVisible()) {
++                if(AutoPlaceService.storeRecoveryPending()) watchExpectedStore(active,recheck,stop);
++                else recheck.run();
++                return;
++            }
+             if(bubble!=null) bubble.setVisibility(View.INVISIBLE);
+             if(!ScreenCaptureService.requestFastBadgeProbe((screen,board,ad)->{
+                 if(!active.getAsBoolean()) return;
+-                if(FastPlayableRules.fast(ad.target)) handleAd(ad,active,recheck,stop);
++                if(FastPlayableRules.fast(ad.target) || RapidNextRules.rapid(ad.target)) handleAd(ad,active,recheck,stop);
+                 else {
+                     adGate.forgetPending();
+-                    if(tries>1) watchFastBadge(active,recheck,stop,tries-1);
++                    if(ad.countdown) scheduleAdProbe(active,recheck,stop,1200,true);
++                    else if(tries>1) watchFastBadge(active,recheck,stop,tries-1);
+                     else scheduleAdProbe(active,recheck,stop,200,true);
+                 }
+             })) scheduleAdProbe(active,recheck,stop,400,true);
+@@ -396,6 +402,7 @@
+         if(!active.getAsBoolean()) return;
+         AdExitRules.Target ad=detection.target;
+         boolean fast=FastPlayableRules.fast(ad);
++        boolean rapid=RapidNextRules.rapid(ad);
+         // Only an already recognized Tasty playable supplies its expected
+         // listing identity. Other verified badges grant only a strict
+         // one-use ad-panel lease, never permission to browse Google Play.
+@@ -427,7 +434,8 @@
+             }
+             showBubble(detection.countdown?"Ad countdown. Waiting...":
+                 adBack.hasAttempted()?"Back tried. Watching for exit...":"Advertisement detected. Watching for exit...");
+-            scheduleAdProbe(active,recheck,stop,1500,false);
++            if(detection.countdown) scheduleAdProbe(active,recheck,stop,1500,false);
++            else watchFastBadge(active,recheck,stop,4);
+             return;
+         }
+         adBack.interrupt(); // Prefer a real exit over Back.
+@@ -440,7 +448,7 @@
+             return;
+         }
+         if(decision==AdExitRules.Gate.WAIT) {
+-            if(fast) watchFastBadge(active,recheck,stop,3);
++            if(fast || rapid) watchFastBadge(active,recheck,stop,3);
+             else scheduleAdProbe(active,recheck,stop,450,true);
+             return;
+         }
+@@ -467,7 +475,7 @@
+         }
+         final boolean reveal=FastPlayableRules.reveal(ad);
+         if(home) { tastyPlayable=false; showBubble("Opening Level "+HomeScreenRules.level(ad)+"..."); }
+-        else if(SkipNextRules.NEXT.equals(ad.label) || fast) { tastyPlayable=false; showBubble("Skipping advertisement..."); }
++        else if(SkipNextRules.NEXT.equals(ad.label) || fast || rapid) { tastyPlayable=false; showBubble("Skipping advertisement..."); }
+         else if(reveal) {
+             tastyPlayable=PlayableAdFlow.REVEAL.equals(ad.label);
+             showBubble("Revealing playable ad controls...");
+@@ -479,6 +487,7 @@
+             if(!active.getAsBoolean()) return;
+             if(ok) { transitionTries=0; verificationChecks=0; adWaitStarted=0; }
+             if(ok && reveal) watchFastBadge(active,recheck,stop,5);
++            else if(ok && rapid) handler.postDelayed(()->watchFastBadge(active,recheck,stop,4),450);
+             else scheduleAdProbe(active,recheck,stop,ok?1000:1500,true);
+         };
+         boolean sent=home || reveal ? AutoPlaceService.tapOnce(ad.x,ad.y,afterTap):
+--- a/app/src/main/java/com/meowdoku/helper/FastPlayableRules.java
++++ b/app/src/main/java/com/meowdoku/helper/FastPlayableRules.java
+@@ -5,7 +5,7 @@
+ final class FastPlayableRules {
+     static final String SKIP="fast-playable-skip", BUS_SKIP="fast-playable-skip-bus", BUS_REVEAL="playable-reveal-bus";
+     static boolean fast(AdExitRules.Target t) { return t!=null && (SKIP.equals(t.label)||BUS_SKIP.equals(t.label)); }
+-    static boolean reveal(AdExitRules.Target t) { return t!=null && (BUS_REVEAL.equals(t.label)||"playable-reveal".equals(t.label)); }
++    static boolean reveal(AdExitRules.Target t) { return t!=null && (BUS_REVEAL.equals(t.label)||"playable-reveal".equals(t.label)||RapidNextRules.REVEAL.equals(t.label)); }
+     static boolean skip(AdExitRules.Target t) { return fast(t) || (t!=null && "playable-skip".equals(t.label)); }
+     static boolean storeBus(AdExitRules.Target t) { return t!=null && BUS_SKIP.equals(t.label); }
+     private static int white(int p) { return Math.min(p>>16&255,Math.min(p>>8&255,p&255)); }
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/RapidNextRules.java
+@@ -0,0 +1,133 @@
++package com.meowdoku.helper;
++
++import java.util.List;
++
++/** Shared playable-ad wrapper: letterboxed top, bottom info mark and an
++ * exact skip-next badge. No dependency on the advertised game or its CTA. */
++final class RapidNextRules {
++    static final String NEXT="rapid-playable-next",REVEAL="rapid-playable-reveal";
++    static boolean rapid(AdExitRules.Target t) {return t!=null && NEXT.equals(t.label);}
++    private static int lum(int p) {return ((p>>16&255)*77+(p>>8&255)*150+(p&255)*29)>>8;}
++    private static int sample(int[] a,int w,int h,int x,int y) {
++        if(x<0||x>=w||y<0||y>=h) return -1;
++        return lum(a[y*w+x]);
++    }
++    private static int at(int[] a,int w,int h,int x,int y,int r,double dx,double dy) {
++        return sample(a,w,h,x+(int)Math.round(r*dx),y+(int)Math.round(r*dy));
++    }
++    private static boolean valid(int[] a,int w,int h) {return w>=150&&h>w&&a.length==w*h;}
++    private static boolean blackTop(int[] a,int w,int h) {
++        int n=0,black=0;
++        for(int y=(int)(h*.005);y<(int)(h*.037);y+=2)
++            for(int x=(int)(w*.20);x<(int)(w*.80);x+=3) {
++                n++;if(lum(a[y*w+x])<32)black++;
++            }
++        return n>0&&black>=n*.93;
++    }
++    /** The SDK's very small circular info glyph, a dark dot and stem on a
++     * brighter translucent disk. Its position and shape—not color—matter. */
++    static boolean infoMark(int[] a,int w,int h) {
++        if(!valid(a,w,h))return false;
++        int minR=Math.max(5,(int)(w*.015)),maxR=Math.max(minR,(int)Math.ceil(w*.023));
++        for(int r=minR;r<=maxR;r++)
++            for(int y=Math.max(r+1,(int)(h*.978));y<Math.min(h-r,(int)(h*.997));y++)
++                for(int x=Math.max(r,(int)(w*.012));x<Math.min(w-r,(int)(w*.032));x++) {
++                    int l=at(a,w,h,x,y,r,-.52,0),rr=at(a,w,h,x,y,r,.52,0);
++                    int mid=sample(a,w,h,x,y);
++                    int dark=Math.min(l,rr);
++                    if(dark-mid<18)continue;
++                    int side=0;
++                    for(double d:new double[]{-.40,.30,.48}) {
++                        if(at(a,w,h,x,y,r,-.48,d)-at(a,w,h,x,y,r,0,d)>=13)side++;
++                        if(at(a,w,h,x,y,r,.48,d)-at(a,w,h,x,y,r,0,d)>=13)side++;
++                    }
++                    if(side<4)continue;
++                    // The dot/stem end before the circular boundary, with
++                    // diagonal corners outside that boundary.
++                    int top=at(a,w,h,x,y,r,0,-.78),bottom=at(a,w,h,x,y,r,0,.78);
++                    if(top-mid<13||bottom-mid<13)continue;
++                    int rim=0;
++                    for(int dx:new int[]{-1,1}) for(int dy:new int[]{-1,1})
++                        if(at(a,w,h,x,y,r,.48*dx,.48*dy)-
++                           at(a,w,h,x,y,r,.91*dx,.91*dy)>=13)rim++;
++                    if(rim>=3)return true;
++                }
++        return false;
++    }
++    static boolean wrapper(int[] a,int w,int h) {
++        return valid(a,w,h)&&blackTop(a,w,h)&&infoMark(a,w,h);
++    }
++    static boolean nextLabel(List<AdExitRules.Caption> c) {
++        for(AdExitRules.Caption x:c)
++            if(AdExitRules.normalize(x.text).matches("^next[\\s|›>»,;:]*$")) return true;
++        return false;
++    }
++    /** Narrow crop around the text immediately to the right of the glyph.
++     * Avoid collecting unrelated words on the underlying creative. */
++    static int[] labelCrop(int w,int h,float gx,float gy) {
++        if(gx<w*.025||gx>w*.12||gy<h*.04||gy>h*.145)return null;
++        return new int[]{Math.max(0,Math.round(gx+w*.027f)),Math.max(0,Math.round(gy-h*.009f)),
++            Math.min(w,Math.round(gx+w*.112f)),Math.min(h,Math.round(gy+h*.009f))};
++    }
++    static AdExitRules.Target badge(List<AdExitRules.Caption> words,List<AdExitRules.Caption> header,
++            int w,int h,float gx,float gy,boolean wrapper) {
++        if(!wrapper||labelCrop(w,h,gx,gy)==null||!nextLabel(words)||
++            AdExitRules.hasCountdown(header,h))return null;
++        return new AdExitRules.Target(NEXT,gx+w*.065f,gy,w,h,120);
++    }
++    private static boolean light(int p) {
++        int r=p>>16&255,g=p>>8&255,b=p&255;
++        return Math.min(r,Math.min(g,b))>=178&&Math.max(r,Math.max(g,b))-Math.min(r,Math.min(g,b))<57;
++    }
++    // Recognize large, opposing white steering arrows. Full arrowhead +
++    // horizontal shaft with clean background on either side; do not tap
++    // on them. This corroborates an interactive playable without an exit.
++    private static boolean arrow(int[] a,int w,int h,int x,int y,int r,int dir) {
++        int good=0,clean=0;
++        for(double[] p:new double[][]{{-.65,0},{-.35,0},{0,0},{.35,0},{.72,0},
++            {.05,-.40},{.05,.40},{-.35,-.21},{-.35,.21}}) {
++            int xx=x+(int)Math.round(r*p[0]*dir),yy=y+(int)Math.round(r*p[1]);
++            if(light(a[yy*w+xx]))good++;
++        }
++        for(double[] p:new double[][]{{-.62,-.44},{-.62,.44},{.65,-.44},{.65,.44},{1.25,0},{0,-.95},{0,.95}}) {
++            int xx=x+(int)Math.round(r*p[0]*dir),yy=y+(int)Math.round(r*p[1]);
++            if(!light(a[yy*w+xx]))clean++;
++        }
++        return good>=8&&clean>=6;
++    }
++    private static boolean arrows(int[] a,int w,int h) {
++        int r0=Math.max(10,(int)(w*.068)),r1=Math.max(r0,(int)(w*.090));
++        for(int r=r0;r<=r1;r+=Math.max(1,w/300))
++            for(int y=(int)(h*.625);y<(int)(h*.765);y+=2) {
++                boolean left=false;
++                for(int x=(int)(w*.16);x<(int)(w*.27);x+=2)
++                    if(arrow(a,w,h,x,y,r,-1)){left=true;break;}
++                if(!left)continue;
++                for(int x=(int)(w*.73);x<(int)(w*.84);x+=2)
++                    if(arrow(a,w,h,x,y,r,1))return true;
++            }
++        return false;
++    }
++    // One neutral tap away from the arrows and CTA/footer. Require a
++    // mostly uniform patch at that point as additional safety.
++    static boolean playableReveal(int[] a,int w,int h,boolean wrapper) {
++        if(!valid(a,w,h)||!wrapper||!arrows(a,w,h))return false;
++        int min=255,max=0;
++        for(int y=(int)(h*.505);y<(int)(h*.555);y+=3)
++            for(int x=(int)(w*.45);x<(int)(w*.55);x+=3) {
++                int p=lum(a[y*w+x]);min=Math.min(min,p);max=Math.max(max,p);
++            }
++        return max-min<=35;
++    }
++    static AdExitRules.Target reveal(int w,int h,boolean playable,List<AdExitRules.Caption> captions) {
++        if(!playable||AdExitRules.hasCountdown(captions,h))return null;
++        // No reveal on a final card, store request, or explicit exit.
++        for(AdExitRules.Caption c:captions) {
++            String s=AdExitRules.normalize(c.text);
++            if(s.equals("get")||s.equals("install")||s.equals("download now")||
++               s.equals("game over")||s.equals("close")||s.equals("next")||
++               s.equals("google play"))return null;
++        }
++        return new AdExitRules.Target(REVEAL,w*.50f,h*.53f,w,h,30);
++    }
++}
+--- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
++++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+@@ -393,7 +393,7 @@
+                         // full board check before any Back or close gesture.
+                         AdExitDetector.Scan ad=screen==CompletionDetector.NONE && light ?
+                             AdExitDetector.inspect(screenshot):null;
+-                        boolean stillAd=ad!=null && (ad.fastBadge!=null || ad.labeledNext!=null || ad.busPlayable ||
++                        boolean stillAd=ad!=null && (ad.fastBadge!=null || ad.rapidBadge!=null || ad.rapidCountdown || ad.rapidWrapper || ad.labeledNext!=null || ad.busPlayable ||
+                             CompactAdRules.endCardEvidence(ad.captions,ad.width,ad.height,ad.cross,ad.compactEndCard) || AdExitRules.hasEvidence(ad.captions,ad.width,ad.height) ||
+                             SkipNextRules.evidence(ad.captions,ad.width,ad.height,ad.adChoices,ad.videoHeader,ad.videoCTA,ad.next) ||
+                             (ad.homeAllowed && HomeScreenRules.choose(ad.captions,ad.width,ad.height)!=null));
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 52
+-        versionName '0.52'
++        versionCode 53
++        versionName '0.53'
+     }
+ }
+ 
