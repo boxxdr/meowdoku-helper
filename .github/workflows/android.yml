@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper 0.57
+name: Build Meowdoku Helper 0.58
 
 on:
   workflow_dispatch:
@@ -2021,16 +2021,17 @@ jobs:
           java -cp /tmp/meow-v55-tests com.meowdoku.helper.RapidNext53Test
           java -cp /tmp/meow-v55-tests com.meowdoku.helper.Diagnostics54Test
 
-      - name: Circular skip and corner Ad badge regression tests
+      - name: Circular skip, corner Ad badge and persistent report cat tests
         run: |
           set -euo pipefail
           patch --batch --forward --fuzz=0 -p1 < patches/circular-skip-56.patch
           patch --batch --forward --fuzz=0 -p1 < patches/corner-ad-57.patch
-          mkdir -p /tmp/meow-v57-tests
+          patch --batch --forward --fuzz=0 -p1 < patches/report-cat-58.patch
+          mkdir -p /tmp/meow-v58-tests
           root=app/src/main/java/com/meowdoku/helper
-          javac -d /tmp/meow-v57-tests "$root"/{AdExitRules,AdBackRecovery,PlacementRecovery,PlayableAdFlow,StoreExitRules,HomeScreenRules,SkipNextRules,FastPlayableRules,CaptureFrameRules,CompactAdRules,RapidNextRules,StallWatchdog,CircleSkipRules}.java tests/*.java
+          javac -d /tmp/meow-v58-tests "$root"/{AdExitRules,AdBackRecovery,PlacementRecovery,PlayableAdFlow,StoreExitRules,HomeScreenRules,SkipNextRules,FastPlayableRules,CaptureFrameRules,CompactAdRules,RapidNextRules,StallWatchdog,CircleSkipRules,ReportNoticeRules}.java tests/*.java
           for test in tests/*Test.java; do
-            java -cp /tmp/meow-v57-tests com.meowdoku.helper."$(basename "$test" .java)"
+            java -cp /tmp/meow-v58-tests com.meowdoku.helper."$(basename "$test" .java)"
           done
 
       - name: Build APK
