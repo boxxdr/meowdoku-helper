@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper 0.59
+name: Build Meowdoku Helper 0.60
 
 on:
   workflow_dispatch:
@@ -2021,18 +2021,19 @@ jobs:
           java -cp /tmp/meow-v55-tests com.meowdoku.helper.RapidNext53Test
           java -cp /tmp/meow-v55-tests com.meowdoku.helper.Diagnostics54Test
 
-      - name: Circular skip, corner Ad badge, session report and guarded help tests
+      - name: Circular skip, session reports, independent stall countdown and guarded help tests
         run: |
           set -euo pipefail
           patch --batch --forward --fuzz=0 -p1 < patches/circular-skip-56.patch
           patch --batch --forward --fuzz=0 -p1 < patches/corner-ad-57.patch
           patch --batch --forward --fuzz=0 -p1 < patches/report-cat-58.patch
           patch --batch --forward --fuzz=0 -p1 < patches/session-help-59.patch
-          mkdir -p /tmp/meow-v59-tests
+          patch --batch --forward --fuzz=0 -p1 < patches/countdown-watchdog-60.patch
+          mkdir -p /tmp/meow-v60-tests
           root=app/src/main/java/com/meowdoku/helper
-          javac -d /tmp/meow-v59-tests "$root"/{AdExitRules,AdBackRecovery,PlacementRecovery,PlayableAdFlow,StoreExitRules,HomeScreenRules,SkipNextRules,FastPlayableRules,CaptureFrameRules,CompactAdRules,RapidNextRules,StallWatchdog,CircleSkipRules,ReportNoticeRules,HelpRecoveryRules}.java tests/*.java
+          javac -d /tmp/meow-v60-tests "$root"/{AdExitRules,AdBackRecovery,PlacementRecovery,PlayableAdFlow,StoreExitRules,HomeScreenRules,SkipNextRules,FastPlayableRules,CaptureFrameRules,CompactAdRules,RapidNextRules,StallWatchdog,CircleSkipRules,ReportNoticeRules,HelpRecoveryRules}.java tests/*.java
           for test in tests/*Test.java; do
-            java -cp /tmp/meow-v59-tests com.meowdoku.helper."$(basename "$test" .java)"
+            java -cp /tmp/meow-v60-tests com.meowdoku.helper."$(basename "$test" .java)"
           done
 
       - name: Build APK
