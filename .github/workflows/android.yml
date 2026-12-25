@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper - Cat-block Recovery 0.41
+name: Build Meowdoku Helper - Ad Escape Edition 0.42
 
 on:
   workflow_dispatch:
@@ -1806,6 +1806,14 @@ jobs:
           mkdir -p /tmp/meow-recovery-tests
           javac -d /tmp/meow-recovery-tests app/src/main/java/com/meowdoku/helper/PlacementRecovery.java tests/PlacementRecoveryTest.java
           java -cp /tmp/meow-recovery-tests com.meowdoku.helper.PlacementRecoveryTest
+
+      - name: Ad Escape detection and regression tests
+        run: |
+          set -euo pipefail
+          patch --batch --forward --fuzz=0 -p1 < patches/ad-escape.patch
+          mkdir -p /tmp/meow-ad-tests
+          javac -d /tmp/meow-ad-tests app/src/main/java/com/meowdoku/helper/AdExitRules.java tests/AdExitRulesTest.java
+          java -cp /tmp/meow-ad-tests com.meowdoku.helper.AdExitRulesTest
 
       - name: Build APK
         run: |

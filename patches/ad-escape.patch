@@ -1,0 +1,715 @@
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -54,6 +54,54 @@
+         if(!accepted) a.stopRun();
+         return true;
+     }
++    // The tree is read only in Meowdoku, and only for a failed board scan.
++    static AdExitRules.Target adTarget(AdExitDetector.Scan scan) {
++        AutoPlaceService service=active;
++        if(scan==null || service==null || !service.inGame()) return null;
++        AccessibilityNodeInfo root=service.getRootInActiveWindow();
++        if(root==null) return null;
++        try {
++            if(!"com.oakever.meowdoku".contentEquals(root.getPackageName()==null?"":root.getPackageName()))
++                return null;
++            collectAdCaptions(root,scan,new int[]{0},0);
++        } catch(RuntimeException e) {
++            android.util.Log.w("MeowdokuHelper","Ad accessibility inspection failed",e);
++            return null;
++        } finally { root.recycle(); }
++        return AdExitRules.choose(scan.captions,scan.width,scan.height,scan.cross);
++    }
++
++    private static void collectAdCaptions(AccessibilityNodeInfo node,AdExitDetector.Scan scan,int[] count,int depth) {
++        if(++count[0]>350 || depth>24) return;
++        if(node.isVisibleToUser() && node.isEnabled()) {
++            android.graphics.Rect b=new android.graphics.Rect();
++            node.getBoundsInScreen(b);
++            boolean clickable=node.isClickable();
++            if(!clickable) {
++                AccessibilityNodeInfo parent=node.getParent();
++                if(parent!=null) {
++                    try {
++                        android.graphics.Rect pb=new android.graphics.Rect();
++                        parent.getBoundsInScreen(pb);
++                        clickable=parent.isClickable() && parent.isEnabled() &&
++                            pb.width()<scan.width*.48 && pb.height()<scan.height*.12;
++                    } finally { parent.recycle(); }
++                }
++            }
++            for(CharSequence label:new CharSequence[]{node.getText(),node.getContentDescription()}) {
++                if(label!=null && label.length()>0 && label.length()<200)
++                    scan.captions.add(new AdExitRules.Caption(label.toString(),b.left,b.top,b.right,b.bottom,true,clickable));
++            }
++        }
++        for(int i=0;i<node.getChildCount() && count[0]<350;i++) {
++            AccessibilityNodeInfo child=node.getChild(i);
++            if(child!=null) {
++                try { collectAdCaptions(child,scan,count,depth+1); }
++                finally { child.recycle(); }
++            }
++        }
++    }
++
+     private boolean inGame() {
+         AccessibilityNodeInfo node=getRootInActiveWindow();
+         if(node==null) return false;
+--- a/app/src/main/java/com/meowdoku/helper/CapturePermissionActivity.java
++++ b/app/src/main/java/com/meowdoku/helper/CapturePermissionActivity.java
+@@ -26,6 +26,7 @@
+         if (result == RESULT_OK && data != null) {
+             Intent service = new Intent(this, ScreenCaptureService.class);
+             service.putExtra("prepareOnly", getIntent().getBooleanExtra("prepareOnly", false));
++            service.putExtra("adEscape", getIntent().getBooleanExtra("adEscape", false));
+             service.putExtra("resultCode", result);
+             service.putExtra("captureData", data);
+ 
+--- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
++++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+@@ -32,9 +32,12 @@
+     private boolean awaitingFrame = false;
+     private long solveStarted;
+     private int retryCount;
+-    private boolean continuousBoard;
+-    private java.util.function.Consumer<Integer> transitionCallback;
+-    private java.util.function.BiConsumer<Integer, BoardAnalyzer.Result> verificationCallback;
++    private boolean continuousBoard, adEscape;
++    interface ScreenCheck {
++        void accept(int screen, BoardAnalyzer.Result board, AdExitRules.Target ad);
++    }
++    private ScreenCheck transitionCallback;
++    private ScreenCheck verificationCallback;
+     private BoardAnalyzer.Result verificationBoard;
+ 
+     public static boolean verificationInFlight() {
+@@ -42,7 +45,7 @@
+     }
+ 
+     public static boolean requestVerification(BoardAnalyzer.Result previous,
+-            java.util.function.BiConsumer<Integer, BoardAnalyzer.Result> cb) {
++            ScreenCheck cb) {
+         ScreenCaptureService a=active;
+         if(a==null || a.finished || a.busy || a.reader==null || !AutoPlaceService.gameVisible()) return false;
+         a.verificationBoard=previous;
+@@ -52,21 +55,21 @@
+         return true;
+     }
+ 
+-    private void deliverVerification(int screen, BoardAnalyzer.Result board) {
++    private void deliverVerification(int screen, BoardAnalyzer.Result board, AdExitDetector.Scan ad) {
+         if (finished) return;
+-        java.util.function.BiConsumer<Integer, BoardAnalyzer.Result> cb=verificationCallback;
++        ScreenCheck cb=verificationCallback;
+         verificationCallback=null; verificationBoard=null; awaitingFrame=false; busy=false;
+-        if(cb!=null) cb.accept(screen,board);
++        if(cb!=null) cb.accept(screen,board,AutoPlaceService.adTarget(ad));
+     }
+ 
+     public static boolean requestNextBoard() {
+         ScreenCaptureService a=active;
+         if(a==null || a.finished || a.busy || !AutoPlaceService.gameVisible()) return false;
+-        a.continuousBoard=true;
++        a.continuousBoard=true; a.adEscape=true;
+         a.scan();
+         return true;
+     }
+-    public static boolean requestTransition(java.util.function.Consumer<Integer> cb) {
++    public static boolean requestTransition(ScreenCheck cb) {
+         ScreenCaptureService a=active;
+         if(a==null || a.finished || a.busy || !AutoPlaceService.gameVisible()) return false;
+         a.transitionCallback=cb;
+@@ -75,10 +78,10 @@
+         a.handler.postDelayed(a::readImage,150);
+         return true;
+     }
+-    private void deliverTransition(int screen) {
+-        java.util.function.Consumer<Integer> cb=transitionCallback;
++    private void deliverTransition(int screen,BoardAnalyzer.Result board,AdExitDetector.Scan ad) {
++        ScreenCheck cb=transitionCallback;
+         transitionCallback=null; awaitingFrame=false; busy=false;
+-        if(cb!=null) cb.accept(screen);
++        if(cb!=null) cb.accept(screen,board,AutoPlaceService.adTarget(ad));
+     }
+     private static ScreenCaptureService active;
+     private boolean prepareOnly;
+@@ -86,9 +89,10 @@
+     public static int captureState() {
+         return active == null || active.finished ? 0 : active.frameVerified ? 2 : 1;
+     }
+-    public static boolean requestScan() {
++    public static boolean requestScan(boolean adEscape) {
+         ScreenCaptureService service = active;
+-        if (service == null || service.finished) return false;
++        if (service == null || service.finished || service.busy) return false;
++        service.adEscape=adEscape;
+         service.scan();
+         return true;
+     }
+@@ -138,6 +142,7 @@
+         }
+ 
+         prepareOnly = intent.getBooleanExtra("prepareOnly", false);
++        adEscape=intent.getBooleanExtra("adEscape",false);
+         int result = intent.getIntExtra("resultCode", 0);
+         Intent data;
+ 
+@@ -254,10 +259,12 @@
+                         int screen=CompletionDetector.detect(screenshot);
+                         BoardAnalyzer.Result board=screen==CompletionDetector.NONE &&
+                             !CompletionDetector.dim(screenshot) ? BoardAnalyzer.recheck(screenshot, previous) : null;
+-                        handler.post(() -> deliverVerification(screen,board));
++                        AdExitDetector.Scan ad=screen==CompletionDetector.NONE && board==null ?
++                            AdExitDetector.inspect(screenshot):null;
++                        handler.post(() -> deliverVerification(screen,board,ad));
+                     } catch (Throwable e) {
+                         android.util.Log.e("MeowdokuHelper", "Placement verification failed", e);
+-                        handler.post(() -> deliverVerification(CompletionDetector.NONE,null));
++                        handler.post(() -> deliverVerification(CompletionDetector.NONE,null,null));
+                     } finally {
+                         screenshot.recycle();
+                     }
+@@ -265,9 +272,20 @@
+                 return;
+             }
+             if (transitionCallback != null) {
+-                int screen=CompletionDetector.detect(screenshot);
+-                screenshot.recycle();
+-                deliverTransition(screen);
++                image.close(); image=null; awaitingFrame=false;
++                new Thread(() -> {
++                    try {
++                        int screen=CompletionDetector.detect(screenshot);
++                        BoardAnalyzer.Result board=screen==CompletionDetector.NONE &&
++                            !CompletionDetector.dim(screenshot) ? BoardAnalyzer.analyze(screenshot):null;
++                        AdExitDetector.Scan ad=screen==CompletionDetector.NONE && board==null ?
++                            AdExitDetector.inspect(screenshot):null;
++                        handler.post(() -> deliverTransition(screen,board,ad));
++                    } catch(Throwable e) {
++                        android.util.Log.w("MeowdokuHelper","Transition scan failed",e);
++                        handler.post(() -> deliverTransition(CompletionDetector.NONE,null,null));
++                    } finally { screenshot.recycle(); }
++                },"MeowTransition").start();
+                 return;
+             }
+             if(continuousBoard) {
+@@ -279,6 +297,7 @@
+                 }
+             }
+             final boolean requireNewBoard=continuousBoard;
++            final boolean lookForAd=adEscape;
+ 
+             awaitingFrame = false;
+             if (retryCount == 0) solveStarted = android.os.SystemClock.elapsedRealtime();
+@@ -292,8 +311,11 @@
+                          CompletionDetector.detect(screenshot)!=CompletionDetector.NONE) ? null :
+                         BoardAnalyzer.analyze(screenshot, message -> handler.post(() -> { if (!finished && busy) progress(message); }));
+                     if (result == null || result.solution == null) {
++                        AdExitDetector.Scan ad=lookForAd ? AdExitDetector.inspect(screenshot):null;
+                         handler.post(() -> {
+                             if (finished || !busy) return;
++                            AdExitRules.Target target=AutoPlaceService.adTarget(ad);
++                            if(target!=null) { reportAd(target); return; }
+                             if (retryCount >= (continuousBoard ? 9 : 2)) {
+                                 report(continuousBoard ? "Puzzle not detected after 10 attempts." : "Puzzle not detected after 3 attempts. Please try again.");
+                                 return;
+@@ -326,9 +348,20 @@
+         }
+     }
+ 
++    private void reportAd(AdExitRules.Target target) {
++        if(finished) return;
++        continuousBoard=false; awaitingFrame=false; busy=false;
++        Intent status=new Intent("com.meowdoku.helper.CAPTURE_STATUS");
++        status.setPackage(getPackageName());
++        status.putExtra("message","Ad exit detected");
++        status.putExtra("adLabel",target.label);
++        status.putExtra("adX",target.x); status.putExtra("adY",target.y);
++        status.putExtra("adWidth",target.width); status.putExtra("adHeight",target.height);
++        sendBroadcast(status);
++    }
+     private void report(String message) {
+-        if (verificationCallback != null) { deliverVerification(CompletionDetector.NONE,null); return; }
+-        if (transitionCallback != null) { deliverTransition(CompletionDetector.NONE); return; }
++        if (verificationCallback != null) { deliverVerification(CompletionDetector.NONE,null,null); return; }
++        if (transitionCallback != null) { deliverTransition(CompletionDetector.NONE,null,null); return; }
+         continuousBoard=false;
+         if (finished) return;
+         awaitingFrame = false;
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -38,10 +38,33 @@
+ 
+             if ("com.meowdoku.helper.SCAN_PROGRESS".equals(action)) {
+         if(discardScan || verifyingPlacement) return;
+-    showBubble(intent.getStringExtra("message"));
++    String progressMessage=intent.getStringExtra("message");
++    if("Waiting for board to settle...".equals(progressMessage)) adGate.forgetPending();
++    showBubble(progressMessage);
+ } else if ("com.meowdoku.helper.CAPTURE_STATUS".equals(action)) {
+         if(discardScan) { discardScan=false; scanInProgress=false; return; }
+         String captureMessage=intent.getStringExtra("message");
++        if("Ad exit detected".equals(captureMessage)) {
++            scanInProgress=false;
++            if(!autoPlace || (!continuousRunning && !autoArmed)) return;
++            AdExitRules.Target ad=new AdExitRules.Target(intent.getStringExtra("adLabel"),
++                intent.getFloatExtra("adX",-1),intent.getFloatExtra("adY",-1),
++                intent.getIntExtra("adWidth",0),intent.getIntExtra("adHeight",0),0);
++            if(continuousRunning) {
++                final int token=continuousToken;
++                handleAd(ad,()->continuousRunning && token==continuousToken,
++                    ()->scanNext(token),()->stopContinuous("Ad close could not be verified"));
++            } else {
++                singleAdRecovery=true;
++                final int token=singleAdToken;
++                handleAd(ad,()->singleAdRecovery && token==singleAdToken,
++                    ()->resumeSingleAd(token),()->stopSingleAd("Ad close could not be verified"));
++            }
++            return;
++        }
++        if(singleAdRecovery) {
++            singleAdRecovery=false; singleAdToken++;
++        }
+         if(verifyingPlacement) {
+             // The original scan's summary is not a placement confirmation.
+             if(captureMessage!=null && captureMessage.startsWith("Solved ")) {
+@@ -51,6 +74,7 @@
+         }
+         if(continuousRunning && captureMessage!=null && captureMessage.startsWith("Continuous navigation:")) {
+             scanInProgress=false; autoArmed=false;
++            adGate.reset();
+             int popup=Integer.parseInt(captureMessage.substring("Continuous navigation:".length()));
+             navigateInterstitial(continuousToken,popup);
+             return;
+@@ -95,6 +119,8 @@
+                     board.fixedColumns=intent.getIntArrayExtra("fixedColumns");
+                     board.leftFraction=left; board.topFraction=top; board.sideFraction=side;
+                     board.screenWidth=screenWidth; board.screenHeight=screenHeight;
++                    singleAdRecovery=false; singleAdToken++;
++                    adGate.reset();
+                     showSolution(board);
+                 }
+             } else if ("com.meowdoku.helper.HIDE_SOLUTION".equals(action)) {
+@@ -151,6 +177,7 @@
+             final Runnable hold = () -> {
+                 held = true;
+                 if(verifyingPlacement) stopVerification("Automatic placement stopped");
++                else if(singleAdRecovery) stopSingleAd("Automatic placement stopped");
+                 else stopContinuous("Continuous mode stopped");
+                 showExitMenu();
+             };
+@@ -193,6 +220,7 @@
+ 
+                         if (dx < 25 && dy < 25) {
+                             if (verifyingPlacement) { stopVerification("Automatic placement stopped"); return true; }
++                            if (singleAdRecovery) { stopSingleAd("Automatic placement stopped"); return true; }
+                             if (continuousRunning) { stopContinuous("Continuous mode stopped"); return true; }
+         if (discardScan || ScreenCaptureService.verificationInFlight()) return true;
+         if (AutoPlaceService.busy()) { AutoPlaceService.cancel(); return true; }
+@@ -202,6 +230,7 @@
+                                 showBubble("Solution hidden. Tap again for the next puzzle.");
+                             } else if (!scanInProgress) {
+                                 scanInProgress = true;
++                                adGate.reset();
+                                 autoArmed=autoPlace && AutoPlaceService.available();
+         continuousRunning=autoArmed && getSharedPreferences("detective",0).getBoolean("advance",false);
+         persistentRunning=continuousRunning && getSharedPreferences("detective",0).getBoolean("persistent",false);
+@@ -212,7 +241,8 @@
+                                     CatOverlayService.this,
+                                     CapturePermissionActivity.class);
+                                 capture.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+-                                if (!(continuousRunning ? ScreenCaptureService.requestNextBoard() : ScreenCaptureService.requestScan())) startActivity(capture);
++                                capture.putExtra("adEscape",autoArmed);
++                                if (!(continuousRunning ? ScreenCaptureService.requestNextBoard() : ScreenCaptureService.requestScan(autoArmed))) startActivity(capture);
+                             }
+                         }
+                         return true;
+@@ -226,14 +256,68 @@
+ 
+     private boolean autoPlace = true;
+     private boolean autoArmed;
++    private final AdExitRules.Gate adGate=new AdExitRules.Gate();
++    private boolean singleAdRecovery;
++    private int singleAdToken;
++
++    private void stopSingleAd(String reason) {
++        singleAdRecovery=false; singleAdToken++;
++        if(scanInProgress) discardScan=true;
++        autoArmed=false; scanInProgress=false; adGate.reset();
++        AutoPlaceService.cancel();
++        setCatState(R.drawable.cat_ready);
++        showBubble(reason);
++    }
++
++    private void resumeSingleAd(int token) {
++        if(!singleAdRecovery || token!=singleAdToken) return;
++        autoArmed=true;
++        if(!AutoPlaceService.gameVisible() || !ScreenCaptureService.requestScan(true)) {
++            stopSingleAd("Game or capture unavailable"); return;
++        }
++        scanInProgress=true;
++    }
++
++    private void handleAd(AdExitRules.Target ad,java.util.function.BooleanSupplier active,
++            Runnable recheck,Runnable stop) {
++        if(!active.getAsBoolean()) return;
++        if(bubble!=null) bubble.setVisibility(View.INVISIBLE);
++        setCatState(R.drawable.cat_scanning);
++        int decision=adGate.observe(ad);
++        if(decision==AdExitRules.Gate.BLOCKED) {
++            if(persistentRunning) handler.postDelayed(()->{if(active.getAsBoolean()) recheck.run();},3500);
++            else stop.run();
++            return;
++        }
++        if(decision==AdExitRules.Gate.WAIT) {
++            handler.postDelayed(()->{if(active.getAsBoolean()) recheck.run();},450);
++            return;
++        }
++        android.util.DisplayMetrics dm=new android.util.DisplayMetrics();
++        manager.getDefaultDisplay().getRealMetrics(dm);
++        int[] location=new int[2]; cat.getLocationOnScreen(location);
++        if(ad.x<0 || ad.y<0 || ad.x>=dm.widthPixels || ad.y>=dm.heightPixels ||
++            ad.width!=dm.widthPixels || ad.height!=dm.heightPixels ||
++            (ad.x>=location[0] && ad.x<location[0]+cat.getWidth() &&
++             ad.y>=location[1] && ad.y<location[1]+cat.getHeight())) {
++            stop.run(); return;
++        }
++        // No Back key, install, store navigation or blind corner taps.
++        if(!AutoPlaceService.tapOnce(ad.x,ad.y,ok->{
++            if(!active.getAsBoolean()) return;
++            if(ok) { transitionTries=0; verificationChecks=0; }
++            handler.postDelayed(()->{if(active.getAsBoolean()) recheck.run();},ok?1000:1500);
++        })) handler.postDelayed(()->{if(active.getAsBoolean()) recheck.run();},1500);
++    }
+     private boolean verifyingPlacement, retryBackoff;
+     private int verificationToken, verificationChecks;
++    private int[] completedRegions;
+     private BoardAnalyzer.Result verificationBoard, changedBoard;
+     private PlacementRecovery recovery;
+     private String placementSummary;
+ 
+     private void invalidateVerification() {
+-        verifyingPlacement=false; retryBackoff=false; verificationToken++;
++        verifyingPlacement=false; retryBackoff=false; verificationToken++; adGate.reset();
+         verificationBoard=null; recovery=null; changedBoard=null; placementSummary=null;
+     }
+ 
+@@ -282,8 +366,15 @@
+             else stopVerification("Game not in foreground");
+             return;
+         }
+-        if(!ScreenCaptureService.requestVerification(verificationBoard,(screen,board)->{
++        if(!ScreenCaptureService.requestVerification(verificationBoard,(screen,board,ad)->{
+             if(!verifyingPlacement || token!=verificationToken) return;
++            if(ad!=null) {
++                handleAd(ad,()->verifyingPlacement && token==verificationToken,
++                    ()->scheduleVerification(token,0),()->stopVerification("Ad close could not be verified"));
++                return;
++            }
++            adGate.forgetPending();
++            if(board!=null || screen!=CompletionDetector.NONE) adGate.reset();
+             if(screen==CompletionDetector.LEVEL || screen==CompletionDetector.LEADERBOARD) {
+                 verifiedComplete();
+                 return;
+@@ -342,6 +433,7 @@
+ 
+     private void verifiedComplete() {
+         int size=recovery.size;
++        completedRegions=recovery.regions.clone();
+         String summary=placementSummary;
+         invalidateVerification();
+         scanInProgress=false; autoArmed=false;
+@@ -413,8 +505,15 @@
+             handler.postDelayed(()->recoverScreen(token),3000);
+             return;
+         }
+-        if(!ScreenCaptureService.requestTransition(screen->{
++        if(!ScreenCaptureService.requestTransition((screen,board,ad)->{
+             if(!continuousRunning || token!=continuousToken) return;
++            if(ad!=null) {
++                handleAd(ad,()->continuousRunning && token==continuousToken,
++                    ()->recoverScreen(token),()->stopContinuous("Ad close could not be verified"));
++                return;
++            }
++            adGate.forgetPending();
++            if(board!=null || screen!=CompletionDetector.NONE) adGate.reset();
+             if(screen!=CompletionDetector.NONE) {
+                 navigationTaps=0;
+                 navigateInterstitial(token,screen);
+@@ -489,8 +588,21 @@
+         if(!continuousRunning || token!=continuousToken) return;
+         if(!AutoPlaceService.gameVisible()) { recoverContinuous("Game not in foreground"); return; }
+         if(++transitionTries>10) { recoverContinuous("Completion screen not recognized"); return; }
+-        if(!ScreenCaptureService.requestTransition(screen->{
++        if(!ScreenCaptureService.requestTransition((screen,board,ad)->{
+             if(!continuousRunning || token!=continuousToken) return;
++            if(ad!=null) {
++                handleAd(ad,()->continuousRunning && token==continuousToken,
++                    ()->checkCompletion(token),()->stopContinuous("Ad close could not be verified"));
++                return;
++            }
++            boolean afterAd=adGate.hasTapped();
++            adGate.forgetPending();
++            if(board!=null || screen!=CompletionDetector.NONE) adGate.reset();
++            if(afterAd && board!=null && !java.util.Arrays.equals(board.regions,completedRegions)) {
++                for(int col:board.solution) if(col>=0) {
++                    phase=0; handler.postDelayed(()->scanNext(token),350); return;
++                }
++            }
+             if(screen==CompletionDetector.RATING || screen==CompletionDetector.COLLECT || screen==CompletionDetector.MILESTONE) {
+                 navigateInterstitial(token,screen);
+                 return;
+@@ -573,6 +685,7 @@
+         auto.setOnCheckedChangeListener((button, enabled) -> {
+             autoPlace=enabled;
+             if (!enabled) {
++                if(singleAdRecovery) stopSingleAd("Automatic placement disabled");
+                 if(verifyingPlacement) stopVerification("Automatic placement disabled");
+                 else stopContinuous("Automatic placement disabled");
+                 autoArmed=false; AutoPlaceService.cancel();
+@@ -778,6 +891,7 @@
+     @Override
+     public void onDestroy() {
+         continuousRunning=false; continuousToken++;
++        singleAdRecovery=false; singleAdToken++;
+         invalidateVerification();
+         autoArmed=false;
+         autoArmed=false; AutoPlaceService.cancel();
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+@@ -0,0 +1,143 @@
++package com.meowdoku.helper;
++
++import java.util.List;
++import java.util.Locale;
++
++/** Pure, conservative rules for identifying ad exit controls. */
++final class AdExitRules {
++    static final class Caption {
++        final String text;
++        final int left,top,right,bottom;
++        final boolean accessible,clickable;
++        Caption(String text,int left,int top,int right,int bottom,boolean accessible,boolean clickable) {
++            this.text=text; this.left=left; this.top=top; this.right=right; this.bottom=bottom;
++            this.accessible=accessible; this.clickable=clickable;
++        }
++    }
++    static final class Target {
++        final String label;
++        final float x,y;
++        final int width,height;
++        final int priority;
++        Target(String label,float x,float y,int width,int height,int priority) {
++            this.label=label; this.x=x; this.y=y; this.width=width; this.height=height; this.priority=priority;
++        }
++        boolean same(Target other) {
++            return other!=null && label.equals(other.label) && width==other.width && height==other.height &&
++                Math.abs(x-other.x)<=width*.035f && Math.abs(y-other.y)<=height*.025f;
++        }
++    }
++    static String normalize(String s) {
++        if(s==null) return "";
++        return s.toLowerCase(Locale.ROOT).trim().replaceAll("[\\s\\p{Zs}]+"," ").replaceAll("[.!]+$","");
++    }
++    static boolean explicit(String s) {
++        return s.equals("close ad") || s.equals("close advertisement") || s.equals("dismiss ad") ||
++            s.equals("skip ad") || s.equals("skip advertisement");
++    }
++    static boolean evidence(String text) {
++        String s=normalize(text);
++        return s.contains("google play") || s.contains("app store") || s.equals("install") ||
++            s.equals("install now") || s.equals("get app") || s.equals("download now") ||
++            s.equals("sponsored") || s.equals("advertisement") || s.equals("ad choices") ||
++            s.equals("adchoices") || explicit(s);
++    }
++    static boolean label(String s) {
++        return explicit(s) || s.equals("close") || s.equals("skip") || s.equals("dismiss") ||
++            s.equals("no thanks") || s.equals("no, thanks") || s.equals("not now") ||
++            s.equals("x") || s.equals("×") || s.equals("✕") || s.equals("✖");
++    }
++    static boolean crossLabel(String s) {
++        return s.equals("x") || s.equals("×") || s.equals("✕") || s.equals("✖");
++    }
++    static Target choose(List<Caption> captions,int w,int h,Target cross) {
++        if(w<=0 || h<=w) return null;
++        boolean ad=false;
++        for(Caption c:captions) if(evidence(c.text)) ad=true;
++        Target best=null;
++        for(Caption c:captions) {
++            String s=normalize(c.text);
++            if(!label(s) || (!ad && !explicit(s)) || (c.accessible && !c.clickable)) continue;
++            int cw=c.right-c.left,ch=c.bottom-c.top;
++            if(cw<=0 || ch<=0 || cw>w*.48 || ch>h*.12 || c.left<0 || c.top<0 ||
++                c.right>w || c.bottom>h) continue;
++            float x=(c.left+c.right)*.5f,y=(c.top+c.bottom)*.5f;
++            boolean corner=(x<w*.30f || x>w*.70f) && y>=h*.025f && y<=h*.23f;
++            boolean lower=y>=h*.75f && y<=h*.94f;
++            boolean softDismiss=s.equals("no thanks") || s.equals("no, thanks") || s.equals("not now");
++            if(!corner && !(lower && !crossLabel(s) && (softDismiss || explicit(s) || s.equals("dismiss") ||
++                s.equals("close") || s.equals("skip")))) continue;
++            if(crossLabel(s) && !corner) continue;
++            int p=c.accessible?100:60;
++            if(explicit(s)) p+=15;
++            if(crossLabel(s)) p-=15;
++            // Canonicalize the two recognized forms of an X.
++            if(crossLabel(s)) s="x";
++            Target t=new Target(s,x,y,w,h,p);
++            if(best==null || p>best.priority) best=t;
++        }
++        return best!=null?best:(ad?cross:null);
++    }
++
++    /** Locate a small, isolated, high-contrast diagonal cross in a top corner.
++     * This is only a candidate; choose() still requires separate ad evidence.
++     * The supplied luminance raster is downsampled to a modest fixed width. */
++    static Target findCross(int[] lum,int w,int h,int fullW,int fullH) {
++        if(w<100 || h<=w || lum.length!=w*h) return null;
++        Target best=null; double bestScore=0;
++        int minR=Math.max(3,w/110), maxR=Math.max(minR,w/43);
++        for(int r=minR;r<=maxR;r++) {
++            int startY=Math.max(r+1,(int)(h*.032)), endY=Math.min(h-r-1,(int)(h*.205));
++            for(int y=startY;y<endY;y++) for(int x=r+1;x<w-r-1;x++) {
++                if(x>w*.20 && x<w*.80) continue;
++                // The horizontal/vertical arms must be background, not a plus.
++                int bg1=lum[y*w+x-r],bg2=lum[y*w+x+r],bg3=lum[(y-r)*w+x],bg4=lum[(y+r)*w+x];
++                int lo=Math.min(Math.min(bg1,bg2),Math.min(bg3,bg4)),hi=Math.max(Math.max(bg1,bg2),Math.max(bg3,bg4));
++                if(hi-lo>42) continue;
++                double bg=(bg1+bg2+bg3+bg4)/4.0;
++                int center=lum[y*w+x]; double sign=center>bg?1:-1;
++                if(Math.abs(center-bg)<65) continue;
++                int good=0; double ink=0;
++                for(int sx:new int[]{-1,1}) for(int sy:new int[]{-1,1}) {
++                    for(double f:new double[]{.36,.62,.85}) {
++                        int d=Math.max(1,(int)Math.round(r*f));
++                        double contrast=sign*(lum[(y+sy*d)*w+x+sx*d]-bg);
++                        if(contrast>45) good++;
++                        ink+=Math.max(0,contrast);
++                    }
++                }
++                if(good<11) continue;
++                int d=Math.max(2,(int)(r*.67));
++                double axes=(Math.abs(lum[y*w+x-d]-bg)+Math.abs(lum[y*w+x+d]-bg)+
++                    Math.abs(lum[(y-d)*w+x]-bg)+Math.abs(lum[(y+d)*w+x]-bg))/4;
++                if(axes>35) continue;
++                double score=ink/12-axes;
++                if(score>bestScore) {
++                    bestScore=score;
++                    best=new Target("x",x*fullW/(float)w,y*fullH/(float)h,fullW,fullH,20);
++                }
++            }
++        }
++        return best;
++    }
++
++    /** Two independent captures of the same label/location before each tap.
++     * Limit repeated taps on unchanged buttons and total taps per ad sequence. */
++    static final class Gate {
++        static final int WAIT=0,TAP=1,BLOCKED=2;
++        private Target pending,last;
++        private int total,repeats;
++        int observe(Target target) {
++            if(target==null) { pending=null; return WAIT; }
++            if((last!=null && last.same(target) && repeats>=2) || total>=8) return BLOCKED;
++            if(pending==null || !pending.same(target)) { pending=target; return WAIT; }
++            pending=null;
++            repeats=last!=null && last.same(target)?repeats+1:1;
++            last=target; total++;
++            return TAP;
++        }
++        boolean hasTapped() { return total>0; }
++        void reset() { pending=null; last=null; total=0; repeats=0; }
++        void forgetPending() { pending=null; }
++    }
++}
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+@@ -0,0 +1,73 @@
++package com.meowdoku.helper;
++
++import android.graphics.Bitmap;
++import android.graphics.Rect;
++import android.util.Log;
++import com.google.android.gms.tasks.Tasks;
++import com.google.android.gms.tasks.Task;
++import com.google.mlkit.vision.common.InputImage;
++import com.google.mlkit.vision.text.Text;
++import com.google.mlkit.vision.text.TextRecognition;
++import com.google.mlkit.vision.text.TextRecognizer;
++import com.google.mlkit.vision.text.latin.TextRecognizerOptions;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.concurrent.TimeUnit;
++
++/** Runs only when there is no valid puzzle or known completion screen. */
++final class AdExitDetector {
++    static final class Scan {
++        final int width,height;
++        final List<AdExitRules.Caption> captions=new ArrayList<>();
++        AdExitRules.Target cross;
++        Scan(int w,int h) { width=w; height=h; }
++    }
++    private static void read(TextRecognizer recognizer,Bitmap bitmap,Scan scan) throws Exception {
++        // Keep an independent bitmap alive until the asynchronous on-device OCR
++        // completes, even if the caller timed out and released its screenshot.
++        Bitmap input=bitmap.copy(Bitmap.Config.ARGB_8888,false);
++        if(input==null) return;
++        Task<Text> task;
++        try { task=recognizer.process(InputImage.fromBitmap(input,0)); }
++        catch(RuntimeException e) { input.recycle(); throw e; }
++        task.addOnCompleteListener(Runnable::run,t->input.recycle());
++        Text result=Tasks.await(task,5,TimeUnit.SECONDS);
++        for(Text.TextBlock block:result.getTextBlocks()) {
++            for(Text.Line line:block.getLines()) {
++                Rect b=line.getBoundingBox();
++                if(b!=null) scan.captions.add(new AdExitRules.Caption(line.getText(),b.left,b.top,b.right,b.bottom,false,false));
++            }
++        }
++    }
++    static Scan inspect(Bitmap bitmap) {
++        Scan scan=new Scan(bitmap.getWidth(),bitmap.getHeight());
++        if(scan.height<=scan.width) return scan;
++        TextRecognizer recognizer=null;
++        try {
++            recognizer=TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
++            read(recognizer,bitmap,scan);
++            if(AdExitRules.choose(scan.captions,scan.width,scan.height,null)==null) {
++                // Small corner text is easier to recognize in the cropped header.
++                Bitmap header=Bitmap.createBitmap(bitmap,0,0,scan.width,Math.max(1,(int)(scan.height*.24)));
++                try { read(recognizer,header,scan); }
++                finally { if(header!=bitmap) header.recycle(); }
++            }
++        } catch(Exception e) {
++            Log.w("MeowdokuHelper","Ad text recognition unavailable",e);
++        } finally { if(recognizer!=null) recognizer.close(); }
++        if(AdExitRules.choose(scan.captions,scan.width,scan.height,null)==null) {
++            int w=Math.min(480,scan.width),h=Math.round(scan.height*w/(float)scan.width);
++            Bitmap small=Bitmap.createScaledBitmap(bitmap,w,h,true);
++            try {
++                int[] pixels=new int[w*h];
++                small.getPixels(pixels,0,w,0,0,w,h);
++                for(int i=0;i<pixels.length;i++) {
++                    int p=pixels[i];
++                    pixels[i]=((p>>16&255)*77+(p>>8&255)*150+(p&255)*29)>>8;
++                }
++                scan.cross=AdExitRules.findCross(pixels,w,h,scan.width,scan.height);
++            } finally { if(small!=bitmap) small.recycle(); }
++        }
++        return scan;
++    }
++}
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,7 +10,11 @@
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 41
+-        versionName '0.41'
++        versionCode 42
++        versionName '0.42'
+     }
+ }
++
++dependencies {
++    implementation 'com.google.mlkit:text-recognition:16.0.1'
++}
