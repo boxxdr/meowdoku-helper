@@ -1,0 +1,240 @@
+--- a/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+@@ -20,7 +20,7 @@
+         final int width,height;
+         final List<AdExitRules.Caption> captions=new ArrayList<>();
+         AdExitRules.Target cross,next,fastBadge;
+-        boolean adChoices,homeAllowed,busPlayable,visualInspected;
++        boolean adChoices,homeAllowed,busPlayable,visualInspected,videoHeader,videoCTA;
+         Scan(int w,int h) { width=w; height=h; }
+     }
+     private static void read(TextRecognizer recognizer,Bitmap bitmap,Scan scan) throws Exception {
+@@ -150,7 +150,9 @@
+                     inspectVisual(bitmap,scan);
+                     // Only spend an extra OCR pass on the footer when there
+                     // is independent visual ad evidence but text is missing.
+-                    if(scan.adChoices && !SkipNextRules.evidence(scan.captions,scan.width,scan.height,true)) {
++                    if((scan.adChoices || (scan.videoHeader && scan.next!=null)) &&
++                        !SkipNextRules.evidence(scan.captions,scan.width,scan.height,scan.adChoices,
++                            scan.videoHeader,scan.videoCTA,scan.next)) {
+                         int top=(int)(scan.height*.76);
+                         Bitmap footer=Bitmap.createBitmap(bitmap,0,top,scan.width,scan.height-top);
+                         try { read(recognizer,footer,scan,0,top); }
+@@ -174,6 +176,8 @@
+             small.getPixels(pixels,0,w,0,0,w,h);
+             scan.adChoices=SkipNextRules.adChoices(pixels,w,h);
+             scan.busPlayable=FastPlayableRules.busBoard(pixels,w,h);
++            scan.videoHeader=SkipNextRules.videoHeader(pixels,w,h);
++            scan.videoCTA=scan.videoHeader && SkipNextRules.videoCTA(pixels,w,h);
+             for(int i=0;i<pixels.length;i++) {
+                 int p=pixels[i];
+                 pixels[i]=((p>>16&255)*77+(p>>8&255)*150+(p&255)*29)>>8;
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -271,13 +271,15 @@
+             return AdExitRules.Detection.NONE;
+         } finally { root.recycle(); }
+         boolean adEvidence=AdExitRules.hasEvidence(scan.captions,scan.width,scan.height);
+-        boolean nextEvidence=SkipNextRules.evidence(scan.captions,scan.width,scan.height,scan.adChoices);
++        boolean nextEvidence=SkipNextRules.evidence(scan.captions,scan.width,scan.height,scan.adChoices,
++            scan.videoHeader,scan.videoCTA,scan.next);
+         if(scan.homeAllowed && !adEvidence && !nextEvidence && !scan.adChoices) {
+             AdExitRules.Target home=HomeScreenRules.choose(scan.captions,scan.width,scan.height);
+             if(home!=null) return new AdExitRules.Detection(false,home,false,false);
+         }
+         AdExitRules.Target target=AdExitRules.choose(scan.captions,scan.width,scan.height,scan.cross);
+-        AdExitRules.Target next=SkipNextRules.choose(scan.captions,scan.width,scan.height,scan.adChoices,scan.next);
++        AdExitRules.Target next=SkipNextRules.choose(scan.captions,scan.width,scan.height,scan.adChoices,scan.next,
++            scan.videoHeader,scan.videoCTA);
+         // A commercial footer with a verified X is a closeable end card,
+         // not a reason to choose a lower-confidence next glyph in artwork.
+         AdExitRules.Target footerCross=SkipNextRules.footerCross(scan.captions,scan.width,scan.height,scan.adChoices,scan.cross);
+--- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
++++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+@@ -394,7 +394,7 @@
+                         AdExitDetector.Scan ad=screen==CompletionDetector.NONE && light ?
+                             AdExitDetector.inspect(screenshot):null;
+                         boolean stillAd=ad!=null && (ad.fastBadge!=null || ad.busPlayable || AdExitRules.hasEvidence(ad.captions,ad.width,ad.height) ||
+-                            SkipNextRules.evidence(ad.captions,ad.width,ad.height,ad.adChoices) ||
++                            SkipNextRules.evidence(ad.captions,ad.width,ad.height,ad.adChoices,ad.videoHeader,ad.videoCTA,ad.next) ||
+                             (ad.homeAllowed && HomeScreenRules.choose(ad.captions,ad.width,ad.height)!=null));
+                         BoardAnalyzer.Result board=screen==CompletionDetector.NONE && !stillAd &&
+                             !CompletionDetector.dim(screenshot) ? BoardAnalyzer.analyze(screenshot):null;
+--- a/app/src/main/java/com/meowdoku/helper/SkipNextRules.java
++++ b/app/src/main/java/com/meowdoku/helper/SkipNextRules.java
+@@ -83,15 +83,20 @@
+         for(int j=-1;j<=1;j++) for(int i=-1;i<=1;i++) v=Math.min(v,point(a,w,h,px+i,py+j));
+         return v;
+     }
+-    /** Dark triangle + separated vertical bar within a small light disk.
+-     * The caller independently checks advertising context and a fresh frame. */
++    /** A skip-next shape can appear in either corner, in either polarity.
++     * This is just a candidate; independent ad evidence is still mandatory. */
+     static AdExitRules.Target findNext(int[] a,int w,int h,int fullW,int fullH) {
++        AdExitRules.Target old=findDiskNext(a,w,h,fullW,fullH);
++        return old!=null?old:findCompactNext(a,w,h,fullW,fullH);
++    }
++    private static AdExitRules.Target findDiskNext(int[] a,int w,int h,int fullW,int fullH) {
+         if(w<100 || h<=w || a.length!=w*h) return null;
+         AdExitRules.Target best=null; double bestScore=0;
+         int minR=Math.max(7,(int)(w*.020)),maxR=Math.max(minR,(int)(w*.045));
+         for(int r=minR;r<=maxR;r++) {
+             for(int y=Math.max(r+1,(int)(h*.035));y<Math.min(h-r-1,(int)(h*.21));y++)
+-                for(int x=Math.max(r+1,(int)(w*.76));x<w-r-1;x++) {
++                for(int x=r+1;x<w-r-1;x++) {
++                    if(x>w*.24 && x<w*.76) continue;
+                     // A light circular backdrop is required. Reject text,
+                     // navigation arrows and arbitrary dark marks early.
+                     if(sample(a,w,h,x,y,r,0,-.78)<212 || sample(a,w,h,x,y,r,0,.78)<212 ||
+@@ -132,6 +137,120 @@
+         return best;
+     }
+ 
++    private static int ink(int[] a,int w,int h,int x,int y,int r,double dx,double dy,boolean white) {
++        int v=sample(a,w,h,x,y,r,dx,dy);
++        return white?v:255-v;
++    }
++    // A compact filled triangle followed by a separated vertical bar.
++    // Require contrast, exact shape, clean gaps and an isolated backdrop.
++    // The center of the actual button is between the triangle and bar.
++    static AdExitRules.Target findCompactNext(int[] a,int w,int h,int fullW,int fullH) {
++        if(w<100 || h<=w || a.length!=w*h) return null;
++        int minR=Math.max(3,(int)(w*.006)),maxR=Math.max(minR,(int)(w*.014));
++        int best=-1;AdExitRules.Target target=null;
++        for(boolean white:new boolean[]{true,false}) for(int r=minR;r<=maxR;r++) {
++            int y0=Math.max(2*r,(int)(h*.035)),y1=Math.min(h-2*r,(int)(h*.21));
++            for(int y=y0;y<y1;y++) for(int x=Math.max(2*r,(int)(w*.018));x<Math.min(w-4*r,(int)(w*.98));x++) {
++                if(x>w*.23 && x<w*.77) continue;
++                if(ink(a,w,h,x,y,r,0,0,white)<198 ||
++                    ink(a,w,h,x,y,r,0,-.60,white)<175 ||
++                    ink(a,w,h,x,y,r,0,.60,white)<175 ||
++                    ink(a,w,h,x,y,r,.85,0,white)<185) continue;
++                int gap=0;
++                for(double dy:new double[]{-.5,0,.5})
++                    if(ink(a,w,h,x,y,r,1.55,dy,white)<155) gap++;
++                if(gap<2 || ink(a,w,h,x,y,r,2.1,-.65,white)<170 ||
++                    ink(a,w,h,x,y,r,2.1,0,white)<170 ||
++                    ink(a,w,h,x,y,r,2.1,.65,white)<170 ||
++                    ink(a,w,h,x,y,r,.85,-.8,white)>170 ||
++                    ink(a,w,h,x,y,r,.85,.8,white)>170) continue;
++                int clean=0;
++                for(double[] p:new double[][]{{-1.5,0},{3.2,0},{0,-1.65},{0,1.65},
++                    {2.1,-1.6},{2.1,1.6},{.85,-1.45},{.85,1.45}})
++                    if(ink(a,w,h,x,y,r,p[0],p[1],white)<100) clean++;
++                if(clean<7) continue;
++                int score=ink(a,w,h,x,y,r,0,0,white)+ink(a,w,h,x,y,r,.85,0,white)+
++                    ink(a,w,h,x,y,r,2.1,0,white)+gap*25+clean*5;
++                if(score>best) {
++                    best=score;
++                    target=new AdExitRules.Target(NEXT,(x+r*.85f)*fullW/w,y*fullH/(float)h,fullW,fullH,32);
++                }
++            }
++        }
++        return target;
++    }
++    private static boolean black(int p) {
++        return Math.max(p>>16&255,Math.max(p>>8&255,p&255))<43;
++    }
++    private static boolean saturated(int p) {
++        int r=p>>16&255,g=p>>8&255,b=p&255;
++        int hi=Math.max(r,Math.max(g,b)),lo=Math.min(r,Math.min(g,b));
++        return hi>125 && hi-lo>65;
++    }
++    private static boolean similar(int a,int b) {
++        return Math.abs((a>>16&255)-(b>>16&255))<=42 &&
++            Math.abs((a>>8&255)-(b>>8&255))<=42 && Math.abs((a&255)-(b&255))<=42;
++    }
++    // A letterboxed full-screen video has black bands above and below
++    // the creative. Ordinary game menus and colorful boards don't.
++    static boolean videoHeader(int[] rgb,int w,int h) {
++        if(w<100 || h<=w || rgb.length!=w*h) return false;
++        int hit=0,n=0;
++        for(int y=(int)(h*.035);y<(int)(h*.093);y+=3)
++            for(int x=(int)(w*.25);x<(int)(w*.75);x+=3) {
++                if(black(rgb[y*w+x])) hit++;n++;
++            }
++        if(n==0 || hit<n*.9) return false;
++        hit=0;n=0;
++        for(int y=(int)(h*.983);y<h;y+=2)
++            for(int x=(int)(w*.05);x<(int)(w*.95);x+=3) {
++                if(black(rgb[y*w+x])) hit++;n++;
++            }
++        return n>0 && hit>=n*.80;
++    }
++    // Independent visual evidence: a broad, solid, high-saturation CTA
++    // near the foot of the letterboxed video, not merely an arbitrary color.
++    // No coordinates of this CTA are ever returned or tapped.
++    static boolean videoCTA(int[] rgb,int w,int h) {
++        if(!videoHeader(rgb,w,h)) return false;
++        int run=0,best=0,anchor=-1;
++        for(int y=(int)(h*.84);y<(int)(h*.98);y+=2) {
++            int color=rgb[y*w+(int)(w*.28)];
++            int match=0,total=0;
++            if(saturated(color)) {
++                for(int x=(int)(w*.20);x<(int)(w*.80);x+=2) {
++                    if(similar(rgb[y*w+x],color)) match++;
++                    total++;
++                }
++            }
++            if(total>0 && match>=total*.65 &&
++                !similar(rgb[y*w+(int)(w*.06)],color) &&
++                !similar(rgb[y*w+(int)(w*.94)],color)) {
++                if(anchor<0 || !similar(anchor,color)) { anchor=color;run=0; }
++                run+=2;best=Math.max(best,run);
++            } else { run=0;anchor=-1; }
++        }
++        return best>=h*.028;
++    }
++    private static boolean videoTextCTA(List<AdExitRules.Caption> captions,int w,int h) {
++        for(AdExitRules.Caption c:captions) {
++            String s=AdExitRules.normalize(c.text);
++            float x=(c.left+c.right)*.5f,y=(c.top+c.bottom)*.5f;
++            if(x>=w*.24 && x<=w*.76 && y>=h*.81 && y<=h*.98 &&
++                c.right-c.left>=w*.075 && c.right-c.left<=w*.75 &&
++                c.bottom-c.top>=h*.009 && c.bottom-c.top<=h*.065 &&
++                (s.equals("learn more") || s.equals("open") || s.equals("install") ||
++                 s.equals("shop now") || s.equals("sign up") || s.equals("download now") ||
++                 s.equals("try now") || s.equals("get app"))) return true;
++        }
++        return false;
++    }
++    static boolean evidence(List<AdExitRules.Caption> captions,int w,int h,boolean adChoices,
++            boolean videoHeader,boolean videoCTA,AdExitRules.Target next) {
++        return evidence(captions,w,h,adChoices) ||
++            (next!=null && NEXT.equals(next.label) && videoHeader &&
++             (videoCTA || videoTextCTA(captions,w,h)));
++    }
+     // A standalone centered domain above a footer button is a strong
+     // commercial-ad cue when accompanied by the actual AdChoices mark.
+     // Never use a URL, button, or logo as the tap target.
+@@ -175,11 +294,15 @@
+         return footerEvidence(captions,w,h,adChoices) || (adChoices && cta) || explicitAd || (cta && AdExitRules.hasEvidence(captions,w,h));
+     }
+     static AdExitRules.Target choose(List<AdExitRules.Caption> captions,int w,int h,boolean adChoices,AdExitRules.Target visual) {
+-        if(!evidence(captions,w,h,adChoices) || AdExitRules.hasCountdown(captions,h)) return null;
++        return choose(captions,w,h,adChoices,visual,false,false);
++    }
++    static AdExitRules.Target choose(List<AdExitRules.Caption> captions,int w,int h,boolean adChoices,
++            AdExitRules.Target visual,boolean videoHeader,boolean videoCTA) {
++        if(!evidence(captions,w,h,adChoices,videoHeader,videoCTA,visual) || AdExitRules.hasCountdown(captions,h)) return null;
+         for(AdExitRules.Caption c:captions) {
+             String s=AdExitRules.normalize(c.text);
+             float x=(c.left+c.right)*.5f,y=(c.top+c.bottom)*.5f;
+-            if(x>=w*.75 && y>=h*.025 && y<=h*.23 &&
++            if((x<=w*.25 || x>=w*.75) && y>=h*.025 && y<=h*.23 &&
+                 c.right-c.left>0 && c.right-c.left<w*.22 && c.bottom-c.top>0 &&
+                 c.bottom-c.top<h*.10 && (!c.accessible || c.clickable) &&
+                 (s.equals("skip next") || s.equals("skip video") || s.equals("next ad") ||
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 50
+-        versionName '0.50'
++        versionCode 51
++        versionName '0.51'
+     }
+ }
+ 
