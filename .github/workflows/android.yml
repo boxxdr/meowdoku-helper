@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper - Ad Escape Edition 0.42
+name: Build Meowdoku Helper - Playable Ad Recovery 0.43
 
 on:
   workflow_dispatch:
@@ -1814,6 +1814,15 @@ jobs:
           mkdir -p /tmp/meow-ad-tests
           javac -d /tmp/meow-ad-tests app/src/main/java/com/meowdoku/helper/AdExitRules.java tests/AdExitRulesTest.java
           java -cp /tmp/meow-ad-tests com.meowdoku.helper.AdExitRulesTest
+
+      - name: Playable ad recovery and countdown tests
+        run: |
+          set -euo pipefail
+          patch --batch --forward --fuzz=0 -p1 < patches/playable-ad-recovery.patch
+          mkdir -p /tmp/meow-v43-tests
+          javac -d /tmp/meow-v43-tests app/src/main/java/com/meowdoku/helper/AdExitRules.java tests/AdExitRulesTest.java tests/AdEscape43Test.java
+          java -cp /tmp/meow-v43-tests com.meowdoku.helper.AdExitRulesTest
+          java -cp /tmp/meow-v43-tests com.meowdoku.helper.AdEscape43Test
 
       - name: Build APK
         run: |
