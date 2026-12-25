@@ -1,0 +1,183 @@
+--- a/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+@@ -19,7 +19,7 @@
+     static final class Scan {
+         final int width,height;
+         final List<AdExitRules.Caption> captions=new ArrayList<>();
+-        AdExitRules.Target cross,next,fastBadge,labeledNext,rapidBadge;
++        AdExitRules.Target cross,next,fastBadge,labeledNext,rapidBadge,circleSkip;
+         boolean rapidWrapper,rapidReveal,rapidCountdown;
+         boolean compactEndCard;
+         int[] compactButton;
+@@ -256,6 +256,7 @@
+             scan.videoHeader=SkipNextRules.videoHeader(pixels,w,h);
+             scan.videoCTA=scan.videoHeader && SkipNextRules.videoCTA(pixels,w,h);
+             scan.rapidWrapper=RapidNextRules.wrapper(pixels,w,h);
++            scan.circleSkip=CircleSkipRules.find(pixels,w,h,scan.width,scan.height,scan.rapidWrapper,scan.videoHeader);
+             scan.rapidReveal=RapidNextRules.playableReveal(pixels,w,h,scan.rapidWrapper);
+             int[] b=CompactAdRules.endCardButton(pixels,w,h);
+             if(b!=null) {
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -393,6 +393,10 @@
+             target=scan.cross;
+         AdExitRules.Target staged=PlayableAdFlow.action(scan.captions,scan.width,scan.height);
+         if(compactCross==null && staged!=null && (target==null || target.priority<=20)) target=staged;
++        // The circular skip glyph needs its own dark wrapper and no
++        // countdown. Keep any higher-confidence existing close/next target.
++        AdExitRules.Target circle=CircleSkipRules.choose(scan.captions,scan.height,scan.circleSkip);
++        if(circle!=null && (target==null || target.priority<=20)) target=circle;
+         if(target==null && scan.rapidReveal)
+             target=RapidNextRules.reveal(scan.width,scan.height,true,scan.captions);
+         if(scan.busPlayable && target==null && !AdExitRules.hasCountdown(scan.captions,scan.height))
+--- a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
++++ b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+@@ -46,6 +46,7 @@
+         b.append("Frame dimensions: ").append(scan.width).append('x').append(scan.height).append('\n');
+         b.append("Visual X: ").append(scan.cross==null?"none":scan.cross.x+","+scan.cross.y)
+          .append("; Next: ").append(scan.next==null?"none":scan.next.x+","+scan.next.y)
++         .append("; Circular skip: ").append(scan.circleSkip==null?"none":scan.circleSkip.x+","+scan.circleSkip.y)
+          .append("; SDK ad wrapper: ").append(scan.rapidWrapper)
+          .append("; adChoices: ").append(scan.adChoices).append('\n');
+         b.append("Recognized captions (OCR or accessibility):\n");
+@@ -88,7 +89,7 @@
+         }
+         if(selected==null)source+="\nNo image available. This report contains only metadata.";
+         final Bitmap image=selected;
+-        final StringBuilder body=new StringBuilder("Meowdoku Helper v0.55 diagnostic\n");
++        final StringBuilder body=new StringBuilder("Meowdoku Helper v0.56 diagnostic\n");
+         body.append("Captured at: ").append(new java.util.Date()).append('\n');
+         body.append("Reason: no verified puzzle progress for at least ")
+             .append(StallWatchdog.STALL_MS/1000).append(" seconds (possible stall, not necessarily an error)\n");
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/CircleSkipRules.java
+@@ -0,0 +1,116 @@
++package com.meowdoku.helper;
++
++import java.util.ArrayList;
++import java.util.List;
++
++/** Unlabeled white skip-next glyph on a dark circular SDK video control.
++ * A bright shape alone is never sufficient: require the SDK info mark,
++ * letterboxed video and a dark circular rim around the separated glyph. */
++final class CircleSkipRules {
++    private static int lum(int p) { return ((p>>16&255)*77+(p>>8&255)*150+(p&255)*29)>>8; }
++    private static boolean bright(int p) {
++        int r=p>>16&255,g=p>>8&255,b=p&255;
++        return Math.min(r,Math.min(g,b))>=145 && Math.max(r,Math.max(g,b))-Math.min(r,Math.min(g,b))<=55;
++    }
++    private static final class Shape {
++        int left,right,top,bottom,area;
++        int[] row;
++        Shape(int x,int y) { left=right=x;top=bottom=y; }
++        int w(){return right-left+1;}
++        int h(){return bottom-top+1;}
++        double cy(){return (top+bottom)*.5;}
++        double band(int start,int end) {
++            int n=0;
++            for(int y=start;y<end;y++)n+=row[y];
++            return n/(double)Math.max(1,end-start);
++        }
++        boolean triangle() {
++            int third=Math.max(1,h()/3);
++            double mid=band(third,h()-third);
++            return w()>=h()*.50&&w()<=h()*1.18&&area>=w()*h()*.43&&area<=w()*h()*.83&&
++                mid>=w()*.70&&mid>=1.35*band(0,third)&&mid>=1.35*band(h()-third,h());
++        }
++        boolean bar() {return w()<=h()*.40&&area>=w()*h()*.75;}
++    }
++    private static List<Shape> shapes(int[] a,int w,int h,int l,int r,int t,int b) {
++        int stride=r-l,n=stride*(b-t);
++        boolean[] seen=new boolean[n];
++        int[] queue=new int[n];
++        List<Shape> out=new ArrayList<>();
++        for(int y=t;y<b;y++)for(int x=l;x<r;x++) {
++            int start=(y-t)*stride+x-l;
++            if(seen[start]||!bright(a[y*w+x]))continue;
++            Shape s=new Shape(x,y);int head=0,tail=1;queue[0]=start;seen[start]=true;
++            while(head<tail){
++                int i=queue[head++],px=l+i%stride,py=t+i/stride;
++                s.left=Math.min(s.left,px);s.right=Math.max(s.right,px);
++                s.top=Math.min(s.top,py);s.bottom=Math.max(s.bottom,py);
++                for(int dy=-1;dy<=1;dy++)for(int dx=-1;dx<=1;dx++){
++                    int xx=px+dx,yy=py+dy;
++                    if(xx<l||xx>=r||yy<t||yy>=b)continue;
++                    int j=(yy-t)*stride+xx-l;
++                    if(!seen[j]&&bright(a[yy*w+xx])){seen[j]=true;queue[tail++]=j;}
++                }
++            }
++            if(s.h()<Math.max(5,w*.010)||s.h()>w*.033||
++                s.w()>w*.038||s.left==l||s.right==r-1||s.top==t||s.bottom==b-1)continue;
++            s.area=tail;s.row=new int[s.h()];
++            for(int i=0;i<tail;i++)s.row[t+queue[i]/stride-s.top]++;
++            // A filled right-pointing triangle has a tall vertical left
++            // edge and a tip on the right. A left-pointing icon doesn't.
++            int leftRows=0,rightRows=0;
++            for(int py=s.top;py<=s.bottom;py++) {
++                if(bright(a[py*w+s.left])||bright(a[py*w+Math.min(s.right,s.left+1)]))leftRows++;
++                if(bright(a[py*w+s.right]))rightRows++;
++            }
++            if(s.bar() || (s.triangle()&&leftRows>=s.h()*.66&&rightRows<=s.h()*.48))out.add(s);
++        }
++        return out;
++    }
++    private static int at(int[] a,int w,int h,double x,double y) {
++        int xx=(int)Math.round(x),yy=(int)Math.round(y);
++        return xx>=0&&xx<w&&yy>=0&&yy<h?lum(a[yy*w+xx]):-1;
++    }
++    // Ring may be only a few luminance levels above its black surroundings.
++    // A complete dark rim in most directions is essential, not just ink.
++    private static int rim(int[] a,int w,int h,int x,int y,double radius) {
++        int count=0;
++        for(int i=0;i<16;i++){
++            double angle=i*Math.PI/8,dx=Math.cos(angle),dy=Math.sin(angle);
++            int inside=at(a,w,h,x+dx*(radius-3),y+dy*(radius-3));
++            int outside=at(a,w,h,x+dx*(radius+3),y+dy*(radius+3));
++            if(inside<0||outside<0||inside>65||outside>65)continue;
++            int peak=0;
++            for(double d=-1.25;d<=1.26;d+=.5)peak=Math.max(peak,at(a,w,h,x+dx*(radius+d),y+dy*(radius+d)));
++            if(peak>=Math.max(inside,outside)+5&&peak<=105)count++;
++        }
++        return count;
++    }
++    static AdExitRules.Target find(int[] rgb,int w,int h,int fullW,int fullH,boolean wrapper,boolean letterbox) {
++        if(!wrapper||!letterbox||w<300||h<=w||rgb.length!=w*h)return null;
++        AdExitRules.Target result=null;int best=10;
++        int band=(int)(w*.18),t=(int)(h*.033),b=(int)(h*.18);
++        for(int l:new int[]{0,w-band}){
++            List<Shape> components=shapes(rgb,w,h,l,l+band,t,b);
++            for(Shape tri:components)if(tri.triangle())for(Shape bar:components)if(bar.bar()){
++                int gap=bar.left-tri.right-1;
++                if(gap<1||gap>tri.h()*.65||bar.h()<tri.h()*.83||bar.h()>tri.h()*1.55||
++                    Math.abs(tri.cy()-bar.cy())>bar.h()*.19)continue;
++                int cx=Math.round((tri.left+bar.right)*.5f),cy=(int)Math.round((tri.cy()+bar.cy())*.5);
++                int shift=Math.max(1,Math.round(w*.004f));
++                for(int y=cy-shift;y<=cy+shift;y++)for(int x=cx-shift;x<=cx+shift;x++)
++                    for(double r=Math.max(w*.017,bar.h()*1.20);r<=Math.min(w*.045,bar.h()*1.85);r+=.5){
++                        int score=rim(rgb,w,h,x,y,r);
++                        if(score>best){
++                            best=score;
++                            result=new AdExitRules.Target(SkipNextRules.NEXT,x*fullW/(float)w,y*fullH/(float)h,fullW,fullH,45);
++                        }
++                    }
++            }
++        }
++        return result;
++    }
++    static AdExitRules.Target choose(List<AdExitRules.Caption> captions,int h,AdExitRules.Target visual) {
++        return visual==null||AdExitRules.hasCountdown(captions,h)?null:visual;
++    }
++}
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 55
+-        versionName '0.55'
++        versionCode 56
++        versionName '0.56'
+     }
+ }
+ 
