@@ -1,0 +1,1126 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 232b433..fe1df92 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@ android {
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 58
+-        versionName '0.58'
++        versionCode 59
++        versionName '0.59'
+     }
+ }
+ 
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index d2116a2..4ff3609 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -1,5 +1,6 @@
+ <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
++    <uses-permission android:name="android.permission.VIBRATE"/>
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
+ 
+diff --git a/app/src/main/java/com/meowdoku/helper/AdExitRules.java b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+index 3e3b57a..538460f 100644
+--- a/app/src/main/java/com/meowdoku/helper/AdExitRules.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+@@ -46,11 +46,15 @@ final class AdExitRules {
+         static final Detection NONE=new Detection(false,null,false);
+         final boolean visible;
+         final Target target;
+-        final boolean countdown,backEligible;
++        final boolean countdown,backEligible,lastChance;
+         Detection(boolean visible,Target target) { this(visible,target,false,false); }
+         Detection(boolean visible,Target target,boolean countdown) { this(visible,target,countdown,false); }
+         Detection(boolean visible,Target target,boolean countdown,boolean backEligible) {
+-            this.visible=visible; this.target=target; this.countdown=countdown; this.backEligible=backEligible;
++            this(visible,target,countdown,backEligible,false);
++        }
++        Detection(boolean visible,Target target,boolean countdown,boolean backEligible,boolean lastChance) {
++            this.visible=visible; this.target=target; this.countdown=countdown;
++            this.backEligible=backEligible; this.lastChance=lastChance;
+         }
+     }
+ 
+diff --git a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+index 870a299..87e064f 100644
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -372,6 +372,11 @@ public class AutoPlaceService extends AccessibilityService {
+             cornerCross!=null || scan.labeledNext!=null || scan.rapidWrapper;
+         boolean nextEvidence=SkipNextRules.evidence(scan.captions,scan.width,scan.height,scan.adChoices,
+             scan.videoHeader,scan.videoCTA,scan.next);
++        if(!adEvidence && !nextEvidence && !scan.adChoices &&
++                HelpRecoveryRules.lastChance(scan.captions,scan.width,scan.height)) {
++            DiagnosticReport.recognition("Puzzle warning",scan,null,"Last chance warning; no automated tap");
++            return new AdExitRules.Detection(false,null,false,false,true);
++        }
+         if(scan.homeAllowed && !adEvidence && !nextEvidence && !scan.adChoices) {
+             AdExitRules.Target home=HomeScreenRules.choose(scan.captions,scan.width,scan.height);
+             if(home!=null) return new AdExitRules.Detection(false,home,false,false);
+diff --git a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+index 3554f54..61de1e1 100644
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -22,7 +22,7 @@ import android.widget.TextView;
+ 
+ public class CatOverlayService extends Service {
+     private WindowManager manager;
+-    private TextView cat;
++    private ReportCatView cat;
+     private TextView bubble;
+     private SolutionView solutionView;
+     private WindowManager.LayoutParams catParams;
+@@ -32,15 +32,17 @@ public class CatOverlayService extends Service {
+     private boolean scanInProgress = false;
+     private final StallWatchdog stallWatchdog=new StallWatchdog();
+     private String lastStatus="Starting helper";
+-    private int normalCatState=R.drawable.cat_ready;
+-    private int displayedCatState;
+-    private boolean pendingReport;
++    private int seenReportTotal;
++    private boolean helpWaiting,helpManual,helpContinuous,helpProbeInFlight;
++    private int helpToken;
++    private String helpReason;
++    private BoardAnalyzer.Result helpBoard;
+     private final Runnable stallCheck=new Runnable() {
+         @Override public void run() {
+             boolean active=continuousRunning || singleAdRecovery || verifyingPlacement || scanInProgress;
+-            DiagnosticReport.monitor(active);
+-            if(stallWatchdog.tick(active,levelsCompleted,android.os.SystemClock.elapsedRealtime())) {
+-                ScreenCaptureService.saveStallDiagnostic(CatOverlayService.this,lastStatus,levelsCompleted);
++            DiagnosticReport.monitor(active && !helpWaiting);
++            if(stallWatchdog.tick(active && !helpWaiting,levelsCompleted,android.os.SystemClock.elapsedRealtime())) {
++                askForHelp("No verified puzzle progress for "+(StallWatchdog.STALL_MS/1000)+" seconds",false);
+             }
+             refreshReportNotice();
+             handler.postDelayed(this,1000);
+@@ -51,6 +53,12 @@ public class CatOverlayService extends Service {
+         @Override
+         public void onReceive(Context context, Intent intent) {
+             String action = intent.getAction();
++            if(helpWaiting) {
++                if("com.meowdoku.helper.CAPTURE_STATUS".equals(action)) {
++                    discardScan=false; scanInProgress=false;
++                }
++                return;
++            }
+ 
+             if ("com.meowdoku.helper.SCAN_PROGRESS".equals(action)) {
+         if(discardScan || verifyingPlacement) return;
+@@ -60,6 +68,12 @@ public class CatOverlayService extends Service {
+ } else if ("com.meowdoku.helper.CAPTURE_STATUS".equals(action)) {
+         if(discardScan) { discardScan=false; scanInProgress=false; return; }
+         String captureMessage=intent.getStringExtra("message");
++        if("Last chance warning".equals(captureMessage)) {
++            scanInProgress=false;
++            if(continuousRunning || autoArmed || verifyingPlacement)askForHelp("Last chance warning — please clear it",false);
++            else showBubble("Last chance warning. Please clear it before scanning.");
++            return;
++        }
+         if("Ad exit detected".equals(captureMessage) || "Ad waiting for close".equals(captureMessage)) {
+             scanInProgress=false;
+             if(!autoPlace || (!continuousRunning && !autoArmed)) return;
+@@ -72,12 +86,12 @@ public class CatOverlayService extends Service {
+             if(continuousRunning) {
+                 final int token=continuousToken;
+                 handleAd(detection,()->continuousRunning && token==continuousToken,
+-                    ()->scanNext(token),()->stopContinuous("Ad close could not be verified"));
++                    ()->scanNext(token),()->askForHelp("Ad close could not be verified",false));
+             } else {
+                 singleAdRecovery=true;
+                 final int token=singleAdToken;
+                 handleAd(detection,()->singleAdRecovery && token==singleAdToken,
+-                    ()->resumeSingleAd(token),()->stopSingleAd("Ad close could not be verified"));
++                    ()->resumeSingleAd(token),()->askForHelp("Ad close could not be verified",false));
+             }
+             return;
+         }
+@@ -170,9 +184,10 @@ public class CatOverlayService extends Service {
+             registerReceiver(receiver, filter);
+         }
+ 
+-        cat = new TextView(this);
++        DiagnosticReport.beginSession();
++        cat = new ReportCatView(this);
+         cat.setText("");
+-        pendingReport=DiagnosticReport.hasPendingNotice(this);
++        cat.setContentDescription("Meowdoku detective");
+         setCatState(R.drawable.cat_ready);
+         cat.setTextSize(38);
+         cat.setGravity(Gravity.CENTER);
+@@ -199,6 +214,7 @@ public class CatOverlayService extends Service {
+             boolean held, dragged;
+             final Runnable hold = () -> {
+                 held = true;
++                cancelHelp();
+                 if(verifyingPlacement) stopVerification("Automatic placement stopped");
+                 else if(singleAdRecovery) stopSingleAd("Automatic placement stopped");
+                 else stopContinuous("Continuous mode stopped");
+@@ -242,6 +258,7 @@ public class CatOverlayService extends Service {
+                         float dy = Math.abs(event.getRawY() - touchY);
+ 
+                         if (dx < 25 && dy < 25) {
++                            if(helpWaiting) { helpManual=false; helpBoard=null; pollHelp(helpToken); return true; }
+                             if (verifyingPlacement) { stopVerification("Automatic placement stopped"); return true; }
+                             if (singleAdRecovery) { stopSingleAd("Automatic placement stopped"); return true; }
+                             if (continuousRunning) { stopContinuous("Continuous mode stopped"); return true; }
+@@ -256,6 +273,7 @@ public class CatOverlayService extends Service {
+                                     closeCurrentPlayPanel(); return true;
+                                 }
+                                 scanInProgress = true;
++                                DiagnosticReport.monitor(true);
+                                 resetAdState();
+                                 autoArmed=autoPlace && AutoPlaceService.available();
+         continuousRunning=autoArmed && getSharedPreferences("detective",0).getBoolean("advance",false);
+@@ -520,6 +538,8 @@ public class CatOverlayService extends Service {
+     }
+     private boolean verifyingPlacement, retryBackoff;
+     private int verificationToken, verificationChecks;
++    private boolean preflightPending;
++    private int firstRow=-1,firstColumn=-1,firstMisses;
+     private int[] completedRegions;
+     private BoardAnalyzer.Result verificationBoard, changedBoard;
+     private PlacementRecovery recovery;
+@@ -528,6 +548,7 @@ public class CatOverlayService extends Service {
+     private void invalidateVerification() {
+         verifyingPlacement=false; retryBackoff=false; verificationToken++; resetAdState();
+         verificationBoard=null; recovery=null; changedBoard=null; placementSummary=null;
++        preflightPending=false; firstRow=-1; firstColumn=-1; firstMisses=0;
+     }
+ 
+     private void stopVerification(String reason) {
+@@ -552,7 +573,10 @@ public class CatOverlayService extends Service {
+         verificationBoard=board; changedBoard=null; placementSummary=null;
+         recovery=new PlacementRecovery(board.size,board.regions,board.solution,board.fixedColumns);
+         phase=5; scanInProgress=true; autoArmed=false; navigationTaps=0;
+-        placeBatch(board,board.solution,verificationToken);
++        // Do not tap from the first recognition. Confirm against a new frame
++        // using the full locator, not the previous grid geometry.
++        preflightPending=true; firstRow=-1; firstColumn=-1; firstMisses=0;
++        scheduleVerification(verificationToken,150);
+     }
+ 
+     private void scheduleVerification(int token,long delay) {
+@@ -568,23 +592,26 @@ public class CatOverlayService extends Service {
+             stopVerification("Capture or accessibility permission unavailable"); return;
+         }
+         if(!persistentRunning && ++verificationChecks>12) {
+-            stopVerification("Could not verify all cats. Check the board."); return;
++            askForHelp("Could not verify all cats — please check the board",true); return;
+         }
+         if(!AutoPlaceService.gameVisible()) {
+             if(AutoPlaceService.storeRecoveryPending()) {
+                 watchExpectedStore(()->verifyingPlacement && token==verificationToken,
+-                    ()->scheduleVerification(token,0),()->stopVerification("Play ad panel could not be verified"));
++                    ()->scheduleVerification(token,0),()->askForHelp("Play ad panel could not be verified",false));
+                 return;
+             }
+             if(persistentRunning) scheduleVerification(token,3000);
+             else stopVerification("Game not in foreground");
+             return;
+         }
+-        if(!ScreenCaptureService.requestVerification(verificationBoard,(screen,board,ad)->{
++        if(!ScreenCaptureService.requestVerification(preflightPending?null:verificationBoard,(screen,board,ad)->{
+             if(!verifyingPlacement || token!=verificationToken) return;
++            if(screen==CompletionDetector.LAST_CHANCE) {
++                askForHelp("Last chance warning — please clear it",false);return;
++            }
+             if(ad.visible || ad.target!=null) {
+                 handleAd(ad,()->verifyingPlacement && token==verificationToken,
+-                    ()->scheduleVerification(token,0),()->stopVerification("Ad close could not be verified"));
++                    ()->scheduleVerification(token,0),()->askForHelp("Ad close could not be verified",false));
+                 return;
+             }
+             adGate.forgetPending(); adBack.interrupt();
+@@ -601,6 +628,9 @@ public class CatOverlayService extends Service {
+             }
+             if(board==null) {
+                 changedBoard=null; retryBackoff=false;
++                if(firstRow>=0 && ++firstMisses>=2) {
++                    askForHelp("First cat could not be verified — please check the screen",true);return;
++                }
+                 scheduleVerification(token,1000);
+                 return;
+             }
+@@ -619,11 +649,36 @@ public class CatOverlayService extends Service {
+                 return;
+             }
+             changedBoard=null;
++            if(preflightPending) {
++                // Both independent captures agree on the region partition.
++                // The newest fixed positions and solution are authoritative.
++                if(board.fixedColumns==null || board.solution==null) {
++                    scheduleVerification(token,750);return;
++                }
++                preflightPending=false;
++                verificationBoard=board;
++                recovery=new PlacementRecovery(board.size,board.regions,board.solution,board.fixedColumns);
++                firstRow=HelpRecoveryRules.firstMissing(board.solution);
++                if(firstRow<0) {verifiedComplete();return;}
++                firstColumn=board.solution[firstRow];firstMisses=0;
++                int[] first=new int[board.size];java.util.Arrays.fill(first,-1);
++                first[firstRow]=firstColumn;
++                placeBatch(board,first,token);
++                return;
++            }
++            if(firstRow>=0) {
++                if(!HelpRecoveryRules.accepted(firstRow,firstColumn,board.fixedColumns)) {
++                    DiagnosticReport.event("First cat not confirmed at row "+firstRow+", column "+firstColumn);
++                    if(++firstMisses>=2) {askForHelp("First cat was not accepted — please check the board",true);return;}
++                    scheduleVerification(token,750);return;
++                }
++                DiagnosticReport.event("First cat confirmed");
++                firstRow=-1; firstColumn=-1;
++            }
+             int before=recovery.confirmedCount();
+             int[] missing=recovery.missing(board.fixedColumns);
+             if(missing==null) {
+-                retryBackoff=false;
+-                scheduleVerification(token,1000);
++                askForHelp("Unexpected cat placement — please check the board",true);
+                 return;
+             }
+             verificationBoard=board;
+@@ -678,6 +733,7 @@ public class CatOverlayService extends Service {
+         int[] loc=new int[2]; cat.getLocationOnScreen(loc);
+         for(int row=0;row<n;row++) {
+             int col=columns[row]; if(col<0 || col>=n) continue;
++            DiagnosticReport.event("Planned tap row "+row+", column "+col+" (zero-based)");
+             xs[j]=board.leftFraction*board.screenWidth+(col+.5f)*cell;
+             ys[j]=board.topFraction*board.screenHeight+(row+.5f)*cell;
+             if(xs[j]>=loc[0] && xs[j]<loc[0]+cat.getWidth() &&
+@@ -700,10 +756,87 @@ public class CatOverlayService extends Service {
+         else scheduleVerification(token,1000);
+     }
+     private boolean continuousRunning, discardScan, persistentRunning;
++
++    // A help pause is intentionally non-actionable. It retains the existing
++    // capture; there is no automatic close, relaunch, force-stop or permission prompt.
++    private void askForHelp(String reason,boolean requireManualReview) {
++        if(helpWaiting)return;
++        helpContinuous=continuousRunning;
++        ScreenCaptureService.saveIncident(this,lastStatus,levelsCompleted,reason);
++        if(continuousRunning)stopContinuous(reason);
++        else if(verifyingPlacement)stopVerification(reason);
++        else if(singleAdRecovery)stopSingleAd(reason);
++        else {
++            if(scanInProgress)discardScan=true;
++            autoArmed=false; scanInProgress=false; AutoPlaceService.cancel();
++        }
++        helpWaiting=true; helpManual=requireManualReview; helpBoard=null;
++        helpReason=reason; helpProbeInFlight=false; int token=++helpToken;
++        setCatState(R.drawable.cat_sad);
++        showBubble("A little help, please! "+reason+". "+
++            (requireManualReview?"Check the board, then tap me.":"Clear the obstacle; I'll watch for the puzzle."));
++        try {
++            android.os.Vibrator vibrator=(android.os.Vibrator)getSystemService(VIBRATOR_SERVICE);
++            if(vibrator!=null && vibrator.hasVibrator())vibrator.vibrate(android.os.VibrationEffect.createOneShot(220,android.os.VibrationEffect.DEFAULT_AMPLITUDE));
++        }catch(RuntimeException ignored){}
++        handler.postDelayed(()->pollHelp(token),2500);
++    }
++    private void cancelHelp() {
++        if(!helpWaiting)return;
++        helpWaiting=false; helpToken++; helpBoard=null; helpProbeInFlight=false;
++        if(bubble!=null)bubble.setVisibility(View.INVISIBLE);
++        setCatState(R.drawable.cat_ready);
++    }
++    private void pollHelp(int token) {
++        if(!helpWaiting || token!=helpToken || helpProbeInFlight)return;
++        if(helpManual || discardScan || !AutoPlaceService.gameVisible() || ScreenCaptureService.captureState()!=2) {
++            handler.postDelayed(()->pollHelp(token),2500);return;
++        }
++        helpProbeInFlight=true;
++        boolean requested=ScreenCaptureService.requestAdProbe((screen,board,ad)->{
++            helpProbeInFlight=false;
++            if(!helpWaiting || token!=helpToken)return;
++            if(screen==CompletionDetector.NONE && !ad.visible && ad.target==null &&
++                    board!=null && board.solution!=null && board.regions!=null) {
++                if(helpBoard!=null && HelpRecoveryRules.sameBoard(helpBoard.size,helpBoard.regions,board.size,board.regions)) {
++                    resumeHelp(token);return;
++                }
++                helpBoard=board;
++            } else if(helpContinuous && screen!=CompletionDetector.NONE && screen!=CompletionDetector.LAST_CHANCE &&
++                    !ad.visible && ad.target==null) {
++                // A verified next/continue screen can be safely handled by the
++                // normal fresh-scan navigation logic, not by the help watcher.
++                resumeHelp(token);return;
++            } else helpBoard=null;
++            handler.postDelayed(()->pollHelp(token),2500);
++        });
++        if(!requested) {helpProbeInFlight=false;handler.postDelayed(()->pollHelp(token),2500);}
++    }
++    private void resumeHelp(int token) {
++        if(!helpWaiting || token!=helpToken)return;
++        if(!AutoPlaceService.gameVisible() || ScreenCaptureService.captureState()!=2) {
++            handler.postDelayed(()->pollHelp(token),2500);return;
++        }
++        boolean resumeContinuous=helpContinuous && autoPlace;
++        if(!(resumeContinuous?ScreenCaptureService.requestNextBoard():ScreenCaptureService.requestScan(autoPlace))) {
++            handler.postDelayed(()->pollHelp(token),2500);return;
++        }
++        cancelHelp();
++        stallWatchdog.tick(false,levelsCompleted,android.os.SystemClock.elapsedRealtime());
++        DiagnosticReport.monitor(true);
++        resetAdState(); autoArmed=autoPlace && AutoPlaceService.available(); scanInProgress=true;
++        continuousRunning=resumeContinuous && autoArmed;
++        if(continuousRunning) {
++            continuousToken++; phase=0;navigationTaps=0;unfamiliarCycles=0;
++            AutoPlaceService.beginContinuousAdRecovery();
++        }
++        setCatState(R.drawable.cat_scanning);
++        showBubble("Case resumed — scanning a fresh board");
++    }
+     private int unfamiliarCycles;
+     private void reassessUnfamiliar(String reason) {
+         if(!continuousRunning) return;
+-        if(!persistentRunning && ++unfamiliarCycles>3) { stopContinuous(reason); return; }
++        if(!persistentRunning && ++unfamiliarCycles>3) { askForHelp(reason,false); return; }
+         beginScreenRecovery();
+     }
+     private void recoverContinuous(String reason) {
+@@ -727,7 +860,7 @@ public class CatOverlayService extends Service {
+         if(!AutoPlaceService.gameVisible()) {
+             if(AutoPlaceService.storeRecoveryPending()) {
+                 watchExpectedStore(()->continuousRunning && token==continuousToken,
+-                    ()->scanNext(token),()->stopContinuous("Play ad panel could not be verified"));
++                    ()->scanNext(token),()->askForHelp("Play ad panel could not be verified",false));
+                 return;
+             }
+             if(!persistentRunning) { stopContinuous("Game not in foreground"); return; }
+@@ -743,7 +876,7 @@ public class CatOverlayService extends Service {
+                 // Reassessment is ad-first and non-actionable. Confirm with
+                 // a full scan before entering the actionable recovery loop.
+                 scheduleAdProbe(()->continuousRunning && token==continuousToken,
+-                    ()->{phase=0; scanNext(token);},()->stopContinuous("Ad close could not be verified"),0,true);
++                    ()->{phase=0; scanNext(token);},()->askForHelp("Ad close could not be verified",false),0,true);
+                 return;
+             }
+             adGate.forgetPending(); adBack.interrupt();
+@@ -760,6 +893,7 @@ public class CatOverlayService extends Service {
+     private int continuousToken, phase, transitionTries, levelsCompleted, navigationTaps;
+     private void navigateInterstitial(int token,int screen) {
+         if(!continuousRunning || token!=continuousToken) return;
++        if(screen==CompletionDetector.LAST_CHANCE) {askForHelp("Last chance warning — please clear it",false);return;}
+         unfamiliarCycles=0;
+         if(++navigationTaps>8) {
+             if(verifyingPlacement) {
+@@ -825,9 +959,10 @@ public class CatOverlayService extends Service {
+         if(++transitionTries>3) { reassessUnfamiliar("Completion screen not recognized"); return; }
+         if(!ScreenCaptureService.requestTransition((screen,board,ad)->{
+             if(!continuousRunning || token!=continuousToken) return;
++            if(screen==CompletionDetector.LAST_CHANCE) {askForHelp("Last chance warning — please clear it",false);return;}
+             if(ad.visible || ad.target!=null) {
+                 handleAd(ad,()->continuousRunning && token==continuousToken,
+-                    ()->checkCompletion(token),()->stopContinuous("Ad close could not be verified"));
++                    ()->checkCompletion(token),()->askForHelp("Ad close could not be verified",false));
+                 return;
+             }
+             boolean afterAd=adGate.hasTapped() || homeGate.hasTapped() || adBack.hasAttempted();
+@@ -894,11 +1029,11 @@ public class CatOverlayService extends Service {
+             AutoPlaceService.beginContinuousAdRecovery();
+             int token=++continuousToken;
+             watchExpectedStore(()->continuousRunning && token==continuousToken,
+-                ()->scanNext(token),()->stopContinuous("Play ad panel could not be verified"));
++                ()->scanNext(token),()->askForHelp("Play ad panel could not be verified",false));
+         } else {
+             singleAdRecovery=true; int token=++singleAdToken;
+             watchExpectedStore(()->singleAdRecovery && token==singleAdToken,
+-                ()->resumeSingleAd(token),()->stopSingleAd("Play ad panel could not be verified"));
++                ()->resumeSingleAd(token),()->askForHelp("Play ad panel could not be verified",false));
+         }
+     }
+     private android.widget.PopupWindow exitMenu;
+@@ -971,7 +1106,7 @@ public class CatOverlayService extends Service {
+         }
+         android.widget.Button diagnostics = new android.widget.Button(this);
+         int reportCount=DiagnosticReport.reports(this).length;
+-        diagnostics.setText("Share last diagnostic ("+reportCount+" saved)");
++        diagnostics.setText("Share all diagnostics ("+reportCount+" saved)");
+         menu.addView(diagnostics);
+         diagnostics.setOnClickListener(v->{
+             exitMenu.dismiss();
+@@ -979,14 +1114,14 @@ public class CatOverlayService extends Service {
+                 if(!DiagnosticReport.share(this)) showBubble("No saved diagnostic yet.");
+             } catch(RuntimeException e) { showBubble("Unable to open diagnostic sharing."); }
+         });
+-        final String shownReport=DiagnosticReport.latestName(this);
+-        if(DiagnosticReport.hasPendingNotice(this)) {
++        final int shownReport=DiagnosticReport.totalNotices();
++        if(DiagnosticReport.unreadNotices()>0) {
+             android.widget.Button acknowledge=new android.widget.Button(this);
+             acknowledge.setText("Dismiss report alert (keep report)");
+             menu.addView(acknowledge);
+             acknowledge.setOnClickListener(v->{
+                 exitMenu.dismiss();
+-                DiagnosticReport.acknowledge(this,shownReport);
++                DiagnosticReport.acknowledge(shownReport);
+                 refreshReportNotice();
+                 showBubble("Report alert dismissed. Saved diagnostic kept.");
+             });
+@@ -1018,30 +1153,13 @@ public class CatOverlayService extends Service {
+     private Runnable sadReset;
+     private void setCatState(int resource) {
+         if (sadReset != null) { handler.removeCallbacks(sadReset); sadReset = null; }
+-        normalCatState=resource;
+-        renderCatState();
+-    }
+-    // Pending diagnostic art is independent of solving state; no scan, success
+-    // animation, or stop can accidentally clear an unacknowledged report.
+-    private void refreshReportNotice() {
+-        boolean pending=DiagnosticReport.hasPendingNotice(this);
+-        if(pendingReport==pending)return;
+-        pendingReport=pending;
+-        renderCatState();
+-    }
+-    private void renderCatState() {
+-        if (cat == null) return;
+-        int resource=pendingReport?R.drawable.cat_report:normalCatState;
+-        if(pendingReport && displayedCatState==resource)return;
+-        displayedCatState=resource;
+-        cat.setContentDescription(pendingReport?
+-            "Meowdoku detective: diagnostic report ready. Long-press for options":
+-            "Meowdoku detective");
++        if(cat==null)return;
++        // Keep normal animated art; badge is drawn independently.
+         for (android.graphics.drawable.Drawable d : cat.getCompoundDrawables()) {
+             if (d instanceof android.graphics.drawable.Animatable) ((android.graphics.drawable.Animatable)d).stop();
+         }
+         boolean installed=false;
+-        if(resource!=R.drawable.cat_report && android.os.Build.VERSION.SDK_INT>=28){
++        if(android.os.Build.VERSION.SDK_INT>=28){
+             try {
+                 String name=resource==R.drawable.cat_scanning?"cat_searching":getResources().getResourceEntryName(resource);
+                 android.graphics.drawable.Drawable art=android.graphics.ImageDecoder.decodeDrawable(android.graphics.ImageDecoder.createSource(getAssets(),"detective/"+name+".webp"));
+@@ -1055,6 +1173,57 @@ public class CatOverlayService extends Service {
+         android.graphics.drawable.Drawable d = cat.getCompoundDrawables()[0];
+         if (d instanceof android.graphics.drawable.Animatable) ((android.graphics.drawable.Animatable)d).start();
+     }
++    private void refreshReportNotice() {
++        if(cat==null)return;
++        int total=DiagnosticReport.totalNotices(),unread=DiagnosticReport.unreadNotices();
++        cat.setReportCount(unread,total>seenReportTotal && unread>0);
++        seenReportTotal=total;
++    }
++    /** Draw a folded-corner paper badge next to the untouched cat drawable. */
++    private static final class ReportCatView extends TextView {
++        private int count;
++        private float pulse;
++        private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
++        private android.animation.ValueAnimator animation;
++        ReportCatView(Context context){super(context);setClipToOutline(false);}
++        private float dp(float units){return units*getResources().getDisplayMetrics().density;}
++        void setReportCount(int value,boolean animate) {
++            boolean changed=count!=value;count=value;
++            if(changed) {
++                setPadding(8,4,value>0?(int)dp(29):8,4);
++                setContentDescription(value>0?"Meowdoku detective: "+value+" new reports. Long-press for options":"Meowdoku detective");
++                invalidate();
++            }
++            if(value==0 && animation!=null){animation.cancel();pulse=0;invalidate();}
++            if(animate) {
++                if(animation!=null)animation.cancel();
++                animation=android.animation.ValueAnimator.ofFloat(0f,1f,0f,1f,0f,1f,0f);
++                animation.setDuration(1350);
++                animation.addUpdateListener(a->{pulse=(float)a.getAnimatedValue();invalidate();});
++                animation.start();
++            }
++        }
++        @Override protected void onDraw(Canvas canvas) {
++            super.onDraw(canvas);
++            if(count<=0)return;
++            float x=getWidth()-dp(15),y=getHeight()*.42f;
++            float scale=1+.12f*pulse;
++            canvas.save();canvas.translate(x,y);canvas.scale(scale,scale);
++            paint.setStyle(Paint.Style.FILL);paint.setColor(0xFFB36B08);
++            canvas.drawRoundRect(-dp(13),-dp(15),dp(13),dp(15),dp(4),dp(4),paint);
++            paint.setColor(0xFFFFF4D6);
++            android.graphics.Path paper=new android.graphics.Path();
++            paper.moveTo(-dp(10),-dp(12));paper.lineTo(dp(4),-dp(12));
++            paper.lineTo(dp(10),-dp(6));paper.lineTo(dp(10),dp(12));
++            paper.lineTo(-dp(10),dp(12));paper.close();canvas.drawPath(paper,paint);
++            paint.setColor(0xFFB36B08);canvas.drawRect(dp(4),-dp(12),dp(10),-dp(6),paint);
++            paint.setColor(0xFF33210A);paint.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
++            paint.setTextAlign(Paint.Align.CENTER);paint.setTextSize(dp(count>99?8:12));
++            canvas.drawText(String.valueOf(count),0,-(paint.ascent()+paint.descent())/2+dp(2),paint);
++            canvas.restore();
++        }
++        @Override protected void onDetachedFromWindow(){if(animation!=null)animation.cancel();super.onDetachedFromWindow();}
++    }
+     private void createBubble() {
+         bubble = new TextView(this);
+         bubble.setTextColor(Color.WHITE);
+@@ -1087,7 +1256,7 @@ public class CatOverlayService extends Service {
+         hideBubble = () -> {
+             if (bubble != null) bubble.setVisibility(android.view.View.INVISIBLE);
+         };
+-        handler.postDelayed(hideBubble, message.startsWith("Solution hidden") || message.startsWith("Starting") ? 2000 : message.startsWith("Solved") || message.startsWith("All ") ? 6000 : 5000);
++        if(!helpWaiting)handler.postDelayed(hideBubble, message.startsWith("Solution hidden") || message.startsWith("Starting") ? 2000 : message.startsWith("Solved") || message.startsWith("All ") ? 6000 : 5000);
+     }
+ 
+     private void positionBubble() {
+@@ -1211,6 +1380,7 @@ public class CatOverlayService extends Service {
+ 
+     @Override
+     public void onDestroy() {
++        cancelHelp();
+         DiagnosticReport.monitor(false);
+         AutoPlaceService.cancelStoreRecovery();
+         continuousRunning=false; continuousToken++;
+diff --git a/app/src/main/java/com/meowdoku/helper/CompletionDetector.java b/app/src/main/java/com/meowdoku/helper/CompletionDetector.java
+index 6782820..8428316 100644
+--- a/app/src/main/java/com/meowdoku/helper/CompletionDetector.java
++++ b/app/src/main/java/com/meowdoku/helper/CompletionDetector.java
+@@ -3,7 +3,7 @@ import android.graphics.Bitmap;
+ import android.graphics.Color;
+ 
+ final class CompletionDetector {
+-    static final int NONE=0, LEADERBOARD=1, LEVEL=2, COLLECT=3, MILESTONE=4, RATING=5;
++    static final int NONE=0, LEADERBOARD=1, LEVEL=2, COLLECT=3, MILESTONE=4, RATING=5, LAST_CHANCE=6;
+     private static final int DARK=0, ORANGE=1, YELLOW=2, WHITE=3;
+     private static double ratio(Bitmap b,double x1,double y1,double x2,double y2,int mode) {
+         int w=b.getWidth(), h=b.getHeight(), count=0, hit=0;
+diff --git a/app/src/main/java/com/meowdoku/helper/DiagnosticProvider.java b/app/src/main/java/com/meowdoku/helper/DiagnosticProvider.java
+index 0d7ea82..e56e5cd 100644
+--- a/app/src/main/java/com/meowdoku/helper/DiagnosticProvider.java
++++ b/app/src/main/java/com/meowdoku/helper/DiagnosticProvider.java
+@@ -15,8 +15,9 @@ public final class DiagnosticProvider extends ContentProvider {
+     @Override public boolean onCreate(){return true;}
+     private File file(Uri uri) throws FileNotFoundException {
+         if(uri==null || uri.getPathSegments().size()!=1 ||
+-            !DiagnosticReport.validName(uri.getLastPathSegment()))throw new FileNotFoundException("Invalid report");
+-        File f=new File(DiagnosticReport.directory(getContext()),uri.getLastPathSegment());
++            !(DiagnosticReport.validName(uri.getLastPathSegment()) || DiagnosticReport.validExportName(uri.getLastPathSegment())))throw new FileNotFoundException("Invalid report");
++        File f=new File(DiagnosticReport.validExportName(uri.getLastPathSegment())?
++            DiagnosticReport.exportDirectory(getContext()):DiagnosticReport.directory(getContext()),uri.getLastPathSegment());
+         if(!f.isFile())throw new FileNotFoundException("Report is gone");
+         return f;
+     }
+diff --git a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+index 3a94329..69e6dc5 100644
+--- a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
++++ b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+@@ -21,15 +21,49 @@ final class DiagnosticReport {
+     private static final String DIR="detective-diagnostics";
+     private static final String PREFIX="meowdoku-diagnostic-";
+     private static final ArrayDeque<String> events=new ArrayDeque<>();
+-    private static boolean monitoring,writing;
++    private static boolean monitoring;
++    private static long reportSerial;
++    private static final java.util.concurrent.ExecutorService writer=java.util.concurrent.Executors.newSingleThreadExecutor();
++    private static ReportNoticeRules.Session session;
++    private static String sessionId;
++    static synchronized void beginSession() {
++        session=new ReportNoticeRules.Session();
++        sessionId=java.util.UUID.randomUUID().toString();
++    }
++    static synchronized int totalNotices() { return session==null?0:session.total(); }
++    static synchronized int unreadNotices() { return session==null?0:session.unread(); }
++    static synchronized void acknowledge(int through) {
++        if(session!=null)session.acknowledge(through);
++    }
++    static synchronized void acknowledge(String id,int through) {
++        if(id!=null && id.equals(sessionId))acknowledge(through);
++    }
+     private static long lastFrameAt=-1;
+-    private static Bitmap lastFrame;
++    private static Bitmap lastFrame, boardFrame;
++    private static String boardPlan="No verified placement plan";
++    static synchronized void plan(Bitmap b,BoardAnalyzer.Result result) {
++        if(!monitoring || b==null || result==null)return;
++        try {
++            Bitmap copy=b.copy(Bitmap.Config.ARGB_8888,false);
++            if(copy!=null) {
++                if(boardFrame!=null)boardFrame.recycle();
++                boardFrame=copy;
++            }
++        } catch(RuntimeException | OutOfMemoryError ignored){}
++        boardPlan="Grid: "+result.size+"x"+result.size+
++            "\nRegions: "+Arrays.toString(result.regions)+
++            "\nExisting cats: "+Arrays.toString(result.fixedColumns)+
++            "\nProposed columns (zero-based): "+Arrays.toString(result.solution);
++        event("Saved board and solution plan");
++    }
+     private static String recognition="No recognition yet";
+     private static long lastRecognitionAt=-1;
+     static synchronized void monitor(boolean active) {
+         if(monitoring==active)return;
+         monitoring=active;
+         if(lastFrame!=null){lastFrame.recycle();lastFrame=null;}
++        if(boardFrame!=null){boardFrame.recycle();boardFrame=null;}
++        boardPlan="No verified placement plan";
+         lastFrameAt=-1;lastRecognitionAt=-1;recognition="No recognition yet";
+         events.clear();
+     }
+@@ -62,10 +96,11 @@ final class DiagnosticReport {
+     }
+     // Remember only failed-board/ad analysis, not every successful puzzle.
+     // A single copy in RAM, rate limited, is freed when the helper stops.
+-    static synchronized void remember(Bitmap b) {
++    static synchronized void remember(Bitmap b) { remember(b,false); }
++    static synchronized void remember(Bitmap b,boolean force) {
+         long now=SystemClock.elapsedRealtime();
+         if(!monitoring || b==null || b.isRecycled() ||
+-            (lastFrameAt>=0 && now-lastFrameAt<2000))return;
++            (!force && lastFrameAt>=0 && now-lastFrameAt<2000))return;
+         try {
+             Bitmap copy=b.copy(Bitmap.Config.ARGB_8888,false);
+             if(copy==null)return;
+@@ -74,9 +109,10 @@ final class DiagnosticReport {
+         } catch(RuntimeException | OutOfMemoryError ignored){}
+     }
+     static synchronized void save(Context context,Bitmap fresh,String frameState,String status,int completed,
+-            String captureState,String accessState) {
+-        if(writing) {if(fresh!=null)fresh.recycle();return;}
+-        writing=true;
++            String captureState,String accessState,String reason) {
++        final ReportNoticeRules.Session owner=session;
++        reportSerial=Math.max(System.currentTimeMillis(),reportSerial+1);
++        final String base=PREFIX+reportSerial;
+         final Context app=context.getApplicationContext();
+         final long now=SystemClock.elapsedRealtime();
+         Bitmap selected=fresh;
+@@ -89,41 +125,52 @@ final class DiagnosticReport {
+         }
+         if(selected==null)source+="\nNo image available. This report contains only metadata.";
+         final Bitmap image=selected;
+-        final StringBuilder body=new StringBuilder("Meowdoku Helper v0.58 diagnostic\n");
++        Bitmap before=null;
++        try {if(boardFrame!=null)before=boardFrame.copy(Bitmap.Config.ARGB_8888,false);}
++        catch(RuntimeException | OutOfMemoryError ignored){}
++        final Bitmap planImage=before;
++        final StringBuilder body=new StringBuilder("Meowdoku Helper v0.59 diagnostic\n");
+         body.append("Captured at: ").append(new java.util.Date()).append('\n');
+-        body.append("Reason: no verified puzzle progress for at least ")
+-            .append(StallWatchdog.STALL_MS/1000).append(" seconds (possible stall, not necessarily an error)\n");
++        body.append("Reason: ").append(reason).append('\n');
+         body.append("Completed puzzles: ").append(completed).append("\nLast helper status: ").append(status).append('\n');
+         body.append(captureState).append('\n').append(accessState).append('\n').append(source).append('\n');
+         body.append("Last recognition age: ").append(lastRecognitionAt<0?"none":(now-lastRecognitionAt)+" ms").append("\n");
+-        body.append(recognition).append("\nRecent decisions:\n");
++        body.append(boardPlan).append("\n").append(recognition).append("\nRecent decisions:\n");
+         for(String e:events)body.append(e).append('\n');
+-        new Thread(()->{
++        writer.execute(()->{
+             File dir=directory(app);File temp=null;
+             try {
+                 if(!dir.isDirectory() && !dir.mkdirs())throw new java.io.IOException("Cannot create local report directory");
+-                String base=PREFIX+System.currentTimeMillis();
+                 temp=new File(dir,base+".tmp");
+                 try(ZipOutputStream zip=new ZipOutputStream(new FileOutputStream(temp))) {
+                     zip.putNextEntry(new ZipEntry("report.txt"));
+                     zip.write(body.toString().getBytes(StandardCharsets.UTF_8));zip.closeEntry();
++                    if(planImage!=null) {
++                        zip.putNextEntry(new ZipEntry("board-before.png"));
++                        if(!planImage.compress(Bitmap.CompressFormat.PNG,100,zip))throw new java.io.IOException("Board PNG write failed");
++                        zip.closeEntry();
++                    }
+                     if(image!=null) {
+                         zip.putNextEntry(new ZipEntry("screen.png"));
+                         if(!image.compress(Bitmap.CompressFormat.PNG,100,zip))throw new java.io.IOException("PNG write failed");
+                         zip.closeEntry();
+                     }
+                 }
+-                if(!temp.renameTo(new File(dir,base+".zip")))throw new java.io.IOException("Report rename failed");
++                synchronized(DiagnosticReport.class) {
++                    if(!temp.renameTo(new File(dir,base+".zip")))throw new java.io.IOException("Report rename failed");
++                    if(owner!=null && owner==session)owner.saved();
++                }
+                 File[] files=reports(app);
++                // Keep a useful history across sessions, without unbounded disk use.
+                 for(int i=StallWatchdog.RETAIN;i<files.length;i++)files[i].delete();
+             } catch(Exception e) {
+                 android.util.Log.w("MeowdokuHelper","Diagnostic save failed",e);
+                 if(temp!=null)temp.delete();
+             } finally {
+                 if(image!=null)image.recycle();
+-                synchronized(DiagnosticReport.class){writing=false;}
++                if(planImage!=null)planImage.recycle();
+             }
+-        },"MeowDiagnostic").start();
++        });
+     }
+     static File directory(Context c){return new File(c.getFilesDir(),DIR);}
+     static boolean validName(String name){return name!=null && name.matches(PREFIX+"[0-9]+\\.zip");}
+@@ -133,43 +180,63 @@ final class DiagnosticReport {
+         Arrays.sort(files,Comparator.comparing(File::getName).reversed());
+         return files;
+     }
+-    private static final String ACK="acknowledgedDiagnostic";
+-    static String latestName(Context c) {
+-        File[] files=reports(c);
+-        return files.length==0?null:files[0].getName();
+-    }
+-    static boolean hasPendingNotice(Context c) {
+-        return ReportNoticeRules.pending(latestName(c),
+-            c.getSharedPreferences("detective",0).getString(ACK,null));
+-    }
+-    static void acknowledge(Context c,String selected) {
+-        if(!validName(selected))return;
+-        String latest=latestName(c);
+-        // A share/dismiss callback for an older report must not hide a new one.
+-        if(ReportNoticeRules.canAcknowledge(latest,selected))
+-            c.getSharedPreferences("detective",0).edit().putString(ACK,selected).apply();
+-    }
+-    static void clear(Context c){for(File f:reports(c))f.delete();}
++    static File exportDirectory(Context c){return new File(c.getCacheDir(),"detective-exports");}
++    static boolean validExportName(String name){return name!=null && name.matches("meowdoku-reports-[0-9]+\\.zip");}
++    static void clear(Context c){for(File f:reports(c))f.delete();acknowledge(totalNotices());}
+     static boolean share(Context c) {
+-        File[] reports=reports(c);if(reports.length==0)return false;
+-        Uri uri=Uri.parse("content://"+c.getPackageName()+".diagnostics/"+reports[0].getName());
+-        Intent send=new Intent(Intent.ACTION_SEND).setType("application/zip");
+-        send.putExtra(Intent.EXTRA_STREAM,uri);
+-        send.setClipData(android.content.ClipData.newRawUri("Meowdoku diagnostic",uri));
+-        send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+-        // Android calls this only when the user chooses a share target, not
+-        // when they simply open and cancel the chooser. It cannot attest to
+-        // delivery inside a third-party app.
+-        Intent receipt=new Intent(c,ReportShareReceiver.class)
+-            .setAction(ReportShareReceiver.ACTION)
+-            .setData(uri)
+-            .putExtra(ReportShareReceiver.REPORT,reports[0].getName());
+-        int flags=android.app.PendingIntent.FLAG_ONE_SHOT | android.app.PendingIntent.FLAG_UPDATE_CURRENT;
+-        if(android.os.Build.VERSION.SDK_INT>=31) flags|=android.app.PendingIntent.FLAG_MUTABLE;
+-        android.app.PendingIntent callback=android.app.PendingIntent.getBroadcast(c,0,receipt,flags);
+-        Intent chooser=Intent.createChooser(send,"Share detective diagnostic",callback.getIntentSender());
+-        chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_GRANT_READ_URI_PERMISSION);
+-        c.startActivity(chooser);
++        final File[] files;
++        final Context app=c.getApplicationContext();
++        final String id;
++        final int through;
++        synchronized(DiagnosticReport.class) {files=reports(c);id=sessionId;through=totalNotices();}
++        if(files.length==0)return false;
++        new Thread(()->{
++            File bundle=null;
++            try {
++                File dir=exportDirectory(app);
++                if(!dir.isDirectory() && !dir.mkdirs())throw new java.io.IOException("Cannot create export directory");
++                bundle=new File(dir,"meowdoku-reports-"+System.currentTimeMillis()+".zip");
++                try(ZipOutputStream zip=new ZipOutputStream(new FileOutputStream(bundle))) {
++                    byte[] buffer=new byte[32768];
++                    for(File f:files) {
++                        if(!f.isFile())continue;
++                        zip.putNextEntry(new ZipEntry(f.getName()));
++                        try(java.io.FileInputStream in=new java.io.FileInputStream(f)) {
++                            int n;while((n=in.read(buffer))!=-1)zip.write(buffer,0,n);
++                        }
++                        zip.closeEntry();
++                    }
++                }
++                final File result=bundle;
++                File[] old=dir.listFiles((d,n)->validExportName(n));
++                if(old!=null)for(File f:old)
++                    if(!f.equals(result) && System.currentTimeMillis()-f.lastModified()>86400000L)f.delete();
++                new android.os.Handler(android.os.Looper.getMainLooper()).post(()->{
++                    try {
++                        Uri uri=Uri.parse("content://"+app.getPackageName()+".diagnostics/"+result.getName());
++                        Intent send=new Intent(Intent.ACTION_SEND).setType("application/zip");
++                        send.putExtra(Intent.EXTRA_STREAM,uri);
++                        send.setClipData(android.content.ClipData.newRawUri("Meowdoku diagnostics",uri));
++                        send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
++                        Intent receipt=new Intent(app,ReportShareReceiver.class)
++                            .setAction(ReportShareReceiver.ACTION).setData(uri)
++                            .putExtra(ReportShareReceiver.SESSION,id)
++                            .putExtra(ReportShareReceiver.THROUGH,through);
++                        int flags=android.app.PendingIntent.FLAG_ONE_SHOT | android.app.PendingIntent.FLAG_UPDATE_CURRENT;
++                        if(android.os.Build.VERSION.SDK_INT>=31)flags|=android.app.PendingIntent.FLAG_MUTABLE;
++                        android.app.PendingIntent callback=android.app.PendingIntent.getBroadcast(app,0,receipt,flags);
++                        Intent chooser=Intent.createChooser(send,"Share detective reports",callback.getIntentSender());
++                        chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_GRANT_READ_URI_PERMISSION);
++                        app.startActivity(chooser);
++                    }catch(RuntimeException e){android.widget.Toast.makeText(app,"Unable to open report sharing",android.widget.Toast.LENGTH_SHORT).show();}
++                });
++            } catch(Exception e) {
++                if(bundle!=null)bundle.delete();
++                android.util.Log.w("MeowdokuHelper","Report export failed",e);
++                new android.os.Handler(android.os.Looper.getMainLooper()).post(()->
++                    android.widget.Toast.makeText(app,"Unable to export reports",android.widget.Toast.LENGTH_SHORT).show());
++            }
++        },"MeowExport").start();
+         return true;
+     }
+ }
+diff --git a/app/src/main/java/com/meowdoku/helper/HelpRecoveryRules.java b/app/src/main/java/com/meowdoku/helper/HelpRecoveryRules.java
+new file mode 100644
+index 0000000..5e5c9a0
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/HelpRecoveryRules.java
+@@ -0,0 +1,29 @@
++package com.meowdoku.helper;
++
++import java.util.Arrays;
++import java.util.List;
++
++/** Conservative warning and board checks, independent of Android. */
++final class HelpRecoveryRules {
++    static boolean lastChance(List<AdExitRules.Caption> captions,int w,int h) {
++        if(w<=0 || h<=w)return false;
++        for(AdExitRules.Caption c:captions) {
++            float x=(c.left+c.right)*.5f,y=(c.top+c.bottom)*.5f;
++            String text=AdExitRules.normalize(c.text);
++            if(x>w*.15f && x<w*.85f && y>h*.2f && y<h*.8f &&
++                    (text.equals("last chance") || text.contains("your last chance") ||
++                     text.contains("one last chance") || text.contains("last chance!")))return true;
++        }
++        return false;
++    }
++    static boolean sameBoard(int a,int[] ar,int b,int[] br) {
++        return a>0 && a==b && ar!=null && br!=null && Arrays.equals(ar,br);
++    }
++    static int firstMissing(int[] columns) {
++        if(columns!=null)for(int i=0;i<columns.length;i++)if(columns[i]>=0 && columns[i]<columns.length)return i;
++        return -1;
++    }
++    static boolean accepted(int row,int col,int[] fixed) {
++        return fixed!=null && row>=0 && row<fixed.length && col>=0 && fixed[row]==col;
++    }
++}
+diff --git a/app/src/main/java/com/meowdoku/helper/ReportNoticeRules.java b/app/src/main/java/com/meowdoku/helper/ReportNoticeRules.java
+index bf95c22..661c7d4 100644
+--- a/app/src/main/java/com/meowdoku/helper/ReportNoticeRules.java
++++ b/app/src/main/java/com/meowdoku/helper/ReportNoticeRules.java
+@@ -2,10 +2,15 @@ package com.meowdoku.helper;
+ 
+ /** A notice belongs to the newest fully saved report, not the watchdog or solve state. */
+ final class ReportNoticeRules {
+-    static boolean pending(String latest,String acknowledged) {
+-        return latest!=null && !latest.equals(acknowledged);
+-    }
+-    static boolean canAcknowledge(String latest,String selected) {
+-        return latest!=null && latest.equals(selected);
++    // Each overlay lifetime owns a fresh, in-memory counter; disk files never
++    // seed it. An old asynchronous write cannot notify a replacement session.
++    static final class Session {
++        private int saved, acknowledged;
++        synchronized void saved() { saved++; }
++        synchronized int total() { return saved; }
++        synchronized int unread() { return saved-acknowledged; }
++        synchronized void acknowledge(int through) {
++            acknowledged=Math.max(acknowledged,Math.min(saved,Math.max(0,through)));
++        }
+     }
+ }
+diff --git a/app/src/main/java/com/meowdoku/helper/ReportShareReceiver.java b/app/src/main/java/com/meowdoku/helper/ReportShareReceiver.java
+index f591f94..7b57c89 100644
+--- a/app/src/main/java/com/meowdoku/helper/ReportShareReceiver.java
++++ b/app/src/main/java/com/meowdoku/helper/ReportShareReceiver.java
+@@ -8,14 +8,14 @@ import android.net.Uri;
+ /** Private callback from Android's share chooser, valid even if overlay is stopped. */
+ public final class ReportShareReceiver extends BroadcastReceiver {
+     static final String ACTION="com.meowdoku.helper.REPORT_SHARE_SELECTED";
+-    static final String REPORT="report_name";
++    static final String SESSION="report_session";
++    static final String THROUGH="report_through";
+     @Override public void onReceive(Context context,Intent intent) {
+         if(intent==null || !ACTION.equals(intent.getAction()))return;
+-        String selected=intent.getStringExtra(REPORT);
++        String id=intent.getStringExtra(SESSION);
+         Uri uri=intent.getData();
+-        if(uri==null || !DiagnosticReport.validName(selected) ||
+-            !selected.equals(uri.getLastPathSegment()) ||
++        if(uri==null || !DiagnosticReport.validExportName(uri.getLastPathSegment()) ||
+             !(context.getPackageName()+".diagnostics").equals(uri.getAuthority()))return;
+-        DiagnosticReport.acknowledge(context,selected);
++        DiagnosticReport.acknowledge(id,intent.getIntExtra(THROUGH,0));
+     }
+ }
+diff --git a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+index 8304ef4..ec9236c 100644
+--- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
++++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+@@ -55,6 +55,8 @@ public class ScreenCaptureService extends Service {
+         ScreenCaptureService a=active;
+         if(a==null || a.finished || a.busy || a.reader==null || !AutoPlaceService.gameVisible()) return false;
+         a.verificationBoard=previous;
++        // Drain a buffered old frame before any new verification.
++        try (Image stale=a.reader.acquireLatestImage()) { } catch(Exception ignored) { }
+         a.verificationCallback=cb;
+         a.busy=true; a.awaitingFrame=true; a.attempts=0;
+         a.handler.postDelayed(a::readImage,150);
+@@ -65,7 +67,8 @@ public class ScreenCaptureService extends Service {
+         if (finished) return;
+         ScreenCheck cb=verificationCallback;
+         verificationCallback=null; verificationBoard=null; awaitingFrame=false; busy=false;
+-        if(cb!=null) cb.accept(screen,board,AutoPlaceService.adDetection(ad));
++        AdExitRules.Detection detection=AutoPlaceService.adDetection(ad);
++        if(cb!=null) cb.accept(detection.lastChance?CompletionDetector.LAST_CHANCE:screen,board,detection);
+     }
+ 
+     public static boolean requestNextBoard() {
+@@ -96,7 +99,8 @@ public class ScreenCaptureService extends Service {
+     private void deliverTransition(int screen,BoardAnalyzer.Result board,AdExitDetector.Scan ad) {
+         ScreenCheck cb=transitionCallback;
+         transitionCallback=null; lightweightAdProbe=false; fastBadgeProbe=false; awaitingFrame=false; busy=false;
+-        if(cb!=null) cb.accept(screen,board,AutoPlaceService.adDetection(ad));
++        AdExitRules.Detection detection=AutoPlaceService.adDetection(ad);
++        if(cb!=null) cb.accept(detection.lastChance?CompletionDetector.LAST_CHANCE:screen,board,detection);
+     }
+     public static boolean fullDisplayCaptureReady() {
+         ScreenCaptureService a=active;
+@@ -282,6 +286,10 @@ public class ScreenCaptureService extends Service {
+     // Diagnostic capture runs on the same handler as ImageReader access.
+     // Do not steal a frame from an outstanding analysis request.
+     static void saveStallDiagnostic(Context context,String status,int completed) {
++        saveIncident(context,status,completed,"No verified puzzle progress for at least "+
++            StallWatchdog.STALL_MS/1000+" seconds (possible stall, not necessarily an error)");
++    }
++    static void saveIncident(Context context,String status,int completed,String reason) {
+         ScreenCaptureService a=active;Bitmap fresh=null;
+         String state="Capture service unavailable",source="No live frame requested";
+         String access=AutoPlaceService.diagnosticState();
+@@ -302,7 +310,7 @@ public class ScreenCaptureService extends Service {
+                 catch(OutOfMemoryError e){source="Image copy unavailable: insufficient memory";}
+             }
+         }
+-        DiagnosticReport.save(context,fresh,source,status,completed,state,access);
++        DiagnosticReport.save(context,fresh,source,status,completed,state,access,reason);
+     }
+ 
+     private Bitmap normalizeCapture(Bitmap raw) {
+@@ -391,10 +399,14 @@ public class ScreenCaptureService extends Service {
+                     try {
+                         int screen=CompletionDetector.detect(screenshot);
+                         BoardAnalyzer.Result board=screen==CompletionDetector.NONE &&
+-                            !CompletionDetector.dim(screenshot) ? BoardAnalyzer.recheck(screenshot, previous) : null;
++                            !CompletionDetector.dim(screenshot) ?
++                            (previous==null?BoardAnalyzer.analyze(screenshot):BoardAnalyzer.recheck(screenshot,previous)) : null;
+                         AdExitDetector.Scan ad=screen==CompletionDetector.NONE && board==null ?
+                             AdExitDetector.inspect(screenshot):null;
+-                        if(ad!=null && diagnosticAllowed) DiagnosticReport.remember(screenshot);
++                        if(diagnosticAllowed) {
++                            DiagnosticReport.remember(screenshot,true);
++                            if(previous==null && board!=null)DiagnosticReport.plan(screenshot,board);
++                        }
+                         handler.post(() -> deliverVerification(screen,board,ad));
+                     } catch (Throwable e) {
+                         android.util.Log.e("MeowdokuHelper", "Placement verification failed", e);
+@@ -424,6 +436,7 @@ public class ScreenCaptureService extends Service {
+                             AdExitDetector.inspect(screenshot):null;
+                         boolean stillAd=ad!=null && (ad.fastBadge!=null || ad.rapidBadge!=null || ad.rapidCountdown || ad.rapidWrapper || ad.labeledNext!=null || ad.busPlayable ||
+                             CompactAdRules.endCardEvidence(ad.captions,ad.width,ad.height,ad.cross,ad.compactEndCard) || AdExitRules.hasEvidence(ad.captions,ad.width,ad.height) ||
++                            AdExitRules.cornerAdCross(ad.captions,ad.width,ad.height,ad.cross)!=null ||
+                             SkipNextRules.evidence(ad.captions,ad.width,ad.height,ad.adChoices,ad.videoHeader,ad.videoCTA,ad.next) ||
+                             (ad.homeAllowed && HomeScreenRules.choose(ad.captions,ad.width,ad.height)!=null));
+                         BoardAnalyzer.Result board=screen==CompletionDetector.NONE && !stillAd &&
+@@ -468,6 +481,7 @@ public class ScreenCaptureService extends Service {
+                         handler.post(() -> {
+                             if (finished || !busy) return;
+                             AdExitRules.Detection detection=AutoPlaceService.adDetection(ad);
++                            if(detection.lastChance) { report("Last chance warning"); return; }
+                             if(detection.target!=null) { reportAd(detection.target); return; }
+                             if(detection.visible) { reportAdWaiting(detection.countdown,detection.backEligible); return; }
+                             if (retryCount >= 2) {
+@@ -487,6 +501,7 @@ public class ScreenCaptureService extends Service {
+                         });
+                         return;
+                     }
++                    if(diagnosticAllowed)DiagnosticReport.plan(screenshot,result);
+                     handler.post(() -> deliver(result));
+                 } catch (Throwable e) {
+                     android.util.Log.e("MeowdokuHelper", "Analysis failed", e);
+diff --git a/app/src/main/java/com/meowdoku/helper/StallWatchdog.java b/app/src/main/java/com/meowdoku/helper/StallWatchdog.java
+index 5e1d18d..264f4b4 100644
+--- a/app/src/main/java/com/meowdoku/helper/StallWatchdog.java
++++ b/app/src/main/java/com/meowdoku/helper/StallWatchdog.java
+@@ -5,7 +5,7 @@ final class StallWatchdog {
+     // A normal long advertisement may run for a full minute.
+     // This deadline is for diagnostics only, not for ad-exit polling.
+     static final long STALL_MS=75000L;
+-    static final int RETAIN=5;
++    static final int RETAIN=50;
+     private boolean running,reported;
+     private int completed;
+     private long since;
+diff --git a/tests/Diagnostics54Test.java b/tests/Diagnostics54Test.java
+index d0f4661..2cccf92 100644
+--- a/tests/Diagnostics54Test.java
++++ b/tests/Diagnostics54Test.java
+@@ -63,7 +63,7 @@ public final class Diagnostics54Test {
+         check(!watchdog.tick(true,0,390000),"New run resets watchdog");
+         check(!watchdog.tick(true,0,464999),"New run receives full grace period");
+         check(watchdog.tick(true,0,465000),"New run can record a stall");
+-        check(StallWatchdog.RETAIN==5,"Bounded report retention");
++        check(StallWatchdog.RETAIN==50,"Bounded report retention");
+         System.out.println("Number Match accessibility-only dismissal, direct modal provenance, one-use authorization and diagnostic watchdog checks passed.");
+     }
+ }
+diff --git a/tests/ReportNotice58Test.java b/tests/ReportNotice58Test.java
+index 1b868e8..7916aa1 100644
+--- a/tests/ReportNotice58Test.java
++++ b/tests/ReportNotice58Test.java
+@@ -3,18 +3,15 @@ package com.meowdoku.helper;
+ public final class ReportNotice58Test {
+     static void check(boolean ok,String message) { if(!ok) throw new AssertionError(message); }
+     public static void main(String[] args) {
+-        String first="meowdoku-diagnostic-1798234588739.zip";
+-        String second="meowdoku-diagnostic-1798234598739.zip";
+-        check(!ReportNoticeRules.pending(null,null),"No saved report: normal cat");
+-        check(ReportNoticeRules.pending(first,null),"New saved ZIP: cat holds report");
+-        check(ReportNoticeRules.pending(first,null),"Solving or restarting does not change notice");
+-        check(!ReportNoticeRules.pending(first,first),"Acknowledged latest report: normal cat");
+-        check(ReportNoticeRules.pending(second,first),"Another report restores alert");
+-        check(!ReportNoticeRules.canAcknowledge(second,first),"Older chooser callback cannot dismiss new report");
+-        check(ReportNoticeRules.canAcknowledge(second,second),"Current report can be acknowledged");
+-        check(!ReportNoticeRules.pending(null,second),"Deleting saved reports clears alert");
+-        check(!ReportNoticeRules.canAcknowledge(null,second),"Stale callback after clear is ignored");
+-        check(!ReportNoticeRules.canAcknowledge(first,null),"Canceled chooser cannot acknowledge");
+-        System.out.println("Persistent report notice, explicit acknowledgment and stale callback protections passed.");
++        ReportNoticeRules.Session s=new ReportNoticeRules.Session();
++        check(s.unread()==0,"Normal cat at startup regardless of stored reports");
++        s.saved();check(s.unread()==1,"Newly saved report alerts");
++        int shown=s.total();
++        s.saved();check(s.unread()==2,"Second report increments");
++        s.acknowledge(shown);check(s.unread()==1,"Reviewing older report retains new alert");
++        s.acknowledge(s.total());check(s.unread()==0,"Review removes alert");
++        s.saved();check(s.unread()==1,"New incident restores report indicator");
++        check(new ReportNoticeRules.Session().unread()==0,"Restart resets badge");
++        System.out.println("Current-session report counts and acknowledgment protections passed.");
+     }
+ }
+diff --git a/tests/SessionHelp59Test.java b/tests/SessionHelp59Test.java
+new file mode 100644
+index 0000000..8ee3d0d
+--- /dev/null
++++ b/tests/SessionHelp59Test.java
+@@ -0,0 +1,35 @@
++package com.meowdoku.helper;
++import java.util.Arrays;
++import java.util.List;
++
++public class SessionHelp59Test {
++    static void check(boolean value,String name) {
++        if(!value)throw new AssertionError(name);
++    }
++    public static void main(String[] args) {
++        ReportNoticeRules.Session session=new ReportNoticeRules.Session();
++        check(session.total()==0 && session.unread()==0,"new session ignores old reports");
++        session.saved();session.saved();
++        check(session.unread()==2,"two distinct saved reports");
++        int exported=session.total();
++        session.saved();
++        session.acknowledge(exported);
++        check(session.unread()==1,"report created during sharing stays unread");
++        session.acknowledge(1);
++        check(session.unread()==1,"stale acknowledgement never rolls back");
++        ReportNoticeRules.Session fresh=new ReportNoticeRules.Session();
++        check(fresh.unread()==0 && fresh.total()==0,"fresh session count zero");
++        session.saved();
++        check(fresh.unread()==0,"old writer cannot affect new session");
++        check(HelpRecoveryRules.sameBoard(7,new int[]{0,1},7,new int[]{0,1}),"stable board");
++        check(!HelpRecoveryRules.sameBoard(7,new int[]{0,1},7,new int[]{1,0}),"different partition");
++        check(HelpRecoveryRules.firstMissing(new int[]{-1,2,0})==1,"select first missing cell");
++        check(!HelpRecoveryRules.accepted(1,2,new int[]{-1,-1,-1}),"unconfirmed tap");
++        check(HelpRecoveryRules.accepted(1,2,new int[]{-1,2,-1}),"confirmed first placement");
++        AdExitRules.Caption warning=new AdExitRules.Caption("This is your last chance!",300,1000,1000,1200,false,false);
++        check(HelpRecoveryRules.lastChance(List.of(warning),1440,3120),"central warning");
++        AdExitRules.Caption footer=new AdExitRules.Caption("Last chance!",300,2900,1000,3000,false,false);
++        check(!HelpRecoveryRules.lastChance(List.of(footer),1440,3120),"don't mistake footer for warning");
++        System.out.println("SessionHelp59Test passed");
++    }
++}
