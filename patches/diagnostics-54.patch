@@ -1,0 +1,751 @@
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -69,16 +69,46 @@
+     // transition may create a generic, expiring, one-use panel lease.
+     private boolean observeForeground(AccessibilityNodeInfo root) {
+         String pkg=packageOf(root); int window=root.getWindowId(); long t=now();
++        if(getPackageName().equals(pkg)) return false;
+         boolean direct=gameOrigin.observe(pkg,window,t);
+         boolean existing=storeSession.active(t);
+         if(direct && !existing) storeSession.armManualPanel(t,window);
++        else if(!existing && StoreExitRules.STORE.equals(pkg) && gameOrigin.canClaimModal() &&
++            gameOrigin.claimModal(pkg,window,gameBelowPlay(window))) storeSession.armManualPanel(t,window);
+         return storeSession.observeWindow(pkg,window,t);
++    }
++    private boolean gameBelowPlay(int playWindow) {
++        java.util.List<android.view.accessibility.AccessibilityWindowInfo> windows;
++        try {windows=getWindows();} catch(RuntimeException e) {return false;}
++        if(windows==null) return false;
++        try {
++            int playLayer=Integer.MIN_VALUE;
++            for(android.view.accessibility.AccessibilityWindowInfo w:windows)
++                if(w.getId()==playWindow && w.getType()==android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION)
++                    playLayer=w.getLayer();
++            if(playLayer==Integer.MIN_VALUE) return false;
++            // Require Meowdoku to be the nearest underlying application.
++            android.view.accessibility.AccessibilityWindowInfo below=null;
++            for(android.view.accessibility.AccessibilityWindowInfo w:windows)
++                if(w.getType()==android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION &&
++                    w.getLayer()<playLayer && (below==null || w.getLayer()>below.getLayer())) below=w;
++            if(below==null) return false;
++            AccessibilityNodeInfo root=below.getRoot();
++            if(root==null) return false;
++            try { return StoreExitRules.GAME.equals(packageOf(root)); }
++            finally {root.recycle();}
++        } catch(RuntimeException e) {return false;}
++        finally {
++            for(android.view.accessibility.AccessibilityWindowInfo w:windows) w.recycle();
++        }
+     }
+     @Override public void onAccessibilityEvent(AccessibilityEvent e) {
+         if(gameOrigin.enabled() || storeSession.active(now())) {
+             CharSequence eventPackage=e.getPackageName();
+             if(eventPackage!=null && eventPackage.length()>0) {
+                 String pkg=eventPackage.toString();
++                // Our own non-focusable cat and bubble are not app switches.
++                if(getPackageName().equals(pkg)) return;
+                 gameOrigin.windowEvent(pkg);
+                 if(!StoreExitRules.GAME.equals(pkg) && !StoreExitRules.STORE.equals(pkg) &&
+                     !getPackageName().equals(pkg)) storeSession.cancel();
+@@ -202,8 +232,11 @@
+             AdExitRules.Target close=null;
+             if(a.storeSession.panel()) {
+                 close=StoreExitRules.panelClose(scan.captions,scan.width,scan.height,scan.cross);
++                DiagnosticReport.recognition("Play screen",scan,close,
++                    close==null?"Panel layout or close not verified":"Verified Play panel candidate");
+                 if(!a.storeSession.confirmPanel(packageOf(root),expectedWindow,now(),close)) return;
+             } else if(!a.storeSession.confirm(packageOf(root),expectedWindow,now(),listing)) return;
++            a.gameOrigin.consumeModal();
+             AccessibilityNodeInfo current=a.getRootInActiveWindow();
+             if(current==null) return;
+             try {
+@@ -216,6 +249,67 @@
+             android.util.Log.w("MeowdokuHelper","Store dismissal unavailable",e);
+         } finally { root.recycle(); }
+     }
++    public static boolean probeAccessibleStore() {
++        AutoPlaceService a=active;
++        if(a==null || a.running) return false;
++        int window=storeWindow();
++        if(window<0) return false;
++        AccessibilityNodeInfo root=a.getRootInActiveWindow();
++        if(root==null) return false;
++        try {
++            if(!StoreExitRules.STORE.equals(packageOf(root)) || root.getWindowId()!=window) return false;
++            android.util.DisplayMetrics dm=new android.util.DisplayMetrics();
++            ((android.view.WindowManager)a.getSystemService(WINDOW_SERVICE)).getDefaultDisplay().getRealMetrics(dm);
++            AdExitDetector.Scan scan=new AdExitDetector.Scan(dm.widthPixels,dm.heightPixels);
++            collectAdCaptions(root,scan,new int[]{0},0);
++            AdExitRules.Target close=StoreExitRules.accessiblePanelClose(scan.captions,scan.width,scan.height);
++            DiagnosticReport.recognition("Play accessibility",scan,close,
++                close==null?"No verified accessible Close + listing layout":"Verified Play close candidate");
++            if(close==null) return false;
++            boolean allowed=a.storeSession.panel()?
++                a.storeSession.confirmPanel(packageOf(root),window,now(),close):
++                a.storeSession.confirm(packageOf(root),window,now(),
++                    StoreExitRules.listing(scan.captions,scan.width,scan.height,a.storeSession.bus()));
++            if(!allowed) return a.storeSession.panel() || StoreExitRules.listing(scan.captions,scan.width,scan.height,a.storeSession.bus());
++            a.gameOrigin.consumeModal();
++            AccessibilityNodeInfo current=a.getRootInActiveWindow();
++            if(current==null) return true;
++            try {
++                if(!StoreExitRules.STORE.equals(packageOf(current)) || current.getWindowId()!=window) return true;
++                boolean clicked=clickStoreClose(current,scan.width,scan.height,new int[]{0},window,close);
++                if(!clicked && currentStoreWindow(window))
++                    clicked=a.performGlobalAction(GLOBAL_ACTION_BACK);
++                DiagnosticReport.event("Verified Play accessibility dismissal submitted="+clicked);
++            } finally {current.recycle();}
++            return true;
++        } catch(RuntimeException e) {
++            DiagnosticReport.event("Play accessibility probe failed: "+e.getClass().getSimpleName());
++            return false;
++        } finally {root.recycle();}
++    }
++    static String diagnosticState() {
++        AutoPlaceService a=active;
++        if(a==null) return "Accessibility unavailable";
++        AccessibilityNodeInfo root=a.getRootInActiveWindow();
++        String pkg="unavailable"; int window=-1;
++        if(root!=null) {
++            try {
++                String p=packageOf(root);window=root.getWindowId();
++                pkg=StoreExitRules.GAME.equals(p)?"Meowdoku":StoreExitRules.STORE.equals(p)?"Google Play":"Other window (not inspected)";
++            } finally {root.recycle();}
++        }
++        return "Foreground="+pkg+"; window="+window+"; "+a.storeSession.diagnostic(now());
++    }
++    static boolean diagnosticFrameAllowed() {
++        AutoPlaceService a=active;if(a==null)return false;
++        AccessibilityNodeInfo root=a.getRootInActiveWindow();
++        if(root==null)return false;
++        try {
++            String p=packageOf(root);
++            return StoreExitRules.GAME.equals(p) || (StoreExitRules.STORE.equals(p) &&
++                (a.storeSession.active(now()) || a.gameOrigin.canClaimModal()));
++        } finally {root.recycle();}
++    }
+     private static boolean currentStoreWindow(int expectedWindow) {
+         AutoPlaceService a=active;
+         if(a==null || a.running) return false;
+@@ -230,7 +324,7 @@
+             android.graphics.Rect b=new android.graphics.Rect(); node.getBoundsInScreen(b);
+             for(CharSequence label:new CharSequence[]{node.getText(),node.getContentDescription()}) {
+                 String s=AdExitRules.normalize(label==null?"":label.toString());
+-                if((s.equals("close") || s.equals("close google play") || s.equals("dismiss") || AdExitRules.crossLabel(s)) &&
++                if(StoreExitRules.closeLabel(s) &&
+                     b.centerX()>=w*.84 && b.centerY()>=h*.19 && b.centerY()<=h*.35 &&
+                     b.width()>0 && b.width()<w*.18 && b.height()>0 && b.height()<h*.12 &&
+                     (verifiedClose==null || (Math.abs(b.centerX()-verifiedClose.x)<=w*.035f &&
+@@ -259,9 +353,9 @@
+     static AdExitRules.Detection adDetection(AdExitDetector.Scan scan) {
+         AutoPlaceService service=active;
+         if(scan==null || service==null || !service.inGame()) return AdExitRules.Detection.NONE;
+-        if(scan.rapidCountdown) return new AdExitRules.Detection(true,null,true,false);
+-        if(scan.rapidBadge!=null) return new AdExitRules.Detection(true,scan.rapidBadge,false,false);
+-        if(scan.fastBadge!=null) return new AdExitRules.Detection(true,scan.fastBadge,false,false);
++        if(scan.rapidCountdown) {DiagnosticReport.recognition("Game ad",scan,null,"Countdown");return new AdExitRules.Detection(true,null,true,false);}
++        if(scan.rapidBadge!=null) {DiagnosticReport.recognition("Game ad",scan,scan.rapidBadge,"Rapid Next candidate");return new AdExitRules.Detection(true,scan.rapidBadge,false,false);}
++        if(scan.fastBadge!=null) {DiagnosticReport.recognition("Game ad",scan,scan.fastBadge,"Google Play skip candidate");return new AdExitRules.Detection(true,scan.fastBadge,false,false);}
+         AccessibilityNodeInfo root=service.getRootInActiveWindow();
+         if(root==null) return AdExitRules.Detection.NONE;
+         try {
+@@ -303,6 +397,7 @@
+             target=RapidNextRules.reveal(scan.width,scan.height,true,scan.captions);
+         if(scan.busPlayable && target==null && !AdExitRules.hasCountdown(scan.captions,scan.height))
+             target=new AdExitRules.Target(FastPlayableRules.BUS_REVEAL,scan.width*.50f,scan.height*.435f,scan.width,scan.height,30);
++        DiagnosticReport.recognition("Game ad",scan,target,target!=null?"Exit/home candidate":AdExitRules.hasCountdown(scan.captions,scan.height)?"Countdown":"No verified target");
+         return new AdExitRules.Detection(
+             adEvidence || nextEvidence || scan.busPlayable,
+             target,
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -30,6 +30,18 @@
+     private Handler handler;
+     private Runnable hideBubble;
+     private boolean scanInProgress = false;
++    private final StallWatchdog stallWatchdog=new StallWatchdog();
++    private String lastStatus="Starting helper";
++    private final Runnable stallCheck=new Runnable() {
++        @Override public void run() {
++            boolean active=continuousRunning || singleAdRecovery || verifyingPlacement || scanInProgress;
++            DiagnosticReport.monitor(active);
++            if(stallWatchdog.tick(active,levelsCompleted,android.os.SystemClock.elapsedRealtime())) {
++                ScreenCaptureService.saveStallDiagnostic(CatOverlayService.this,lastStatus,levelsCompleted);
++            }
++            handler.postDelayed(this,1000);
++        }
++    };
+ 
+     private final BroadcastReceiver receiver = new BroadcastReceiver() {
+         @Override
+@@ -140,6 +152,7 @@
+ 
+         manager = (WindowManager)getSystemService(WINDOW_SERVICE);
+         handler = new Handler(Looper.getMainLooper());
++        handler.postDelayed(stallCheck,1000);
+ 
+         IntentFilter filter = new IntentFilter();
+         filter.addAction("com.meowdoku.helper.SCAN_PROGRESS");
+@@ -370,6 +383,10 @@
+             return;
+         }
+         if(bubble!=null) bubble.setVisibility(View.INVISIBLE);
++        if(AutoPlaceService.probeAccessibleStore()) {
++            handler.postDelayed(()->watchExpectedStore(active,recheck,stop),350);
++            return;
++        }
+         if(!ScreenCaptureService.requestStoreProbe(()->{
+             if(active.getAsBoolean()) handler.postDelayed(()->watchExpectedStore(active,recheck,stop),500);
+             else AutoPlaceService.cancelStoreRecovery();
+@@ -442,6 +459,8 @@
+         if(bubble!=null) bubble.setVisibility(View.INVISIBLE);
+         setCatState(R.drawable.cat_scanning);
+         int decision=(home?homeGate:adGate).observe(ad);
++        DiagnosticReport.event("Candidate "+ad.label+" @ "+ad.x+","+ad.y+
++            ": "+(decision==AdExitRules.Gate.TAP?"confirmed":decision==AdExitRules.Gate.WAIT?"waiting for second observation":"retry limit"));
+         if(decision==AdExitRules.Gate.BLOCKED) {
+             if(persistentRunning) scheduleAdProbe(active,recheck,stop,3500,true);
+             else stop.run();
+@@ -632,6 +651,7 @@
+         handler.postDelayed(sadReset,3000);
+         if(continuousRunning) {
+             levelsCompleted++;
++            stallWatchdog.progress(levelsCompleted,android.os.SystemClock.elapsedRealtime());
+             waitForCompletion();
+         } else {
+             String timings="";
+@@ -854,8 +874,8 @@
+     // It also works after updating, when the old skip lease is no longer valid.
+     private void closeCurrentPlayPanel() {
+         if(!autoPlace || !AutoPlaceService.available()) { showBubble("Enable automatic placement first."); return; }
+-        if(!ScreenCaptureService.fullDisplayCaptureReady()) {
+-            showBubble("Enable full-screen capture, then retry Close Play ad panel."); return;
++        if(ScreenCaptureService.captureState()!=2) {
++            showBubble("Prepare Meowdoku screen capture first, then retry Close Play ad panel."); return;
+         }
+         resetAdState();
+         if(!AutoPlaceService.armCurrentPlayPanel()) { showBubble("No Google Play panel is active."); return; }
+@@ -944,6 +964,24 @@
+                 handler.postDelayed(this::closeCurrentPlayPanel,350);
+             });
+         }
++        android.widget.Button diagnostics = new android.widget.Button(this);
++        int reportCount=DiagnosticReport.reports(this).length;
++        diagnostics.setText("Share last diagnostic ("+reportCount+" saved)");
++        menu.addView(diagnostics);
++        diagnostics.setOnClickListener(v->{
++            exitMenu.dismiss();
++            try {
++                if(!DiagnosticReport.share(this)) showBubble("No saved diagnostic yet.");
++            } catch(RuntimeException e) { showBubble("Unable to open diagnostic sharing."); }
++        });
++        android.widget.Button clearDiagnostics = new android.widget.Button(this);
++        clearDiagnostics.setText("Clear saved diagnostics");
++        menu.addView(clearDiagnostics);
++        clearDiagnostics.setOnClickListener(v->{
++            exitMenu.dismiss();
++            DiagnosticReport.clear(this);
++            showBubble("Saved diagnostics cleared.");
++        });
+         android.widget.Button exit = new android.widget.Button(this);
+         exit.setText("Exit Helper");
+         android.widget.Button cancel = new android.widget.Button(this);
+@@ -1004,6 +1042,8 @@
+ 
+     private void showBubble(String message) {
+         if (message == null || bubble == null) return;
++        lastStatus=message;
++        DiagnosticReport.event(message);
+         if (hideBubble != null) handler.removeCallbacks(hideBubble);
+         bubble.setText(message);
+         positionBubble();
+@@ -1135,6 +1175,7 @@
+ 
+     @Override
+     public void onDestroy() {
++        DiagnosticReport.monitor(false);
+         AutoPlaceService.cancelStoreRecovery();
+         continuousRunning=false; continuousToken++;
+         singleAdRecovery=false; singleAdToken++;
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/DiagnosticProvider.java
+@@ -0,0 +1,44 @@
++package com.meowdoku.helper;
++
++import android.content.ContentProvider;
++import android.content.ContentValues;
++import android.database.Cursor;
++import android.database.MatrixCursor;
++import android.net.Uri;
++import android.os.ParcelFileDescriptor;
++import android.provider.OpenableColumns;
++import java.io.File;
++import java.io.FileNotFoundException;
++
++/** Read-only URI grants for user-selected reports in the private directory. */
++public final class DiagnosticProvider extends ContentProvider {
++    @Override public boolean onCreate(){return true;}
++    private File file(Uri uri) throws FileNotFoundException {
++        if(uri==null || uri.getPathSegments().size()!=1 ||
++            !DiagnosticReport.validName(uri.getLastPathSegment()))throw new FileNotFoundException("Invalid report");
++        File f=new File(DiagnosticReport.directory(getContext()),uri.getLastPathSegment());
++        if(!f.isFile())throw new FileNotFoundException("Report is gone");
++        return f;
++    }
++    @Override public String getType(Uri uri){return "application/zip";}
++    @Override public Cursor query(Uri uri,String[] projection,String selection,String[] args,String sort) {
++        String[] cols=projection==null?new String[]{OpenableColumns.DISPLAY_NAME,OpenableColumns.SIZE}:projection;
++        MatrixCursor c=new MatrixCursor(cols,1);
++        try {
++            File f=file(uri);Object[] row=new Object[cols.length];
++            for(int i=0;i<cols.length;i++){
++                if(OpenableColumns.DISPLAY_NAME.equals(cols[i]))row[i]=f.getName();
++                else if(OpenableColumns.SIZE.equals(cols[i]))row[i]=f.length();
++            }
++            c.addRow(row);
++        } catch(FileNotFoundException ignored){}
++        return c;
++    }
++    @Override public ParcelFileDescriptor openFile(Uri uri,String mode)throws FileNotFoundException {
++        if(!"r".equals(mode))throw new FileNotFoundException("Read only");
++        return ParcelFileDescriptor.open(file(uri),ParcelFileDescriptor.MODE_READ_ONLY);
++    }
++    @Override public Uri insert(Uri uri,ContentValues values){throw new UnsupportedOperationException();}
++    @Override public int delete(Uri uri,String selection,String[] args){throw new UnsupportedOperationException();}
++    @Override public int update(Uri uri,ContentValues values,String selection,String[] args){throw new UnsupportedOperationException();}
++}
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+@@ -0,0 +1,147 @@
++package com.meowdoku.helper;
++
++import android.content.Context;
++import android.content.Intent;
++import android.graphics.Bitmap;
++import android.net.Uri;
++import android.os.SystemClock;
++import java.io.File;
++import java.io.FileOutputStream;
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayDeque;
++import java.util.Arrays;
++import java.util.Comparator;
++import java.util.zip.ZipEntry;
++import java.util.zip.ZipOutputStream;
++
++/** Private local reports. No network, no external storage, no screenshots
++ * of unrecognized foreground applications. Images are only received frames,
++ * never reconstructed or generated placeholders. */
++final class DiagnosticReport {
++    private static final String DIR="detective-diagnostics";
++    private static final String PREFIX="meowdoku-diagnostic-";
++    private static final ArrayDeque<String> events=new ArrayDeque<>();
++    private static boolean monitoring,writing;
++    private static long lastFrameAt=-1;
++    private static Bitmap lastFrame;
++    private static String recognition="No recognition yet";
++    private static long lastRecognitionAt=-1;
++    static synchronized void monitor(boolean active) {
++        if(monitoring==active)return;
++        monitoring=active;
++        if(lastFrame!=null){lastFrame.recycle();lastFrame=null;}
++        lastFrameAt=-1;lastRecognitionAt=-1;recognition="No recognition yet";
++        events.clear();
++    }
++    static synchronized void event(String s) {
++        if(!monitoring || s==null)return;
++        if(events.size()>=45)events.removeFirst();
++        events.addLast(SystemClock.elapsedRealtime()+" ms: "+s.replace('\n',' '));
++    }
++    static synchronized void recognition(String source,AdExitDetector.Scan scan,
++            AdExitRules.Target target,String reason) {
++        if(!monitoring || scan==null)return;
++        StringBuilder b=new StringBuilder(source+": "+reason+"\n");
++        b.append("Candidate: ").append(target==null?"none":target.label+" @ "+target.x+","+target.y).append('\n');
++        b.append("Frame dimensions: ").append(scan.width).append('x').append(scan.height).append('\n');
++        b.append("Visual X: ").append(scan.cross==null?"none":scan.cross.x+","+scan.cross.y)
++         .append("; Next: ").append(scan.next==null?"none":scan.next.x+","+scan.next.y)
++         .append("; SDK ad wrapper: ").append(scan.rapidWrapper)
++         .append("; adChoices: ").append(scan.adChoices).append('\n');
++        b.append("Recognized captions (OCR or accessibility):\n");
++        int n=0;
++        for(AdExitRules.Caption c:scan.captions) {
++            if(n++>=65)break;
++            b.append(c.accessible?"AX ":"OCR ").append(c.clickable?"clickable ":"")
++             .append(c.left).append(',').append(c.top).append('-').append(c.right).append(',').append(c.bottom)
++             .append(": ").append(c.text.replace('\n',' ')).append('\n');
++        }
++        recognition=b.toString();lastRecognitionAt=SystemClock.elapsedRealtime();
++        event(source+": "+reason);
++    }
++    // Remember only failed-board/ad analysis, not every successful puzzle.
++    // A single copy in RAM, rate limited, is freed when the helper stops.
++    static synchronized void remember(Bitmap b) {
++        long now=SystemClock.elapsedRealtime();
++        if(!monitoring || b==null || b.isRecycled() ||
++            (lastFrameAt>=0 && now-lastFrameAt<2000))return;
++        try {
++            Bitmap copy=b.copy(Bitmap.Config.ARGB_8888,false);
++            if(copy==null)return;
++            if(lastFrame!=null)lastFrame.recycle();
++            lastFrame=copy;lastFrameAt=now;
++        } catch(RuntimeException | OutOfMemoryError ignored){}
++    }
++    static synchronized void save(Context context,Bitmap fresh,String frameState,String status,int completed,
++            String captureState,String accessState) {
++        if(writing) {if(fresh!=null)fresh.recycle();return;}
++        writing=true;
++        final Context app=context.getApplicationContext();
++        final long now=SystemClock.elapsedRealtime();
++        Bitmap selected=fresh;
++        String source=frameState;
++        if(selected==null && lastFrame!=null) {
++            try {
++                selected=lastFrame.copy(Bitmap.Config.ARGB_8888,false);
++                if(selected!=null)source+="\nLast analyzed frame saved instead; age="+(now-lastFrameAt)+" ms (not a live screenshot).";
++            } catch(RuntimeException | OutOfMemoryError ignored){}
++        }
++        if(selected==null)source+="\nNo image available. This report contains only metadata.";
++        final Bitmap image=selected;
++        final StringBuilder body=new StringBuilder("Meowdoku Helper v0.54 diagnostic\n");
++        body.append("Captured at: ").append(new java.util.Date()).append('\n');
++        body.append("Reason: no verified puzzle progress for 30 seconds\n");
++        body.append("Completed puzzles: ").append(completed).append("\nLast helper status: ").append(status).append('\n');
++        body.append(captureState).append('\n').append(accessState).append('\n').append(source).append('\n');
++        body.append("Last recognition age: ").append(lastRecognitionAt<0?"none":(now-lastRecognitionAt)+" ms").append("\n");
++        body.append(recognition).append("\nRecent decisions:\n");
++        for(String e:events)body.append(e).append('\n');
++        new Thread(()->{
++            File dir=directory(app);File temp=null;
++            try {
++                if(!dir.isDirectory() && !dir.mkdirs())throw new java.io.IOException("Cannot create local report directory");
++                String base=PREFIX+System.currentTimeMillis();
++                temp=new File(dir,base+".tmp");
++                try(ZipOutputStream zip=new ZipOutputStream(new FileOutputStream(temp))) {
++                    zip.putNextEntry(new ZipEntry("report.txt"));
++                    zip.write(body.toString().getBytes(StandardCharsets.UTF_8));zip.closeEntry();
++                    if(image!=null) {
++                        zip.putNextEntry(new ZipEntry("screen.png"));
++                        if(!image.compress(Bitmap.CompressFormat.PNG,100,zip))throw new java.io.IOException("PNG write failed");
++                        zip.closeEntry();
++                    }
++                }
++                if(!temp.renameTo(new File(dir,base+".zip")))throw new java.io.IOException("Report rename failed");
++                File[] files=reports(app);
++                for(int i=StallWatchdog.RETAIN;i<files.length;i++)files[i].delete();
++            } catch(Exception e) {
++                android.util.Log.w("MeowdokuHelper","Diagnostic save failed",e);
++                if(temp!=null)temp.delete();
++            } finally {
++                if(image!=null)image.recycle();
++                synchronized(DiagnosticReport.class){writing=false;}
++            }
++        },"MeowDiagnostic").start();
++    }
++    static File directory(Context c){return new File(c.getFilesDir(),DIR);}
++    static boolean validName(String name){return name!=null && name.matches(PREFIX+"[0-9]+\\.zip");}
++    static File[] reports(Context c) {
++        File[] files=directory(c).listFiles((dir,name)->validName(name));
++        if(files==null)return new File[0];
++        Arrays.sort(files,Comparator.comparing(File::getName).reversed());
++        return files;
++    }
++    static void clear(Context c){for(File f:reports(c))f.delete();}
++    static boolean share(Context c) {
++        File[] reports=reports(c);if(reports.length==0)return false;
++        Uri uri=Uri.parse("content://"+c.getPackageName()+".diagnostics/"+reports[0].getName());
++        Intent send=new Intent(Intent.ACTION_SEND).setType("application/zip");
++        send.putExtra(Intent.EXTRA_STREAM,uri);
++        send.setClipData(android.content.ClipData.newRawUri("Meowdoku diagnostic",uri));
++        send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
++        Intent chooser=Intent.createChooser(send,"Share detective diagnostic");
++        chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_GRANT_READ_URI_PERMISSION);
++        c.startActivity(chooser);
++        return true;
++    }
++}
+--- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
++++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+@@ -268,6 +268,43 @@
+         }
+     }
+ 
++    private static Bitmap copyImage(Image image) {
++        Image.Plane plane=image.getPlanes()[0];
++        ByteBuffer buffer=plane.getBuffer();
++        int pixelStride=plane.getPixelStride(),rowStride=plane.getRowStride();
++        int padding=rowStride-pixelStride*image.getWidth();
++        Bitmap padded=Bitmap.createBitmap(image.getWidth()+padding/pixelStride,image.getHeight(),Bitmap.Config.ARGB_8888);
++        padded.copyPixelsFromBuffer(buffer);
++        Bitmap raw=Bitmap.createBitmap(padded,0,0,image.getWidth(),image.getHeight());
++        if(padded!=raw)padded.recycle();
++        return raw;
++    }
++    // Diagnostic capture runs on the same handler as ImageReader access.
++    // Do not steal a frame from an outstanding analysis request.
++    static void saveStallDiagnostic(Context context,String status,int completed) {
++        ScreenCaptureService a=active;Bitmap fresh=null;
++        String state="Capture service unavailable",source="No live frame requested";
++        String access=AutoPlaceService.diagnosticState();
++        if(a!=null&&!a.finished&&a.reader!=null) {
++            state="Capture visible="+a.captureVisible+"; content="+a.capturedW+"x"+a.capturedH+
++                "; reader="+a.reader.getWidth()+"x"+a.reader.getHeight()+"; mapped="+a.mappingReady+
++                "; busy="+a.busy+"; awaiting="+a.awaitingFrame;
++            if(!AutoPlaceService.diagnosticFrameAllowed())source="Foreground is not a verified game/ad window; new capture withheld";
++            else if(a.busy&&a.awaitingFrame)source="Capture request in flight; no competing image read";
++            else {
++                try(Image img=a.reader.acquireLatestImage()) {
++                    if(img!=null) {
++                        fresh=copyImage(img);
++                        source=a.captureVisible?"Raw ImageReader buffer at diagnostic time":
++                            "Raw ImageReader buffer while Android reports capture hidden (may be stale)";
++                    } else source="ImageReader returned no image";
++                } catch(Exception e) {source="ImageReader unavailable: "+e.getClass().getSimpleName();}
++                catch(OutOfMemoryError e){source="Image copy unavailable: insufficient memory";}
++            }
++        }
++        DiagnosticReport.save(context,fresh,source,status,completed,state,access);
++    }
++
+     private Bitmap normalizeCapture(Bitmap raw) {
+         int w=raw.getWidth(),h=raw.getHeight(),cw=capturedW,ch=capturedH;
+         if(cw<=0 || ch<=0) return null;
+@@ -289,6 +326,7 @@
+         if (finished || reader == null) return;
+         if(!captureVisible) {
+             mappingReady=false;
++            DiagnosticReport.event("Android reports selected capture not visible");
+             if(storeCallback!=null) { deliverStore(null,storeWindowId); return; }
+             if(++attempts<12) { handler.postDelayed(this::readImage,250); return; }
+             report("Selected capture is not visible. Return to Meowdoku."); return;
+@@ -317,20 +355,8 @@
+                 busy = false;
+                 return;
+             }
+-            Image.Plane plane = image.getPlanes()[0];
+-            ByteBuffer buffer = plane.getBuffer();
+-            int pixelStride = plane.getPixelStride();
+-            int rowStride = plane.getRowStride();
+-            int padding = rowStride - pixelStride * image.getWidth();
+-
+-            Bitmap padded = Bitmap.createBitmap(
+-                image.getWidth() + padding / pixelStride,
+-                image.getHeight(), Bitmap.Config.ARGB_8888);
+-            padded.copyPixelsFromBuffer(buffer);
+-
+-            Bitmap raw = Bitmap.createBitmap(
+-                padded, 0, 0, image.getWidth(), image.getHeight());
+-            if (padded != raw) padded.recycle();
++            final boolean diagnosticAllowed=AutoPlaceService.diagnosticFrameAllowed();
++            Bitmap raw=copyImage(image);
+             final Bitmap screenshot=storeCallback!=null?raw:normalizeCapture(raw);
+             if(screenshot==null) {
+                 raw.recycle(); mappingReady=false;
+@@ -347,6 +373,7 @@
+                 new Thread(()->{
+                     try {
+                         AdExitDetector.Scan ad=AdExitDetector.inspectStore(screenshot);
++                        if(diagnosticAllowed) DiagnosticReport.remember(screenshot);
+                         handler.post(()->deliverStore(ad,window));
+                     } catch(Throwable e) {
+                         handler.post(()->deliverStore(null,window));
+@@ -367,6 +394,7 @@
+                             !CompletionDetector.dim(screenshot) ? BoardAnalyzer.recheck(screenshot, previous) : null;
+                         AdExitDetector.Scan ad=screen==CompletionDetector.NONE && board==null ?
+                             AdExitDetector.inspect(screenshot):null;
++                        if(ad!=null && diagnosticAllowed) DiagnosticReport.remember(screenshot);
+                         handler.post(() -> deliverVerification(screen,board,ad));
+                     } catch (Throwable e) {
+                         android.util.Log.e("MeowdokuHelper", "Placement verification failed", e);
+@@ -384,6 +412,7 @@
+                     try {
+                         if(fast) {
+                             AdExitDetector.Scan ad=AdExitDetector.inspectFastBadge(screenshot);
++                            if(diagnosticAllowed) DiagnosticReport.remember(screenshot);
+                             handler.post(()->deliverTransition(CompletionDetector.NONE,null,ad));
+                             return;
+                         }
+@@ -402,6 +431,7 @@
+                         if(screen==CompletionDetector.NONE && board==null && ad==null)
+                             ad=AdExitDetector.inspect(screenshot);
+                         final AdExitDetector.Scan resultAd=board==null?ad:null;
++                        if(resultAd!=null && diagnosticAllowed) DiagnosticReport.remember(screenshot);
+                         handler.post(() -> deliverTransition(screen,board,resultAd));
+                     } catch(Throwable e) {
+                         android.util.Log.w("MeowdokuHelper","Transition scan failed",e);
+@@ -434,6 +464,7 @@
+                         BoardAnalyzer.analyze(screenshot, message -> handler.post(() -> { if (!finished && busy) progress(message); }));
+                     if (result == null || result.solution == null) {
+                         AdExitDetector.Scan ad=lookForAd ? AdExitDetector.inspect(screenshot):null;
++                        if(diagnosticAllowed) DiagnosticReport.remember(screenshot);
+                         handler.post(() -> {
+                             if (finished || !busy) return;
+                             AdExitRules.Detection detection=AutoPlaceService.adDetection(ad);
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/StallWatchdog.java
+@@ -0,0 +1,23 @@
++package com.meowdoku.helper;
++
++/** One report per stall, rearmed only by actual progress or a new run. */
++final class StallWatchdog {
++    static final long STALL_MS=30000L;
++    static final int RETAIN=5;
++    private boolean running,reported;
++    private int completed;
++    private long since;
++    boolean tick(boolean active,int levels,long now) {
++        if(!active) {running=false;reported=false;return false;}
++        if(!running || completed!=levels || now<since) {
++            running=true;completed=levels;since=now;reported=false;
++        }
++        if(reported || now-since<STALL_MS)return false;
++        reported=true;
++        return true;
++    }
++    void progress(int levels,long now) {
++        if(!running)return;
++        completed=levels;since=now;reported=false;
++    }
++}
+--- a/app/src/main/java/com/meowdoku/helper/StoreExitRules.java
++++ b/app/src/main/java/com/meowdoku/helper/StoreExitRules.java
+@@ -15,30 +15,41 @@
+     // the origin even if the active-root package has not refreshed yet.
+     static final class GameOrigin {
+         static final long FRESH_MS=6000L;
+-        private boolean enabled,blocked;
++        private boolean enabled,blocked,modalOrigin;
+         private long lastGame=-1;
+-        void start() { enabled=true; blocked=false; lastGame=-1; }
+-        void stop() { enabled=false; blocked=true; lastGame=-1; }
++        void start() { enabled=true; blocked=false; modalOrigin=false; lastGame=-1; }
++        void stop() { enabled=false; blocked=true; modalOrigin=false; lastGame=-1; }
+         boolean enabled() { return enabled; }
+         void forget() { lastGame=-1; }
+         void windowEvent(String pkg) {
+             if(!enabled || pkg==null || pkg.isEmpty()) return;
+             if(GAME.equals(pkg)) blocked=false;
+-            else if(!STORE.equals(pkg)) { blocked=true; forget(); }
++            else if(!STORE.equals(pkg)) { blocked=true; modalOrigin=false; forget(); }
+         }
+         boolean observe(String pkg,int window,long now) {
+             if(!enabled || pkg==null || pkg.isEmpty()) return false;
+             if(GAME.equals(pkg)) {
+-                if(!blocked && window>=0) lastGame=now;
++                if(!blocked && window>=0) { lastGame=now; modalOrigin=true; }
+                 return false;
+             }
+             boolean direct=STORE.equals(pkg) && !blocked && window>=0 &&
+                 lastGame>=0 && now>=lastGame && now-lastGame<FRESH_MS;
+             // Consume once. An unchanged Play window cannot renew this
+             // grant; a new actual Meowdoku foreground event is required.
++            if(!STORE.equals(pkg)) modalOrigin=false;
+             blocked=true; forget();
+             return direct;
+         }
++        // A fresh actual Play modal with the previously confirmed Meowdoku
++        // window still underneath can recover once even if the short
++        // transition lease expired or the Android event arrived late.
++        boolean canClaimModal() {return enabled && modalOrigin;}
++        boolean claimModal(String pkg,int window,boolean gameBehind) {
++            if(!canClaimModal() || !STORE.equals(pkg) || window<0 || !gameBehind) return false;
++            modalOrigin=false;
++            return true;
++        }
++        void consumeModal() {modalOrigin=false;}
+     }
+     static final class Session {
+         private long armedAt=-1;
+@@ -56,6 +67,11 @@
+         boolean bus() { return bus; }
+         boolean panel() { return panel; }
+         void cancel() { armedAt=-1; arrived=false; bus=false; panel=false; confirmedWindow=-1; confirmations=0; pendingClose=null; }
++        String diagnostic(long now) {
++            return "Play lease="+(armedAt<0?"not armed":(now-armedAt)+" ms old")+
++                "; arrived="+arrived+"; generic panel="+panel+"; window="+confirmedWindow+
++                "; matching close="+(pendingClose!=null)+"; listing confirmations="+confirmations;
++        }
+         boolean active(long now) {
+             if(armedAt<0) return false;
+             if(now-armedAt>=EXPIRY_MS || (!arrived && now-armedAt>=ARRIVAL_MS)) {
+@@ -100,14 +116,18 @@
+     // Recognize the ad's app-install sheet rather than a normal Play Store
+     // page. Google Play header must line up with a verified close button,
+     // with a title and listing details BELOW it. Never select Install.
++    static boolean closeLabel(String s) {
++        return s.equals("close") || s.equals("close google play") || s.equals("dismiss") ||
++            s.equals("close dialog") || s.equals("close sheet") || s.equals("close app details") ||
++            s.equals("dismiss dialog") || AdExitRules.crossLabel(s);
++    }
+     static AdExitRules.Target panelClose(List<AdExitRules.Caption> captions,int w,int h,AdExitRules.Target visual) {
+         if(w<=0 || h<=w) return null;
+         AdExitRules.Target close=visual;
+         for(AdExitRules.Caption c:captions) {
+             String s=AdExitRules.normalize(c.text);
+             float x=(c.left+c.right)*.5f,y=(c.top+c.bottom)*.5f;
+-            if(c.accessible && c.clickable && (s.equals("close") || s.equals("close google play") ||
+-                s.equals("dismiss") || AdExitRules.crossLabel(s)) && x>=w*.84 && x<=w*.98 &&
++            if(c.accessible && c.clickable && closeLabel(s) && x>=w*.84 && x<=w*.98 &&
+                 y>=h*.19 && y<=h*.35 && c.right-c.left>0 && c.right-c.left<w*.18 &&
+                 c.bottom-c.top>0 && c.bottom-c.top<h*.12)
+                 close=new AdExitRules.Target("store-close",x,y,w,h,100);
+@@ -124,8 +144,8 @@
+             if(x>=w*.07 && x<=w*.57 && Math.abs(y-close.y)<=h*.028 &&
+                 s.matches(".{0,5}google play")) header=true;
+             if(y>close.y+h*.062f && y<close.y+h*.205f && c.left<w*.19 &&
+-                cw>w*.19 && ch>=h*.025 && s.length()>=4) title=true;
+-            if(y>=h*.43 && y<=h*.67 && x>=w*.22 && x<=w*.78 && s.equals("install")) install=true;
++                cw>w*.19 && ch>=h*(c.accessible?.017:.025) && s.length()>=4) title=true;
++            if(y>=h*.43 && y<=h*.67 && x>=w*.22 && x<=w*.78 && (s.equals("install") || (c.accessible && s.startsWith("install ")))) install=true;
+             if(y>=h*.43 && y<=h*.76 && (s.contains("contains ads") || s.contains("in-app purchases"))) disclosure=true;
+             // Listing metadata occupies a horizontal row. Require distinct
+             // positions and alignment rather than matching arbitrary words.
+@@ -146,6 +166,14 @@
+         boolean metadata=(alignedRating && (alignedSize || alignedDownloads)) || (alignedSize && alignedDownloads);
+         return header && title && disclosure && (install || (reviewY>=0 && (about || pc || metadata))) ?
+             new AdExitRules.Target("store-close",close.x,close.y,w,h,close.priority):null;
++    }
++    static AdExitRules.Target accessiblePanelClose(List<AdExitRules.Caption> captions,int w,int h) {
++        // No pixels or guessed close coordinate: every piece of evidence
++        // must come from the active authorized Play accessibility tree.
++        java.util.ArrayList<AdExitRules.Caption> accessible=new java.util.ArrayList<>();
++        for(AdExitRules.Caption c:captions) if(c.accessible) accessible.add(c);
++        AdExitRules.Target close=panelClose(accessible,w,h,null);
++        return close!=null && close.priority==100?close:null;
+     }
+     static boolean listing(List<AdExitRules.Caption> captions,int w,int h) {
+         return listing(captions,w,h,false);
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 53
+-        versionName '0.53'
++        versionCode 54
++        versionName '0.54'
+     }
+ }
+ 
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -21,6 +21,11 @@
+             android:exported="false"
+             android:excludeFromRecents="true"/>
+ 
++        <provider android:name=".DiagnosticProvider"
++            android:authorities="com.meowdoku.helper.diagnostics"
++            android:exported="false"
++            android:grantUriPermissions="true" />
++
+         <service
+             android:name=".CatOverlayService"
+             android:exported="false"/>
+--- a/app/src/main/res/xml/auto_place.xml
++++ b/app/src/main/res/xml/auto_place.xml
+@@ -1 +1 @@
+-<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android" android:accessibilityEventTypes="typeWindowStateChanged" android:accessibilityFeedbackType="feedbackGeneric" android:canPerformGestures="true" android:canRetrieveWindowContent="true" android:notificationTimeout="0"/>
+\ No newline at end of file
++<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android" android:accessibilityEventTypes="typeWindowStateChanged" android:accessibilityFeedbackType="feedbackGeneric" android:canPerformGestures="true" android:canRetrieveWindowContent="true" android:accessibilityFlags="flagRetrieveInteractiveWindows" android:notificationTimeout="0"/>
+\ No newline at end of file
