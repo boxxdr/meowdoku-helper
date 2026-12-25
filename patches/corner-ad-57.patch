@@ -1,0 +1,131 @@
+--- a/app/src/main/java/com/meowdoku/helper/AdExitRules.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+@@ -165,6 +165,57 @@
+     static boolean crossLabel(String s) {
+         return s.equals("x") || s.equals("×") || s.equals("✕") || s.equals("✖");
+     }
++    // Some commercial video end cards expose only a small, standalone
++    // "Ad" badge, not an AdChoices icon or install/sponsored text. Do not
++    // promote that short word to general evidence (e.g. a gameplay banner).
++    private static boolean cornerAdBadge(List<Caption> captions,int w,int h,boolean left) {
++        for(Caption c:captions) {
++            if(!normalize(c.text).equals("ad")) continue;
++            int cw=c.right-c.left,ch=c.bottom-c.top;
++            float x=(c.left+c.right)*.5f,y=(c.top+c.bottom)*.5f;
++            if(c.left<0 || c.top<0 || c.right>w || c.bottom>h ||
++                cw<w*.012f || cw>w*.13f || ch<h*.004f || ch>h*.055f) continue;
++            if(y<=h*.10f && (left?x<=w*.16f:x>=w*.84f)) return true;
++        }
++        return false;
++    }
++
++    // The badge and cross must occupy opposite upper corners. The visual
++    // diagonal-cross detector must agree with OCR or an accessible close
++    // caption at the same position. Never tap the badge or a commercial CTA.
++    static Target cornerAdCross(List<Caption> captions,int w,int h,Target cross) {
++        if(w<=0 || h<=w || cross==null || !crossLabel(cross.label) ||
++            cross.width!=w || cross.height!=h || hasCountdown(captions,h)) return null;
++        if(!Float.isFinite(cross.x) || !Float.isFinite(cross.y) ||
++            cross.x<=0 || cross.x>=w || cross.y<h*.025f || cross.y>h*.18f) return null;
++        boolean right=cross.x>=w*.80f;
++        if(!right && cross.x>w*.20f) return null;
++        if(!cornerAdBadge(captions,w,h,right)) return null;
++        for(Caption c:captions) {
++            String label=normalize(c.text);
++            if(!crossLabel(label) && !(c.accessible && c.clickable &&
++                (label.equals("close") || explicit(label)))) continue;
++            int cw=c.right-c.left,ch=c.bottom-c.top;
++            if(c.left<0 || c.top<0 || c.right>w || c.bottom>h ||
++                cw<=0 || cw>w*.10f || ch<=0 || ch>h*.06f) continue;
++            if(Math.abs((c.left+c.right)*.5f-cross.x)<=w*.025f &&
++                Math.abs((c.top+c.bottom)*.5f-cross.y)<=h*.015f) {
++                // Prefer the position of the actual visible glyph.
++                return new Target("x",cross.x,cross.y,w,h,85);
++            }
++        }
++        return null;
++    }
++
++    static String cornerAdDiagnostic(List<Caption> captions,int w,int h,Target cross) {
++        if(w<=0 || h<=w || !(cornerAdBadge(captions,w,h,true) || cornerAdBadge(captions,w,h,false)))
++            return "no standalone corner Ad badge";
++        if(hasCountdown(captions,h)) return "countdown active";
++        if(cross==null) return "Ad badge found; no visual X";
++        return cornerAdCross(captions,w,h,cross)!=null?"Ad badge + matching visual and text X":
++            "Ad badge found; X location/text did not corroborate opposite-corner close";
++    }
++
+     static Target choose(List<Caption> captions,int w,int h,Target cross) {
+         if(w<=0 || h<=w) return null;
+         boolean ad=hasEvidence(captions,w,h);
+@@ -195,7 +246,9 @@
+             if(best==null || p>best.priority) best=t;
+         }
+         // Gameplay evidence alone never authorizes clicking a geometric cross in artwork.
+-        return best!=null?best:(endCardEvidence(captions,w,h)?cross:null);
++        if(best!=null) return best;
++        Target corner=cornerAdCross(captions,w,h,cross);
++        return corner!=null?corner:(endCardEvidence(captions,w,h)?cross:null);
+     }
+ 
+     /** Locate a small, isolated, high-contrast diagonal cross in a top corner.
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -367,7 +367,9 @@
+             return AdExitRules.Detection.NONE;
+         } finally { root.recycle(); }
+         boolean compactEvidence=CompactAdRules.endCardEvidence(scan.captions,scan.width,scan.height,scan.cross,scan.compactEndCard);
+-        boolean adEvidence=AdExitRules.hasEvidence(scan.captions,scan.width,scan.height) || compactEvidence || scan.labeledNext!=null || scan.rapidWrapper;
++        AdExitRules.Target cornerCross=AdExitRules.cornerAdCross(scan.captions,scan.width,scan.height,scan.cross);
++        boolean adEvidence=AdExitRules.hasEvidence(scan.captions,scan.width,scan.height) || compactEvidence ||
++            cornerCross!=null || scan.labeledNext!=null || scan.rapidWrapper;
+         boolean nextEvidence=SkipNextRules.evidence(scan.captions,scan.width,scan.height,scan.adChoices,
+             scan.videoHeader,scan.videoCTA,scan.next);
+         if(scan.homeAllowed && !adEvidence && !nextEvidence && !scan.adChoices) {
+@@ -386,7 +388,8 @@
+             target=footerCross;
+         else if(next!=null && (target==null || target.priority<=20)) target=next;
+         // A confirmed final X wins over a skip glyph in the dimmed art.
+-        if(compactCross!=null) target=compactCross;
++        if(cornerCross!=null && (target==null || target.priority<cornerCross.priority)) target=cornerCross;
++        if(compactCross!=null && cornerCross==null) target=compactCross;
+         else if(badge!=null && (target==null || target.priority<=32)) target=badge;
+         // AdChoices + a commercial footer can corroborate a genuine final X.
+         if(target==null && nextEvidence && !AdExitRules.hasCountdown(scan.captions,scan.height))
+@@ -401,7 +404,11 @@
+             target=RapidNextRules.reveal(scan.width,scan.height,true,scan.captions);
+         if(scan.busPlayable && target==null && !AdExitRules.hasCountdown(scan.captions,scan.height))
+             target=new AdExitRules.Target(FastPlayableRules.BUS_REVEAL,scan.width*.50f,scan.height*.435f,scan.width,scan.height,30);
+-        DiagnosticReport.recognition("Game ad",scan,target,target!=null?"Exit/home candidate":AdExitRules.hasCountdown(scan.captions,scan.height)?"Countdown":"No verified target");
++        String reason=target!=null?(cornerCross!=null && cornerCross.same(target)?
++            "Corner Ad badge + corroborated X":"Exit/home candidate"):
++            AdExitRules.hasCountdown(scan.captions,scan.height)?"Countdown":
++            "No verified target; "+AdExitRules.cornerAdDiagnostic(scan.captions,scan.width,scan.height,scan.cross);
++        DiagnosticReport.recognition("Game ad",scan,target,reason);
+         return new AdExitRules.Detection(
+             adEvidence || nextEvidence || scan.busPlayable,
+             target,
+--- a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
++++ b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+@@ -89,7 +89,7 @@
+         }
+         if(selected==null)source+="\nNo image available. This report contains only metadata.";
+         final Bitmap image=selected;
+-        final StringBuilder body=new StringBuilder("Meowdoku Helper v0.56 diagnostic\n");
++        final StringBuilder body=new StringBuilder("Meowdoku Helper v0.57 diagnostic\n");
+         body.append("Captured at: ").append(new java.util.Date()).append('\n');
+         body.append("Reason: no verified puzzle progress for at least ")
+             .append(StallWatchdog.STALL_MS/1000).append(" seconds (possible stall, not necessarily an error)\n");
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 56
+-        versionName '0.56'
++        versionCode 57
++        versionName '0.57'
+     }
+ }
+ 
