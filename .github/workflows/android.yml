@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper 0.67
+name: Build Meowdoku Helper 0.68
 
 on:
   workflow_dispatch:
@@ -2557,6 +2557,398 @@ jobs:
           javac -d /tmp/meow-v67-tests "$root"/{AdExitRules,AdBackRecovery,PlacementRecovery,PlayableAdFlow,StoreExitRules,HomeScreenRules,SkipNextRules,FastPlayableRules,CaptureFrameRules,CompactAdRules,RapidNextRules,StallWatchdog,CircleSkipRules,ReportNoticeRules,HelpRecoveryRules,FooterCloseRules,PlayablePuzzleExitRules,BoardReadyRules,FirstCatRecovery,FrameRecoveryRules,ExploreNextRules,InMobiRules,KnownPlanRules,AccessibleSkipRules,PuzzleTiming}.java tests/*.java
           for test in tests/*Test.java; do
             java -cp /tmp/meow-v67-tests com.meowdoku.helper."$(basename "$test" .java)"
+          done
+
+      - name: Fast verified batch placement and round information badge
+        run: |
+          set -euo pipefail
+          patch --batch --forward --fuzz=0 -p1 <<'MEOWDOKU_V68_PATCH'
+          --- a/app/build.gradle
+          +++ b/app/build.gradle
+          @@ -10,8 +10,8 @@
+                   applicationId 'com.meowdoku.helper'
+                   minSdk 26
+                   targetSdk 35
+          -        versionCode 67
+          -        versionName '0.67'
+          +        versionCode 68
+          +        versionName '0.68'
+               }
+           }
+           
+          --- a/app/src/main/java/com/meowdoku/helper/BoardReadyRules.java
+          +++ b/app/src/main/java/com/meowdoku/helper/BoardReadyRules.java
+          @@ -23,6 +23,17 @@
+               static boolean livesUnchanged(int[] a,int[] b) {
+                   return a!=null && change(a,b,0,a.length)<=5;
+               }
+          +    // Two independent full scans, with matching solution, life strip and
+          +    // tightly aligned geometry, are sufficient for the routine batch path.
+          +    // Uncertain preflight (e.g. interruption or changed layout) keeps the
+          +    // existing first-cat confirmation and recovery.
+          +    static boolean fastBatch(boolean uncertain,boolean geometryStable,
+          +            int[] beforeAppearance,int[] appearance,int[] beforeFixed,int[] fixed,
+          +            int[] beforePlan,int[] plan,int[] beforeLives,int[] lives) {
+          +        return !uncertain && geometryStable && stable(beforeAppearance,appearance) &&
+          +            samePositions(beforeFixed,fixed) && samePositions(beforePlan,plan) &&
+          +            livesUnchanged(beforeLives,lives);
+          +    }
+               static boolean samePositions(int[] a,int[] b) {
+                   return a!=null && b!=null && Arrays.equals(a,b);
+               }
+          --- a/app/src/main/java/com/meowdoku/helper/PuzzleTiming.java
+          +++ b/app/src/main/java/com/meowdoku/helper/PuzzleTiming.java
+          @@ -5,7 +5,7 @@
+           final class PuzzleTiming {
+               private final int size;
+               private final long start,preflightStart;
+          -    private long recognition,math,firstStart=-1,firstEnd=-1,batchEnd=-1;
+          +    private long recognition,math,firstStart=-1,firstEnd=-1,batchStart=-1,batchEnd=-1;
+               private int scans;
+               PuzzleTiming(int size,long started,long now,long recognition,long math) {
+                   this.size=size;start=started<0?now:Math.min(started,now);preflightStart=now;
+          @@ -16,16 +16,17 @@
+               }
+               void firstQueued(long now) {if(firstStart<0)firstStart=now;}
+               void firstAccepted(long now) {if(firstStart>=0 && firstEnd<0)firstEnd=now;}
+          -    void remainingBatchFinished(long now) {if(firstEnd>=0)batchEnd=now;}
+          +    void remainingBatchStarted(long now) {if(batchStart<0)batchStart=now;}
+          +    void remainingBatchFinished(long now) {if(firstEnd>=0 || batchStart>=0)batchEnd=now;}
+               private static String duration(long from,long to) {
+                   return from<0 || to<from?"n/a":(to-from)+" ms";
+               }
+               String completed(long now) {
+                   return size+"x"+size+" | verified scans="+scans+
+                       " | board recognition="+recognition+" ms | math solver="+math+" ms"+
+          -            " | preflight="+duration(preflightStart,firstStart)+
+          +            " | preflight="+duration(preflightStart,firstStart>=0?firstStart:batchStart)+
+                       " | first-cat verification="+duration(firstStart,firstEnd)+
+          -            " | remaining placement="+duration(firstEnd,batchEnd)+
+          +            " | remaining placement="+duration(batchStart>=0?batchStart:firstEnd,batchEnd)+
+                       " | completion verification="+duration(batchEnd,now)+
+                       " | total (first recognition to verified completion)="+duration(start,now);
+               }
+          --- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+          +++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+          @@ -608,7 +608,8 @@
+               private volatile boolean verifyingPlacement;
+               private boolean retryBackoff;
+               private int verificationToken, verificationChecks;
+          -    private boolean preflightPending;
+          +    private boolean preflightPending,cautiousPreflight;
+          +    private int[] fastBatchLives;
+               private int firstRow=-1,firstColumn=-1;
+               private FirstCatRecovery firstRecovery;
+               private long firstCatStarted=-1;
+          @@ -621,7 +622,7 @@
+               private void invalidateVerification() {
+                   verifyingPlacement=false; retryBackoff=false; verificationToken++; resetAdState();
+                   verificationBoard=null; recovery=null; changedBoard=null; placementSummary=null; puzzleTiming=null;
+          -        preflightPending=false; firstRow=-1; firstColumn=-1; firstRecovery=null; firstCatStarted=-1;
+          +        preflightPending=false; cautiousPreflight=false; fastBatchLives=null; firstRow=-1; firstColumn=-1; firstRecovery=null; firstCatStarted=-1;
+                   ScreenCaptureService.cancelFirstCatFrame();
+               }
+           
+          @@ -650,7 +651,7 @@
+                   phase=5; scanInProgress=true; autoArmed=false; navigationTaps=0;
+                   // Do not tap from the first recognition. Confirm against a new frame
+                   // using the full locator, not the previous grid geometry.
+          -        preflightPending=true; firstRow=-1; firstColumn=-1; firstRecovery=null;
+          +        preflightPending=true; cautiousPreflight=false; fastBatchLives=null; firstRow=-1; firstColumn=-1; firstRecovery=null;
+                   scheduleVerification(verificationToken,BoardReadyRules.INITIAL_SETTLE_MS);
+               }
+           
+          @@ -690,6 +691,7 @@
+                           askForHelp("Last chance warning — please clear it",false);return;
+                       }
+                       if(ad.visible || ad.target!=null) {
+          +                if(preflightPending)cautiousPreflight=true;
+                           if(firstRecovery!=null)firstRecovery.interrupt();
+                           handleAd(ad,()->verifyingPlacement && token==verificationToken,
+                               ()->scheduleVerification(token,0),()->askForHelp("Ad close could not be verified",false));
+          @@ -702,6 +704,7 @@
+                           return;
+                       }
+                       if(screen!=CompletionDetector.NONE) {
+          +                if(preflightPending)cautiousPreflight=true;
+                           if(firstRecovery!=null)firstRecovery.interrupt();
+                           changedBoard=null; retryBackoff=false;
+                           if(continuousRunning) navigateInterstitial(continuousToken,screen);
+          @@ -709,6 +712,7 @@
+                           return;
+                       }
+                       if(board==null) {
+          +                if(preflightPending)cautiousPreflight=true;
+                           changedBoard=null; retryBackoff=false;
+                           if(firstRecovery!=null) {
+                               DiagnosticReport.event("First cat verification: no clear fresh board; checking again");
+          @@ -720,6 +724,7 @@
+                           return;
+                       }
+                       if(!recovery.sameBoard(board.size,board.regions)) {
+          +                if(preflightPending)cautiousPreflight=true;
+                           if(firstRecovery!=null)firstRecovery.interrupt();
+                           // Never retry positions from the old board on a different layout.
+                           // Require a second clear, independently captured board before
+          @@ -744,15 +749,33 @@
+                           }
+                           if(!BoardReadyRules.stable(verificationBoard.appearance,board.appearance) ||
+                               !BoardReadyRules.samePositions(verificationBoard.fixedColumns,board.fixedColumns)) {
+          +                    cautiousPreflight=true;
+                               DiagnosticReport.event("Board appearance still changing; waiting for animation");
+                               verificationBoard=board;
+                               scheduleVerification(token,BoardReadyRules.RETRY_SETTLE_MS);return;
+                           }
+          +                BoardAnalyzer.Result previous=verificationBoard;
+          +                float tolerance=board.sideFraction/board.size*.08f;
+          +                boolean geometryStable=previous.screenWidth==board.screenWidth &&
+          +                    previous.screenHeight==board.screenHeight &&
+          +                    Math.abs(previous.leftFraction-board.leftFraction)<=tolerance &&
+          +                    Math.abs(previous.sideFraction-board.sideFraction)<=tolerance &&
+          +                    Math.abs(previous.topFraction-board.topFraction)*(board.screenHeight/(float)board.screenWidth)<=tolerance;
+          +                boolean fast=BoardReadyRules.fastBatch(cautiousPreflight,geometryStable,
+          +                    previous.appearance,board.appearance,previous.fixedColumns,board.fixedColumns,
+          +                    previous.solution,board.solution,previous.lives,board.lives);
+                           preflightPending=false;
+                           verificationBoard=board;
+                           recovery=new PlacementRecovery(board.size,board.regions,board.solution,board.fixedColumns);
+                           firstRow=HelpRecoveryRules.firstMissing(board.solution);
+                           if(firstRow<0) {verifiedComplete();return;}
+          +                if(fast) {
+          +                    fastBatchLives=board.lives.clone();
+          +                    DiagnosticReport.event("Stable preflight: placing all missing cats without first-cat pause");
+          +                    firstRow=-1;
+          +                    placeBatch(board,board.solution,token);
+          +                    return;
+          +                }
+                           firstColumn=board.solution[firstRow];
+                           firstRecovery=new FirstCatRecovery(firstRow,firstColumn,board.fixedColumns,board.lives);
+                           int[] first=new int[board.size];java.util.Arrays.fill(first,-1);
+          @@ -793,6 +816,11 @@
+                       if(recovery.confirmedCount()==board.size) {
+                           verifiedComplete();
+                           return;
+          +            }
+          +            // If a fast batch lost a life, do not blindly repeat any
+          +            // remaining gestures. The last-chance detector still runs first.
+          +            if(fastBatchLives!=null && !BoardReadyRules.livesUnchanged(fastBatchLives,board.lives)) {
+          +                askForHelp("Life counter changed during batch — please check the board",true);return;
+                       }
+                       boolean progressed=recovery.confirmedCount()>before;
+                       if(progressed) verificationChecks=0;
+          @@ -857,6 +885,8 @@
+                       if(firstCatStarted<0)firstCatStarted=android.os.SystemClock.elapsedRealtime();
+                       if(puzzleTiming!=null)puzzleTiming.firstQueued(firstCatStarted);
+                       DiagnosticReport.event("First cat gesture queued; verifying before remaining cats");
+          +        } else if(puzzleTiming!=null) {
+          +            puzzleTiming.remainingBatchStarted(android.os.SystemClock.elapsedRealtime());
+                   }
+                   if(AutoPlaceService.start(xs,ys,first,placed->{
+                       if(!verifyingPlacement || token!=verificationToken) return;
+          --- a/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+          +++ b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+          @@ -21,7 +21,7 @@
+                   final List<AdExitRules.Caption> captions=new ArrayList<>();
+                   AdExitRules.Target cross,next,fastBadge,labeledNext,rapidBadge,circleSkip;
+                   boolean rapidWrapper,rapidReveal,rapidCountdown;
+          -        boolean compactEndCard;
+          +        boolean compactEndCard,infoBadge;
+                   int[] compactButton;
+                   boolean adChoices,footerCloseMark,footerReadyTick,homeAllowed,busPlayable,visualInspected,videoHeader,videoCTA;
+                   Scan(int w,int h) { width=w; height=h; }
+          @@ -288,6 +288,7 @@
+                       small.getPixels(pixels,0,w,0,0,w,h);
+                       scan.adChoices=SkipNextRules.adChoices(pixels,w,h);
+                       scan.footerCloseMark=FooterCloseRules.mark(pixels,w,h);
+          +            scan.infoBadge=InfoBadgeRules.mark(pixels,w,h);
+                       scan.footerReadyTick=FooterCloseRules.readyTick(pixels,w,h);
+                       scan.busPlayable=FastPlayableRules.busBoard(pixels,w,h);
+                       scan.videoHeader=SkipNextRules.videoHeader(pixels,w,h);
+          --- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+          +++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+          @@ -391,6 +391,15 @@
+                       DiagnosticReport.recognition("Game ad",scan,close,close!=null?
+                           "Verified InMobi Ask AI close":"InMobi Ask AI; waiting for verified close");
+                       return new AdExitRules.Detection(true,close,AdExitRules.hasCountdown(scan.captions,scan.height),false);
+          +        }
+          +        // The round i badge is independent, non-clickable ad evidence.
+          +        // Pair it only with a real corner skip or a corroborated Install
+          +        // end-card close. The ordinary two-fresh-frame gate remains in force.
+          +        AdExitRules.Target infoExit=InfoBadgeRules.choose(scan.infoBadge,scan.captions,scan.width,scan.height,scan.next,scan.cross);
+          +        if(infoExit!=null) {
+          +            DiagnosticReport.recognition("Game ad",scan,infoExit,
+          +                "Verified blue information badge + "+infoExit.label);
+          +            return new AdExitRules.Detection(true,infoExit,false,false);
+                   }
+                   boolean compactEvidence=CompactAdRules.endCardEvidence(scan.captions,scan.width,scan.height,scan.cross,scan.compactEndCard);
+                   AdExitRules.Target cornerCross=AdExitRules.cornerAdCross(scan.captions,scan.width,scan.height,scan.cross);
+          --- a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+          +++ b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+          @@ -113,6 +113,7 @@
+                    .append("; SDK ad wrapper: ").append(scan.rapidWrapper)
+                    .append("; adChoices: ").append(scan.adChoices)
+                    .append("; footer ad mark: ").append(scan.footerCloseMark)
+          +         .append("; rounded info badge: ").append(scan.infoBadge)
+                    .append("; footer ready tick: ").append(scan.footerReadyTick).append('\n');
+                   b.append("Recognized captions (OCR or accessibility):\n");
+                   int n=0;
+          --- /dev/null
+          +++ b/app/src/main/java/com/meowdoku/helper/InfoBadgeRules.java
+          @@ -0,0 +1,79 @@
+          +package com.meowdoku.helper;
+          +
+          +import java.util.List;
+          +
+          +/** Rounded pale information badge, blue capsule and lowercase i.
+          + * Independent visual evidence for an actual corner exit; never a tap target. */
+          +final class InfoBadgeRules {
+          +    private static boolean blue(int p) {
+          +        int r=p>>16&255,g=p>>8&255,b=p&255;
+          +        return b>125 && b-r>35 && b-g>10;
+          +    }
+          +    private static boolean pale(int p) {
+          +        int r=p>>16&255,g=p>>8&255,b=p&255;
+          +        int lo=Math.min(r,Math.min(g,b)),hi=Math.max(r,Math.max(g,b));
+          +        return lo>150 && hi-lo<85;
+          +    }
+          +    private static double fraction(int[] a,int w,int x,int y,int rx,int ry,
+          +                                   double l,double t,double r,double b,boolean ink) {
+          +        int n=0,hit=0;
+          +        for(int yy=y+(int)Math.round(t*ry);yy<=y+(int)Math.round(b*ry);yy++)
+          +            for(int xx=x+(int)Math.round(l*rx);xx<=x+(int)Math.round(r*rx);xx++) {
+          +                n++;
+          +                if(ink?blue(a[yy*w+xx]):pale(a[yy*w+xx]))hit++;
+          +            }
+          +        return hit/(double)n;
+          +    }
+          +    static boolean mark(int[] rgb,int w,int h) {
+          +        if(w<300 || h<=w || rgb.length!=w*h)return false;
+          +        // Match the capsule outline, the independent center i, and pale
+          +        // backing around it. A generic blue button or plain rectangle fails.
+          +        for(int rx=Math.max(6,Math.round(w*.017f));rx<=Math.round(w*.027f);rx++) {
+          +            int ry=Math.max(4,Math.round(rx*.65f));
+          +            for(int y=(int)(h*.90);y<(int)(h*.969);y++)
+          +                for(int x=(int)(w*.035);x<(int)(w*.125);x++) {
+          +                    if(x-1.4*rx<0 || x+1.4*rx>=w ||
+          +                       y-1.9*ry<0 || y+1.9*ry>=h)continue;
+          +                    if(!pale(rgb[(y-(int)Math.round(1.6*ry))*w+x]) ||
+          +                       !pale(rgb[(y+(int)Math.round(1.6*ry))*w+x]))continue;
+          +                    if(fraction(rgb,w,x,y,rx,ry,-.55,-1.15,.55,-.7,true)<.48 ||
+          +                       fraction(rgb,w,x,y,rx,ry,-.55,.7,.55,1.15,true)<.48 ||
+          +                       fraction(rgb,w,x,y,rx,ry,-1.03,-.45,-.72,.45,true)<.50 ||
+          +                       fraction(rgb,w,x,y,rx,ry,.72,-.45,1.03,.45,true)<.50 ||
+          +                       fraction(rgb,w,x,y,rx,ry,-.13,-.30,.13,.48,true)<.46 ||
+          +                       fraction(rgb,w,x,y,rx,ry,-.59,-.32,-.32,.34,false)<.75 ||
+          +                       fraction(rgb,w,x,y,rx,ry,.32,-.32,.59,.34,false)<.75 ||
+          +                       fraction(rgb,w,x,y,rx,ry,-.65,-1.9,.65,-1.45,false)<.75 ||
+          +                       fraction(rgb,w,x,y,rx,ry,-.65,1.45,.65,1.9,false)<.75)continue;
+          +                    return true;
+          +                }
+          +        }
+          +        return false;
+          +    }
+          +    private static boolean corner(AdExitRules.Target t,int w,int h,String kind) {
+          +        return t!=null && t.width==w && t.height==h && kind.equals(t.label) &&
+          +            t.x>=w*.84 && t.x<=w*.98 && t.y>=h*.035 && t.y<=h*.14;
+          +    }
+          +    private static boolean installCard(List<AdExitRules.Caption> captions,int w,int h) {
+          +        boolean install=false,heading=false;
+          +        for(AdExitRules.Caption c:captions) {
+          +            float x=(c.left+c.right)*.5f,y=(c.top+c.bottom)*.5f;
+          +            if(x<w*.24 || x>w*.76 || y<h*.36 || y>h*.73)continue;
+          +            String s=AdExitRules.normalize(c.text);
+          +            if(s.equals("install") || s.equals("install now"))install=true;
+          +            if(s.startsWith("enjoyed the experience") || s.equals("get started now!") ||
+          +               s.equals("get started now"))heading=true;
+          +        }
+          +        return install && heading;
+          +    }
+          +    static AdExitRules.Target choose(boolean mark,List<AdExitRules.Caption> captions,int w,int h,
+          +            AdExitRules.Target next,AdExitRules.Target cross) {
+          +        if(!mark || w<=0 || h<=w || AdExitRules.hasCountdown(captions,h) ||
+          +            HelpRecoveryRules.lastChance(captions,w,h))return null;
+          +        if(corner(cross,w,h,"x") && installCard(captions,w,h))
+          +            return new AdExitRules.Target("x",cross.x,cross.y,w,h,110);
+          +        if(corner(next,w,h,SkipNextRules.NEXT))
+          +            return new AdExitRules.Target(SkipNextRules.NEXT,next.x,next.y,w,h,105);
+          +        return null;
+          +    }
+          +}
+          --- /dev/null
+          +++ b/tests/Performance68Test.java
+          @@ -0,0 +1,66 @@
+          +package com.meowdoku.helper;
+          +
+          +import java.util.Arrays;
+          +import java.util.List;
+          +
+          +public final class Performance68Test {
+          +    static void check(boolean ok,String why) {
+          +        if(!ok)throw new AssertionError(why);
+          +    }
+          +    static AdExitRules.Caption caption(String text,int left,int top,int right,int bottom) {
+          +        return new AdExitRules.Caption(text,left,top,right,bottom,false,false);
+          +    }
+          +    static int[] badge(boolean stem,boolean backing) {
+          +        int w=480,h=1040,cx=29,cy=976;
+          +        int[] rgb=new int[w*h];Arrays.fill(rgb,0x726329);
+          +        if(backing)for(int y=-13;y<=13;y++)for(int x=-13;x<=13;x++)rgb[(cy+y)*w+cx+x]=0xeee6cd;
+          +        for(int y=-7;y<=7;y++)for(int x=-10;x<=10;x++)
+          +            if(Math.abs(y)>=5 && Math.abs(x)<=8 ||
+          +               Math.abs(x)>=8 && Math.abs(y)<=5 ||
+          +               stem && Math.abs(x)<=1 && (y>=-1 && y<=4 || y==-4))
+          +                rgb[(cy+y)*w+cx+x]=0x3088e6;
+          +        return rgb;
+          +    }
+          +    public static void main(String[] args) {
+          +        int w=480,h=1040;
+          +        int[] stable=new int[BoardReadyRules.TRAY_SAMPLES+64],life=new int[60];
+          +        int[] fixed=new int[8],plan={2,6,4,0,3,1,7,5};
+          +        Arrays.fill(fixed,-1);
+          +        check(BoardReadyRules.fastBatch(false,true,stable,stable,fixed,fixed,plan,plan,life,life),"Clean confirmed puzzle takes batch fast path");
+          +        check(!BoardReadyRules.fastBatch(true,true,stable,stable,fixed,fixed,plan,plan,life,life),"Uncertain board still verifies first cat");
+          +        check(!BoardReadyRules.fastBatch(false,false,stable,stable,fixed,fixed,plan,plan,life,life),"Moved board still verifies first cat");
+          +        int[] different=plan.clone();different[0]=0;
+          +        check(!BoardReadyRules.fastBatch(false,true,stable,stable,fixed,fixed,plan,different,life,life),"Changed solution falls back");
+          +        int[] changedLives=life.clone();Arrays.fill(changedLives,0xFFFFFF);
+          +        check(!BoardReadyRules.fastBatch(false,true,stable,stable,fixed,fixed,plan,plan,life,changedLives),"Changed lives falls back");
+          +        int[] changedAppearance=stable.clone();Arrays.fill(changedAppearance,0xFFFFFF);
+          +        check(!BoardReadyRules.fastBatch(false,true,stable,changedAppearance,fixed,fixed,plan,plan,life,life),"Animated board falls back");
+          +        int[] changedFixed=fixed.clone();changedFixed[0]=2;
+          +        check(!BoardReadyRules.fastBatch(false,true,stable,stable,fixed,changedFixed,plan,plan,life,life),"Changed positions fall back");
+          +        PuzzleTiming t=new PuzzleTiming(8,100,150,40,0);
+          +        t.remainingBatchStarted(350);t.remainingBatchFinished(800);
+          +        String timed=t.completed(1100);
+          +        check(timed.contains("preflight=200 ms") && timed.contains("first-cat verification=n/a") &&
+          +              timed.contains("remaining placement=450 ms") && timed.contains("completion verification=300 ms"),
+          +              "Fast batch metrics preserve all time without inventing first-cat delay");
+          +
+          +        check(InfoBadgeRules.mark(badge(true,true),w,h),"Blue capsule and information i on pale backing");
+          +        check(!InfoBadgeRules.mark(badge(false,true),w,h),"Empty blue outline not an info badge");
+          +        check(!InfoBadgeRules.mark(badge(true,false),w,h),"No pale backing not an info badge");
+          +        check(!InfoBadgeRules.mark(new int[w*h],w,h),"Blank frame not an info badge");
+          +        var next=new AdExitRules.Target(SkipNextRules.NEXT,444,68,w,h,35);
+          +        var cross=new AdExitRules.Target("x",446,68,w,h,20);
+          +        var install=List.of(caption("Enjoyed the Experience?",100,480,380,520),caption("Install",200,600,280,630));
+          +        check(InfoBadgeRules.choose(true,List.of(),w,h,next,null).label.equals(SkipNextRules.NEXT),"Info badge corroborates skip glyph");
+          +        check(InfoBadgeRules.choose(true,install,w,h,next,cross).label.equals("x"),"Verified Install card close wins over stale Skip");
+          +        check(InfoBadgeRules.choose(false,List.of(),w,h,next,null)==null,"Bare skip is not enough");
+          +        check(InfoBadgeRules.choose(true,List.of(),w,h,null,cross)==null,"No arbitrary cross tap with only badge");
+          +        check(InfoBadgeRules.choose(true,List.of(caption("Skip in 5",380,50,460,75)),w,h,next,null)==null,"Countdown still blocks");
+          +        var central=new AdExitRules.Target(SkipNextRules.NEXT,240,68,w,h,35);
+          +        check(InfoBadgeRules.choose(true,List.of(),w,h,central,null)==null,"No central next target");
+          +        var gate=new AdExitRules.Gate();
+          +        check(gate.observe(next)==AdExitRules.Gate.WAIT && gate.observe(next)==AdExitRules.Gate.TAP,"First stage needs two observations");
+          +        check(gate.observe(cross)==AdExitRules.Gate.WAIT && gate.observe(cross)==AdExitRules.Gate.TAP,"Second stage needs two observations");
+          +        System.out.println("Performance68Test passed.");
+          +    }
+          +}
+          MEOWDOKU_V68_PATCH
+          mkdir -p /tmp/meow-v68-tests
+          root=app/src/main/java/com/meowdoku/helper
+          javac -d /tmp/meow-v68-tests "$root"/{AdExitRules,AdBackRecovery,PlacementRecovery,PlayableAdFlow,StoreExitRules,HomeScreenRules,SkipNextRules,FastPlayableRules,CaptureFrameRules,CompactAdRules,RapidNextRules,StallWatchdog,CircleSkipRules,ReportNoticeRules,HelpRecoveryRules,FooterCloseRules,PlayablePuzzleExitRules,BoardReadyRules,FirstCatRecovery,FrameRecoveryRules,ExploreNextRules,InMobiRules,KnownPlanRules,AccessibleSkipRules,PuzzleTiming,InfoBadgeRules}.java tests/*.java
+          for test in tests/*Test.java; do
+            java -cp /tmp/meow-v68-tests com.meowdoku.helper."$(basename "$test" .java)"
           done
 
       - name: Build APK
