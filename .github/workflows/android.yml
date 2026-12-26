@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper 0.66
+name: Build Meowdoku Helper 0.67
 
 on:
   workflow_dispatch:
@@ -2035,11 +2035,528 @@ jobs:
           patch --batch --forward --fuzz=0 -p1 < patches/first-cat-diagnostics-64.patch
           patch --batch --forward --fuzz=0 -p1 < patches/capture-recovery-65.patch
           patch --batch --forward --fuzz=0 -p1 < patches/boxing-day-66.patch
-          mkdir -p /tmp/meow-v66-tests
+          patch --batch --forward --fuzz=0 -p1 <<'MEOWDOKU_V67_PATCH'
+          diff --git a/app/build.gradle b/app/build.gradle
+          index 0a4a3b2..52f7d2b 100644
+          --- a/app/build.gradle
+          +++ b/app/build.gradle
+          @@ -10,8 +10,8 @@ android {
+                   applicationId 'com.meowdoku.helper'
+                   minSdk 26
+                   targetSdk 35
+          -        versionCode 66
+          -        versionName '0.66'
+          +        versionCode 67
+          +        versionName '0.67'
+               }
+           }
+           
+          diff --git a/app/src/main/java/com/meowdoku/helper/AccessibleSkipRules.java b/app/src/main/java/com/meowdoku/helper/AccessibleSkipRules.java
+          new file mode 100644
+          index 0000000..90a3a19
+          --- /dev/null
+          +++ b/app/src/main/java/com/meowdoku/helper/AccessibleSkipRules.java
+          @@ -0,0 +1,25 @@
+          +package com.meowdoku.helper;
+          +import java.util.List;
+          +
+          +/** Strict fallback only when the full ad scan confirms an SDK wrapper. */
+          +final class AccessibleSkipRules {
+          +    static final String SKIP="accessible skip";
+          +    static AdExitRules.Target choose(List<AdExitRules.Caption> captions,int w,int h,boolean wrapper) {
+          +        if(!wrapper || w<=0 || h<=w || AdExitRules.hasCountdown(captions,h)) return null;
+          +        AdExitRules.Target best=null;
+          +        for(AdExitRules.Caption c:captions) {
+          +            String text=AdExitRules.normalize(c.text);
+          +            if(!c.accessible || !c.clickable ||
+          +                    !(text.equals("skip") || text.equals("skip ad") || text.equals("skip advertisement"))) continue;
+          +            int cw=c.right-c.left,ch=c.bottom-c.top;
+          +            if(cw<=0 || ch<=0 || cw>w*.20 || ch>h*.09 ||
+          +                    c.left<0 || c.top<0 || c.right>w || c.bottom>h) continue;
+          +            float x=(c.left+c.right)*.5f,y=(c.top+c.bottom)*.5f;
+          +            if(!(x<=w*.20f || x>=w*.80f) || y<h*.025f || y>h*.20f)continue;
+          +            AdExitRules.Target candidate=new AdExitRules.Target(SKIP,x,y,w,h,95);
+          +            if(best!=null && !best.same(candidate))return null;
+          +            best=candidate;
+          +        }
+          +        return best;
+          +    }
+          +}
+          diff --git a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+          index f8dcb5f..b772195 100644
+          --- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+          +++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+          @@ -441,6 +441,10 @@ public class AutoPlaceService extends AccessibilityService {
+                   // countdown. Keep any higher-confidence existing close/next target.
+                   AdExitRules.Target circle=CircleSkipRules.choose(scan.captions,scan.height,scan.circleSkip);
+                   if(circle!=null && (target==null || target.priority<=20)) target=circle;
+          +        // A real, enabled, clickable AX Skip control in a verified SDK
+          +        // wrapper can be valid even when the glyph blends into the artwork.
+          +        // Preserve all other close priorities and the two-frame gate.
+          +        if(target==null) target=AccessibleSkipRules.choose(scan.captions,scan.width,scan.height,scan.rapidWrapper);
+                   if(target==null && scan.rapidReveal)
+                       target=RapidNextRules.reveal(scan.width,scan.height,true,scan.captions);
+                   if(scan.busPlayable && target==null && !AdExitRules.hasCountdown(scan.captions,scan.height))
+          @@ -502,7 +506,7 @@ public class AutoPlaceService extends AccessibilityService {
+                   AutoPlaceService a=active;
+                   if(a==null || a.running || !a.inGame() || !ScreenCaptureService.uiActionsAllowed() || xs.length==0 || xs.length!=ys.length) return false;
+                   a.running=true; a.done=callback; a.placed=placed; int token=++a.generation;
+          -        a.h.postDelayed(()->a.next(xs,ys,0,token,firstCat),250);
+          +        a.h.postDelayed(()->a.next(xs,ys,0,token,firstCat),firstCat?BoardReadyRules.GESTURE_START_MS:BoardReadyRules.REMAINING_START_MS);
+                   return true;
+               }
+               private void next(float[] xs,float[] ys,int i,int token,boolean firstCat) {
+          diff --git a/app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java b/app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java
+          index 15ece0a..2b80811 100644
+          --- a/app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java
+          +++ b/app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java
+          @@ -8,6 +8,7 @@ import java.util.Queue;
+           public class BoardAnalyzer {
+               public static class Result {
+                   public long mathNanos;
+          +        long analysisStartMs=-1, recognitionMs, mathMs;
+                   public int size;
+                   public int[] solution;
+                   public int[] regions, fixedColumns;
+          @@ -36,22 +37,28 @@ public class BoardAnalyzer {
+                   return analyze(bitmap, message -> {});
+               }
+               public static Result analyze(Bitmap bitmap, java.util.function.Consumer<String> progress) {
+          +        return locate(bitmap,progress,null);
+          +    }
+          +    static Result relocate(Bitmap bitmap,Result previous) {
+          +        return locate(bitmap,message->{},previous);
+          +    }
+          +    private static Result locate(Bitmap bitmap, java.util.function.Consumer<String> progress,Result previous) {
+                   int width = bitmap.getWidth(), height = bitmap.getHeight();
+                   Result best = null;
+                   double[] widthFractions = {0.92, 0.93, 0.94, 0.95, 0.96, 0.97, 0.98};
+           
+                   solveNanos.get()[0] = 0;
+                   progress.accept("Counting puzzle squares...");
+          -        Result seven = detectSeven(bitmap, progress);
+          +        Result seven = detectSeven(bitmap, progress,previous);
+                   if (seven != null) return describe(bitmap, seven);
+                   int detected = detectSize(bitmap);
+                   if (detected >= 8) {
+          -            Result direct = detectDirect(detected, bitmap, progress);
+          +            Result direct = detectDirect(detected, bitmap, progress,previous);
+                       if (direct != null) return describe(bitmap, direct);
+                   }
+                   for (int size=8; size<=12; size++) {
+                       if (size == detected) continue;
+          -            Result direct = detectDirect(size, bitmap, progress);
+          +            Result direct = detectDirect(size, bitmap, progress,previous);
+                       if (direct != null) return describe(bitmap, direct);
+                   }
+                   return null;
+          @@ -70,7 +77,7 @@ public class BoardAnalyzer {
+                       if (candidate != null && java.util.Arrays.equals(candidate.regions, previous.regions))
+                           return describe(bitmap, candidate);
+                   }
+          -        return analyze(bitmap);
+          +        return relocate(bitmap,previous);
+               }
+           
+               // Small visual fingerprints of the grid, the cat-indicator strip just
+          @@ -162,7 +169,7 @@ public class BoardAnalyzer {
+                   }
+                   return votes>=5 ? best : null;
+               }
+          -    private static Result detectSeven(Bitmap b, java.util.function.Consumer<String> progress) {
+          +    private static Result detectSeven(Bitmap b, java.util.function.Consumer<String> progress,Result previous) {
+                   int w=b.getWidth(), h=b.getHeight(), stride=Math.max(2,w/100);
+                   int start=(int)(h*.18), end=Math.min(h,(int)(h*.44+w));
+                   java.util.ArrayList<double[]> horizontal=new java.util.ArrayList<>(), vertical=new java.util.ArrayList<>();
+          @@ -186,7 +193,7 @@ public class BoardAnalyzer {
+                   double left=x[0]+3.5*x[1]-side*.5, top=y[0]+3.5*y[1]-side*.5;
+                   if(left<0 || top<0 || left+side>=w || top+side>=h) return null;
+                   progress.accept("7x7 puzzle detected. Solving...");
+          -        Result result=testPosition(b,7,left,top,side);
+          +        Result result=testPosition(b,7,left,top,side,previous);
+                   if(result==null) progress.accept("Refining grid detection...");
+                   return result;
+               }
+          @@ -213,7 +220,7 @@ public class BoardAnalyzer {
+                   for (int j=1;j<n;j++) if (Math.abs(centers[j]-centers[0]-j*pitch)>pitch*.055) return null;
+                   return new double[]{centers[0]-pitch*.5,pitch};
+               }
+          -    private static Result detectDirect(int n, Bitmap b, java.util.function.Consumer<String> progress) {
+          +    private static Result detectDirect(int n, Bitmap b, java.util.function.Consumer<String> progress,Result previous) {
+                   int w=b.getWidth(), h=b.getHeight(), stride=Math.max(2,w/100);
+                   int start=(int)(h*.18), end=Math.min(h,(int)(h*.44+w));
+                   java.util.ArrayList<double[]> horizontal=new java.util.ArrayList<>(), vertical=new java.util.ArrayList<>();
+          @@ -237,7 +244,7 @@ public class BoardAnalyzer {
+                   double left=x[0]+(n*.5)*x[1]-side*.5, top=y[0]+(n*.5)*y[1]-side*.5;
+                   if(left<0 || top<0 || left+side>=w || top+side>=h) return null;
+                   progress.accept(n+"x"+n+" puzzle detected. Solving...");
+          -        Result result=testPosition(b,n,left,top,side);
+          +        Result result=testPosition(b,n,left,top,side,previous);
+                   if(result==null) progress.accept("Refining grid detection...");
+                   return result;
+               }
+          @@ -336,12 +343,14 @@ public class BoardAnalyzer {
+                       }
+                   }
+           
+          -        long mathStart = System.nanoTime();
+                   int[] canonical=PlacementRecovery.canonicalRegions(regions,n);
+                   int[] solution = previous==null?null:KnownPlanRules.suggestions(
+                       previous.regions,canonical,previous.solution,previous.fixedColumns,fixed,n);
+          -        if(solution==null)solution=solve(n,regions,fixed);
+          -        solveNanos.get()[0] += System.nanoTime() - mathStart;
+          +        if(solution==null) {
+          +            long mathStart = System.nanoTime();
+          +            solution=solve(n,regions,fixed);
+          +            solveNanos.get()[0] += System.nanoTime() - mathStart;
+          +        }
+                   if (solution == null) return null;
+           
+                   Result result = new Result();
+          diff --git a/app/src/main/java/com/meowdoku/helper/BoardReadyRules.java b/app/src/main/java/com/meowdoku/helper/BoardReadyRules.java
+          index c4bf931..0aa1c90 100644
+          --- a/app/src/main/java/com/meowdoku/helper/BoardReadyRules.java
+          +++ b/app/src/main/java/com/meowdoku/helper/BoardReadyRules.java
+          @@ -5,7 +5,8 @@ import java.util.Arrays;
+           /** Fresh-frame stability, independent of Android and the mathematical solver. */
+           final class BoardReadyRules {
+               static final int TRAY_SAMPLES=60;
+          -    static final long INITIAL_SETTLE_MS=650, RETRY_SETTLE_MS=500, FIRST_CAT_SETTLE_MS=250;
+          +    static final long INITIAL_SETTLE_MS=250, RETRY_SETTLE_MS=350, FIRST_CAT_SETTLE_MS=140;
+          +    static final long GESTURE_START_MS=100, REMAINING_START_MS=75, FINAL_SETTLE_MS=200;
+               private static double change(int[] a,int[] b,int start,int end) {
+                   if(a==null || b==null || a.length!=b.length || end>a.length || end<=start)
+                       return Double.POSITIVE_INFINITY;
+          diff --git a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+          index b85fdc9..7811e0d 100644
+          --- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+          +++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+          @@ -200,6 +200,9 @@ public class CatOverlayService extends Service {
+                               board.fixedColumns=intent.getIntArrayExtra("fixedColumns");
+                               board.appearance=intent.getIntArrayExtra("appearance");
+                               board.lives=intent.getIntArrayExtra("lives");
+          +                    board.analysisStartMs=intent.getLongExtra("analysisStarted",-1);
+          +                    board.recognitionMs=intent.getLongExtra("recognitionMs",0);
+          +                    board.mathMs=intent.getLongExtra("mathMs",0);
+                               board.leftFraction=left; board.topFraction=top; board.sideFraction=side;
+                               board.screenWidth=screenWidth; board.screenHeight=screenHeight;
+                               singleAdRecovery=false; singleAdToken++;
+          @@ -609,6 +612,7 @@ public class CatOverlayService extends Service {
+               private int firstRow=-1,firstColumn=-1;
+               private FirstCatRecovery firstRecovery;
+               private long firstCatStarted=-1;
+          +    private PuzzleTiming puzzleTiming;
+               private int[] completedRegions;
+               private BoardAnalyzer.Result verificationBoard, changedBoard;
+               private PlacementRecovery recovery;
+          @@ -616,7 +620,7 @@ public class CatOverlayService extends Service {
+           
+               private void invalidateVerification() {
+                   verifyingPlacement=false; retryBackoff=false; verificationToken++; resetAdState();
+          -        verificationBoard=null; recovery=null; changedBoard=null; placementSummary=null;
+          +        verificationBoard=null; recovery=null; changedBoard=null; placementSummary=null; puzzleTiming=null;
+                   preflightPending=false; firstRow=-1; firstColumn=-1; firstRecovery=null; firstCatStarted=-1;
+                   ScreenCaptureService.cancelFirstCatFrame();
+               }
+          @@ -641,6 +645,7 @@ public class CatOverlayService extends Service {
+                   verifyingPlacement=true; retryBackoff=false;
+                   verificationToken++; verificationChecks=0;
+                   verificationBoard=board; changedBoard=null; placementSummary=null;
+          +        puzzleTiming=new PuzzleTiming(board.size,board.analysisStartMs,android.os.SystemClock.elapsedRealtime(),board.recognitionMs,board.mathMs);
+                   recovery=new PlacementRecovery(board.size,board.regions,board.solution,board.fixedColumns);
+                   phase=5; scanInProgress=true; autoArmed=false; navigationTaps=0;
+                   // Do not tap from the first recognition. Confirm against a new frame
+          @@ -674,7 +679,7 @@ public class CatOverlayService extends Service {
+                       else stopVerification("Game not in foreground");
+                       return;
+                   }
+          -        if(!ScreenCaptureService.requestVerification(preflightPending?null:verificationBoard,firstRecovery!=null,(screen,board,ad)->{
+          +        if(!ScreenCaptureService.requestVerification(verificationBoard,preflightPending,firstRecovery!=null,(screen,board,ad)->{
+                       if(!verifyingPlacement || token!=verificationToken) return;
+                       if(screen==FrameRecoveryRules.FRAME_UNAVAILABLE) {
+                           forgetFrameEvidence();
+          @@ -730,6 +735,7 @@ public class CatOverlayService extends Service {
+                           return;
+                       }
+                       changedBoard=null;
+          +            if(puzzleTiming!=null)puzzleTiming.scan(board.recognitionMs,board.mathMs);
+                       if(preflightPending) {
+                           // Both independent captures agree on the region partition.
+                           // The newest fixed positions and solution are authoritative.
+          @@ -772,6 +778,7 @@ public class CatOverlayService extends Service {
+                               placeBatch(board,first,token);return;
+                           }
+                           DiagnosticReport.event("First cat confirmed after "+(android.os.SystemClock.elapsedRealtime()-firstCatStarted)+" ms");
+          +                if(puzzleTiming!=null)puzzleTiming.firstAccepted(android.os.SystemClock.elapsedRealtime());
+                           firstCatStarted=-1;
+                           firstRow=-1; firstColumn=-1; firstRecovery=null;
+                           verificationChecks=0;
+          @@ -805,6 +812,7 @@ public class CatOverlayService extends Service {
+                   int size=recovery.size;
+                   completedRegions=recovery.regions.clone();
+                   String summary=placementSummary;
+          +        if(puzzleTiming!=null)DiagnosticReport.puzzleTiming(puzzleTiming.completed(android.os.SystemClock.elapsedRealtime()));
+                   invalidateVerification();
+                   scanInProgress=false; autoArmed=false;
+                   setCatState(R.drawable.cat_triumph);
+          @@ -847,6 +855,7 @@ public class CatOverlayService extends Service {
+                   final boolean first=firstRecovery!=null;
+                   if(first) {
+                       if(firstCatStarted<0)firstCatStarted=android.os.SystemClock.elapsedRealtime();
+          +            if(puzzleTiming!=null)puzzleTiming.firstQueued(firstCatStarted);
+                       DiagnosticReport.event("First cat gesture queued; verifying before remaining cats");
+                   }
+                   if(AutoPlaceService.start(xs,ys,first,placed->{
+          @@ -857,7 +866,9 @@ public class CatOverlayService extends Service {
+                   },()->{
+                       // Gesture completion (or interruption) is not proof of placement.
+                       // An explicit stop invalidates the token before cancelling gestures.
+          -            scheduleVerification(token,firstRecovery!=null?BoardReadyRules.FIRST_CAT_SETTLE_MS:350);
+          +            if(!verifyingPlacement || token!=verificationToken) return;
+          +            if(!first && puzzleTiming!=null)puzzleTiming.remainingBatchFinished(android.os.SystemClock.elapsedRealtime());
+          +            scheduleVerification(token,firstRecovery!=null?BoardReadyRules.FIRST_CAT_SETTLE_MS:BoardReadyRules.FINAL_SETTLE_MS);
+                   })) setCatState(R.drawable.cat_happy);
+                   else scheduleVerification(token,1000);
+               }
+          diff --git a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+          index af51c3c..d5452b9 100644
+          --- a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+          +++ b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+          @@ -21,6 +21,10 @@ final class DiagnosticReport {
+               private static final String DIR="detective-diagnostics";
+               private static final String PREFIX="meowdoku-diagnostic-";
+               private static final ArrayDeque<String> events=new ArrayDeque<>();
+          +    private static final PuzzleTiming.History timings=new PuzzleTiming.History();
+          +    static synchronized void puzzleTiming(String result) {
+          +        if(sessionOpen)timings.add(result);
+          +    }
+               private static boolean monitoring,sessionOpen;
+               private static long reportSerial;
+               private static final java.util.concurrent.ExecutorService writer=java.util.concurrent.Executors.newSingleThreadExecutor();
+          @@ -90,7 +94,7 @@ final class DiagnosticReport {
+                   lastFrameAt=-1;lastPlanAt=-1;lastRecognitionAt=-1;recognition="No recognition yet";
+                   lastFrameSource="No permitted frame";
+                   cachedCapture="Capture state not observed";cachedAccess="Accessibility state not observed";
+          -        events.clear();
+          +        events.clear();timings.clear();
+               }
+               static synchronized void event(String s) {
+                   if(!sessionOpen || s==null)return;
+          @@ -162,14 +166,14 @@ final class DiagnosticReport {
+                   try {if(boardFrame!=null)before=boardFrame.copy(Bitmap.Config.ARGB_8888,false);}
+                   catch(RuntimeException | OutOfMemoryError ignored){}
+                   final Bitmap planImage=before;
+          -        final StringBuilder body=new StringBuilder("Meowdoku Helper v0.66 diagnostic\n");
+          +        final StringBuilder body=new StringBuilder("Meowdoku Helper v0.67 diagnostic\n");
+                   body.append("Captured at: ").append(new java.util.Date()).append('\n');
+                   body.append("Reason: ").append(reason).append('\n');
+                   body.append("Completed puzzles: ").append(completed).append("\nLast helper status: ").append(status).append('\n');
+                   body.append(captureState).append('\n').append(accessState).append('\n').append(source).append('\n');
+                   body.append("Last recognition age: ").append(lastRecognitionAt<0?"none":(now-lastRecognitionAt)+" ms").append("\n");
+                   body.append("Last board plan age: ").append(lastPlanAt<0?"none":(now-lastPlanAt)+" ms").append("\n");
+          -        body.append(boardPlan).append("\n").append(recognition).append("\nRecent decisions:\n");
+          +        body.append(boardPlan).append("\n").append(recognition).append("\nLast 10 completed puzzle timings:\n").append(timings.report()).append("\nRecent decisions:\n");
+                   for(String e:events)body.append(e).append('\n');
+                   if(owner!=null)owner.queued();
+                   writer.execute(()->{
+          diff --git a/app/src/main/java/com/meowdoku/helper/PuzzleTiming.java b/app/src/main/java/com/meowdoku/helper/PuzzleTiming.java
+          new file mode 100644
+          index 0000000..5bd0f1d
+          --- /dev/null
+          +++ b/app/src/main/java/com/meowdoku/helper/PuzzleTiming.java
+          @@ -0,0 +1,46 @@
+          +package com.meowdoku.helper;
+          +import java.util.ArrayDeque;
+          +
+          +/** Monotonic, per-puzzle timing independent of the event-log ring. */
+          +final class PuzzleTiming {
+          +    private final int size;
+          +    private final long start,preflightStart;
+          +    private long recognition,math,firstStart=-1,firstEnd=-1,batchEnd=-1;
+          +    private int scans;
+          +    PuzzleTiming(int size,long started,long now,long recognition,long math) {
+          +        this.size=size;start=started<0?now:Math.min(started,now);preflightStart=now;
+          +        scan(recognition,math);
+          +    }
+          +    void scan(long recognitionMs,long mathMs) {
+          +        scans++;recognition+=Math.max(0,recognitionMs);math+=Math.max(0,mathMs);
+          +    }
+          +    void firstQueued(long now) {if(firstStart<0)firstStart=now;}
+          +    void firstAccepted(long now) {if(firstStart>=0 && firstEnd<0)firstEnd=now;}
+          +    void remainingBatchFinished(long now) {if(firstEnd>=0)batchEnd=now;}
+          +    private static String duration(long from,long to) {
+          +        return from<0 || to<from?"n/a":(to-from)+" ms";
+          +    }
+          +    String completed(long now) {
+          +        return size+"x"+size+" | verified scans="+scans+
+          +            " | board recognition="+recognition+" ms | math solver="+math+" ms"+
+          +            " | preflight="+duration(preflightStart,firstStart)+
+          +            " | first-cat verification="+duration(firstStart,firstEnd)+
+          +            " | remaining placement="+duration(firstEnd,batchEnd)+
+          +            " | completion verification="+duration(batchEnd,now)+
+          +            " | total (first recognition to verified completion)="+duration(start,now);
+          +    }
+          +    static final class History {
+          +        private final ArrayDeque<String> recent=new ArrayDeque<>();
+          +        void add(String s) {
+          +            if(recent.size()>=10)recent.removeFirst();
+          +            recent.addLast(s);
+          +        }
+          +        void clear(){recent.clear();}
+          +        String report() {
+          +            if(recent.isEmpty())return "No completed puzzle timings yet.\n";
+          +            StringBuilder b=new StringBuilder("Analysis totals overlap phase timings; n/a = phase not reached.\n");
+          +            for(String entry:recent)b.append(entry).append('\n');
+          +            return b.toString();
+          +        }
+          +    }
+          +}
+          diff --git a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+          index 40098be..24794bd 100644
+          --- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+          +++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+          @@ -45,6 +45,7 @@ public class ScreenCaptureService extends Service {
+               private android.graphics.Rect mappedBounds;
+               private ScreenCheck verificationCallback;
+               private BoardAnalyzer.Result verificationBoard;
+          +    private boolean verificationRelocate;
+               private long firstCatReserveUntil=-1;
+               private ImageReader firstCatReader;
+               private android.graphics.Rect firstCatBounds;
+          @@ -80,11 +81,11 @@ public class ScreenCaptureService extends Service {
+                   return active!=null && !active.finished && active.verificationCallback!=null;
+               }
+           
+          -    public static boolean requestVerification(BoardAnalyzer.Result previous, boolean firstCat,
+          +    public static boolean requestVerification(BoardAnalyzer.Result previous, boolean preflight, boolean firstCat,
+                       ScreenCheck cb) {
+                   ScreenCaptureService a=active;
+                   if(a==null || a.finished || a.busy || a.reader==null || !AutoPlaceService.gameVisible()) return false;
+          -        a.verificationBoard=previous;
+          +        a.verificationBoard=previous; a.verificationRelocate=preflight;
+                   // A reserved frame was produced after we emptied the queue immediately
+                   // before the first gesture. Ordinary retries still require a fresh queue.
+                   boolean reserved=firstCat && a.firstCatReserved();
+          @@ -93,7 +94,7 @@ public class ScreenCaptureService extends Service {
+                   if(firstCat)DiagnosticReport.event("First cat capture: "+(reserved?"preserved post-gesture reader queue":"fresh frame requested"));
+                   a.verificationCallback=cb;
+                   a.busy=true; a.awaitingFrame=true; a.resetFrameAttempts();
+          -        a.handler.postDelayed(a::readImage,reserved?0:150);
+          +        a.handler.postDelayed(a::readImage,reserved?0:100);
+                   return true;
+               }
+           
+          @@ -527,18 +528,20 @@ public class ScreenCaptureService extends Service {
+                           image=null;
+                           awaitingFrame=false;
+                           final BoardAnalyzer.Result previous=verificationBoard;
+          +                final boolean relocate=verificationRelocate;
+                           new Thread(() -> {
+                               try {
+                                   int screen=CompletionDetector.detect(screenshot);
+                                   long recognitionStart=now();
+                                   BoardAnalyzer.Result board=screen==CompletionDetector.NONE &&
+                                       !CompletionDetector.dim(screenshot) ?
+          -                            (previous==null?BoardAnalyzer.analyze(screenshot):BoardAnalyzer.recheck(screenshot,previous)) : null;
+          +                            (previous==null?BoardAnalyzer.analyze(screenshot):relocate?BoardAnalyzer.relocate(screenshot,previous):BoardAnalyzer.recheck(screenshot,previous)) : null;
+          +                        stampTiming(board,recognitionStart);
+                                   AdExitDetector.Scan ad=screen==CompletionDetector.NONE && board==null ?
+                                       AdExitDetector.inspect(screenshot):null;
+                                   if(diagnosticAllowed) {
+                                       if(previous!=null)DiagnosticReport.event("Known-board verification: "+(now()-recognitionStart)+" ms; "+(board==null?"no verified board":"board identified"));
+          -                            if(previous==null && board!=null)DiagnosticReport.plan(screenshot,board);
+          +                            if((previous==null || relocate) && board!=null)DiagnosticReport.plan(screenshot,board);
+                                   }
+                                   handler.post(() -> deliverVerification(screen,board,ad));
+                               } catch (Throwable e) {
+          @@ -605,6 +608,7 @@ public class ScreenCaptureService extends Service {
+                       new Thread(() -> {
+                           try {
+                               AdExitDetector.Scan circular=lookForAd?AdExitDetector.inspectCircularVideo(screenshot):null;
+          +                    long recognitionStart=now();
+                               BoardAnalyzer.Result result = circular!=null || requireNewBoard &&
+                                   (CompletionDetector.dim(screenshot) ||
+                                    CompletionDetector.detect(screenshot)!=CompletionDetector.NONE) ? null :
+          @@ -633,6 +637,7 @@ public class ScreenCaptureService extends Service {
+                                   });
+                                   return;
+                               }
+          +                    stampTiming(result,recognitionStart);
+                               if(diagnosticAllowed)DiagnosticReport.plan(screenshot,result);
+                               handler.post(() -> deliver(result));
+                           } catch (Throwable e) {
+          @@ -684,6 +689,12 @@ public class ScreenCaptureService extends Service {
+                   status.putExtra("message", message);
+                   sendBroadcast(status);
+               }
+          +    private void stampTiming(BoardAnalyzer.Result r,long started) {
+          +        if(r==null)return;
+          +        r.analysisStartMs=started;
+          +        r.mathMs=Math.round(r.mathNanos/1e6);
+          +        r.recognitionMs=Math.max(0,now()-started-r.mathMs);
+          +    }
+               private String summary(BoardAnalyzer.Result result) {
+                   int existing = 0;
+                   for (int col : result.solution) if (col < 0) existing++;
+          @@ -698,6 +709,9 @@ public class ScreenCaptureService extends Service {
+                           Intent solution = new Intent("com.meowdoku.helper.SOLUTION");
+                           solution.setPackage(getPackageName());
+                           solution.putExtra("size", result.size);
+          +                solution.putExtra("analysisStarted",result.analysisStartMs);
+          +                solution.putExtra("recognitionMs",result.recognitionMs);
+          +                solution.putExtra("mathMs",result.mathMs);
+                           solution.putExtra("columns", result.solution);
+                           solution.putExtra("regions", result.regions);
+                           solution.putExtra("fixedColumns", result.fixedColumns);
+          diff --git a/tests/Performance67Test.java b/tests/Performance67Test.java
+          new file mode 100644
+          index 0000000..5599e5e
+          --- /dev/null
+          +++ b/tests/Performance67Test.java
+          @@ -0,0 +1,37 @@
+          +package com.meowdoku.helper;
+          +import java.util.List;
+          +public final class Performance67Test {
+          +    static void check(boolean v,String msg){if(!v)throw new AssertionError(msg);}
+          +    static AdExitRules.Caption cap(String s,int x,int y,int r,int b,boolean accessible,boolean clickable) {
+          +        return new AdExitRules.Caption(s,x,y,r,b,accessible,clickable);
+          +    }
+          +    public static void main(String[] args) {
+          +        int w=1440,h=3120;
+          +        var skip=cap("Skip",40,172,139,269,true,true);
+          +        var target=AccessibleSkipRules.choose(List.of(skip),w,h,true);
+          +        check(target!=null && target.x==89.5f && target.y==220.5f,"Royal Match exact report coordinates");
+          +        check(AccessibleSkipRules.choose(List.of(skip),w,h,false)==null,"Wrapper required");
+          +        check(AccessibleSkipRules.choose(List.of(cap("Skip",40,172,139,269,false,false)),w,h,true)==null,"OCR alone insufficient");
+          +        check(AccessibleSkipRules.choose(List.of(cap("Skip",40,172,139,269,true,false)),w,h,true)==null,"Clickable node required");
+          +        check(AccessibleSkipRules.choose(List.of(cap("Skip",600,600,750,690,true,true)),w,h,true)==null,"Central button ignored");
+          +        check(AccessibleSkipRules.choose(List.of(cap("Skip",0,50,800,500,true,true)),w,h,true)==null,"Large target ignored");
+          +        check(AccessibleSkipRules.choose(List.of(skip,cap("Skip in 5",80,180,250,215,false,false)),w,h,true)==null,"Countdown blocks fallback");
+          +        check(AccessibleSkipRules.choose(List.of(skip,cap("Skip",1300,172,1399,269,true,true)),w,h,true)==null,"Ambiguous corners rejected");
+          +        var gate=new AdExitRules.Gate();
+          +        check(gate.observe(target)==AdExitRules.Gate.WAIT && gate.observe(target)==AdExitRules.Gate.TAP,"Two fresh observations");
+          +        check(BoardReadyRules.INITIAL_SETTLE_MS<650 && BoardReadyRules.FIRST_CAT_SETTLE_MS<250,"Shortened initial and first-cat waits");
+          +        check(BoardReadyRules.RETRY_SETTLE_MS>=300,"Nonzero animation retry delay");
+          +        var timing=new PuzzleTiming(10,100,150,40,10);
+          +        timing.scan(18,0);timing.firstQueued(400);timing.scan(22,0);
+          +        timing.firstAccepted(650);timing.remainingBatchFinished(1200);timing.scan(30,0);
+          +        String row=timing.completed(1500);
+          +        check(row.contains("board recognition=110 ms") && row.contains("math solver=10 ms"),"Independent analysis totals");
+          +        check(row.contains("preflight=250 ms") && row.contains("first-cat verification=250 ms"),"Preflight and first-cat measured");
+          +        check(row.contains("remaining placement=550 ms") && row.contains("completion verification=300 ms") && row.contains("=1400 ms"),"Batch, verification and total times");
+          +        var history=new PuzzleTiming.History();
+          +        for(int i=0;i<12;i++)history.add("puzzle #"+i+";");
+          +        check(!history.report().contains("#0;") && !history.report().contains("#1;") && history.report().contains("#11;"),"Latest ten only");
+          +        history.clear();check(history.report().contains("No completed"),"Session reset");
+          +        System.out.println("Performance67Test passed.");
+          +    }
+          +}
+          MEOWDOKU_V67_PATCH
+          mkdir -p /tmp/meow-v67-tests
           root=app/src/main/java/com/meowdoku/helper
-          javac -d /tmp/meow-v66-tests "$root"/{AdExitRules,AdBackRecovery,PlacementRecovery,PlayableAdFlow,StoreExitRules,HomeScreenRules,SkipNextRules,FastPlayableRules,CaptureFrameRules,CompactAdRules,RapidNextRules,StallWatchdog,CircleSkipRules,ReportNoticeRules,HelpRecoveryRules,FooterCloseRules,PlayablePuzzleExitRules,BoardReadyRules,FirstCatRecovery,FrameRecoveryRules,ExploreNextRules,InMobiRules,KnownPlanRules}.java tests/*.java
+          javac -d /tmp/meow-v67-tests "$root"/{AdExitRules,AdBackRecovery,PlacementRecovery,PlayableAdFlow,StoreExitRules,HomeScreenRules,SkipNextRules,FastPlayableRules,CaptureFrameRules,CompactAdRules,RapidNextRules,StallWatchdog,CircleSkipRules,ReportNoticeRules,HelpRecoveryRules,FooterCloseRules,PlayablePuzzleExitRules,BoardReadyRules,FirstCatRecovery,FrameRecoveryRules,ExploreNextRules,InMobiRules,KnownPlanRules,AccessibleSkipRules,PuzzleTiming}.java tests/*.java
           for test in tests/*Test.java; do
-            java -cp /tmp/meow-v66-tests com.meowdoku.helper."$(basename "$test" .java)"
+            java -cp /tmp/meow-v67-tests com.meowdoku.helper."$(basename "$test" .java)"
           done
 
       - name: Build APK
