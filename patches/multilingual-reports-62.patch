@@ -1,0 +1,508 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 41662df..edd4661 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@ android {
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 61
+-        versionName '0.61'
++        versionCode 62
++        versionName '0.62'
+     }
+ }
+ 
+diff --git a/app/src/main/java/com/meowdoku/helper/AdExitDetector.java b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+index 3fdb1bc..1b2c17e 100644
+--- a/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+@@ -23,7 +23,7 @@ final class AdExitDetector {
+         boolean rapidWrapper,rapidReveal,rapidCountdown;
+         boolean compactEndCard;
+         int[] compactButton;
+-        boolean adChoices,footerCloseMark,homeAllowed,busPlayable,visualInspected,videoHeader,videoCTA;
++        boolean adChoices,footerCloseMark,footerReadyTick,homeAllowed,busPlayable,visualInspected,videoHeader,videoCTA;
+         Scan(int w,int h) { width=w; height=h; }
+     }
+     private static void read(TextRecognizer recognizer,Bitmap bitmap,Scan scan) throws Exception {
+@@ -284,6 +284,7 @@ final class AdExitDetector {
+             small.getPixels(pixels,0,w,0,0,w,h);
+             scan.adChoices=SkipNextRules.adChoices(pixels,w,h);
+             scan.footerCloseMark=FooterCloseRules.mark(pixels,w,h);
++            scan.footerReadyTick=FooterCloseRules.readyTick(pixels,w,h);
+             scan.busPlayable=FastPlayableRules.busBoard(pixels,w,h);
+             scan.videoHeader=SkipNextRules.videoHeader(pixels,w,h);
+             scan.videoCTA=scan.videoHeader && SkipNextRules.videoCTA(pixels,w,h);
+diff --git a/app/src/main/java/com/meowdoku/helper/AdExitRules.java b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+index 538460f..7c436ca 100644
+--- a/app/src/main/java/com/meowdoku/helper/AdExitRules.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+@@ -67,7 +67,7 @@ final class AdExitRules {
+     private static final java.util.regex.Pattern COUNTDOWN=
+         java.util.regex.Pattern.compile("^(?:skip(?: (?:ad|advertisement))?|close(?: (?:ad|advertisement))?|next(?: ad)?|ad (?:ends|finishes)|reward(?: available)?)(?: +in)? *[:(]? *(?:0*[1-9][0-9]?)(?: *s(?:ec(?:onds?)?)?)? *[)]?$");
+ 
+-    static boolean countdown(String text) { return COUNTDOWN.matcher(normalize(text)).matches(); }
++    static boolean countdown(String text) { return COUNTDOWN.matcher(normalize(text)).matches() || FooterCloseRules.localizedCountdown(text); }
+ 
+     static boolean hasCountdown(List<Caption> captions,int h) {
+         for(Caption c:captions)
+@@ -229,7 +229,7 @@ final class AdExitRules {
+             if(countdown(c.text) && (c.top+c.bottom)*.5f<h*.30f) return null;
+         Target best=null;
+         for(Caption c:captions) {
+-            String s=normalize(c.text);
++            String s=FooterCloseRules.exitLabel(c.text);
+             if(!label(s) || (!ad && !explicit(s)) || (c.accessible && !c.clickable)) continue;
+             int cw=c.right-c.left,ch=c.bottom-c.top;
+             if(cw<=0 || ch<=0 || cw>w*.48 || ch>h*.12 || c.left<0 || c.top<0 ||
+diff --git a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+index 97ab58b..24ca93c 100644
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -370,6 +370,14 @@ public class AutoPlaceService extends AccessibilityService {
+         AdExitRules.Target cornerCross=AdExitRules.cornerAdCross(scan.captions,scan.width,scan.height,scan.cross);
+         AdExitRules.Target footerClose=FooterCloseRules.choose(scan.captions,scan.width,scan.height,
+             scan.footerCloseMark);
++        AdExitRules.Target sideClose=FooterCloseRules.chooseSideBySide(scan.captions,scan.width,scan.height,
++            scan.rapidWrapper,scan.footerCloseMark,scan.footerReadyTick);
++        if(sideClose==null && FooterCloseRules.chooseSideBySide(scan.captions,scan.width,scan.height,
++            scan.rapidWrapper,scan.footerCloseMark,true)!=null) {
++            DiagnosticReport.recognition("Game ad",scan,null,"Footer close countdown or readiness not verified");
++            return new AdExitRules.Detection(true,null,true,false);
++        }
++        if(sideClose!=null)footerClose=sideClose;
+         boolean adEvidence=footerClose!=null || AdExitRules.hasEvidence(scan.captions,scan.width,scan.height) || compactEvidence ||
+             cornerCross!=null || scan.labeledNext!=null || scan.rapidWrapper;
+         boolean nextEvidence=SkipNextRules.evidence(scan.captions,scan.width,scan.height,scan.adChoices,
+@@ -413,7 +421,7 @@ public class AutoPlaceService extends AccessibilityService {
+             target=new AdExitRules.Target(FastPlayableRules.BUS_REVEAL,scan.width*.50f,scan.height*.435f,scan.width,scan.height,30);
+         if(footerClose!=null) target=footerClose;
+         String reason=target!=null?(footerClose!=null && footerClose.same(target)?
+-            "Verified footer CLOSE below OPEN + ad-information mark":cornerCross!=null && cornerCross.same(target)?
++            (sideClose!=null?"Verified multilingual side-by-side close footer":"Verified footer CLOSE below OPEN + ad-information mark"):cornerCross!=null && cornerCross.same(target)?
+             "Corner Ad badge + corroborated X":"Exit/home candidate"):
+             AdExitRules.hasCountdown(scan.captions,scan.height)?"Countdown":
+             "No verified target; "+AdExitRules.cornerAdDiagnostic(scan.captions,scan.width,scan.height,scan.cross);
+diff --git a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+index ac2748a..8df906e 100644
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -1171,14 +1171,12 @@ public class CatOverlayService extends Service {
+                 showBubble("Report alert dismissed. Saved diagnostic kept.");
+             });
+         }
+-        android.widget.Button clearDiagnostics = new android.widget.Button(this);
+-        clearDiagnostics.setText("Clear saved diagnostics");
+-        menu.addView(clearDiagnostics);
+-        clearDiagnostics.setOnClickListener(v->{
++        android.widget.Button manageReports=new android.widget.Button(this);
++        manageReports.setText("Manage / clear reports ("+reportCount+")");
++        menu.addView(manageReports,0);
++        manageReports.setOnClickListener(v->{
+             exitMenu.dismiss();
+-            DiagnosticReport.clear(this);
+-            refreshReportNotice();
+-            showBubble("Saved diagnostics cleared.");
++            showReportManager();
+         });
+         android.widget.Button exit = new android.widget.Button(this);
+         exit.setText("Exit Helper");
+@@ -1186,13 +1184,88 @@ public class CatOverlayService extends Service {
+         cancel.setText("Cancel");
+         menu.addView(exit);
+         menu.addView(cancel);
+-        exitMenu = new android.widget.PopupWindow(menu, WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, true);
+-        exitMenu.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0xFFF5F5F5));
+-        exitMenu.setOutsideTouchable(true);
++        exitMenu=scrollingPopup(menu);
+         exit.setOnClickListener(v -> { exitMenu.dismiss(); stopSelf(); });
+         cancel.setOnClickListener(v -> exitMenu.dismiss());
+-        try { exitMenu.showAsDropDown(cat); }
+-        catch (RuntimeException e) { android.util.Log.e("MeowdokuHelper", "Exit menu failed", e); }
++        showMenuPopup();
++    }
++    private android.widget.PopupWindow scrollingPopup(android.widget.LinearLayout content) {
++        android.widget.ScrollView scroll=new android.widget.ScrollView(this);
++        scroll.setFillViewport(false);
++        scroll.addView(content);
++        android.util.DisplayMetrics dm=getResources().getDisplayMetrics();
++        int width=Math.min(dm.widthPixels-(int)(32*dm.density),(int)(400*dm.density));
++        int maxHeight=(int)(dm.heightPixels*.75);
++        content.measure(android.view.View.MeasureSpec.makeMeasureSpec(width,android.view.View.MeasureSpec.EXACTLY),
++            android.view.View.MeasureSpec.makeMeasureSpec(0,android.view.View.MeasureSpec.UNSPECIFIED));
++        int height=Math.min(maxHeight,content.getMeasuredHeight());
++        android.widget.PopupWindow popup=new android.widget.PopupWindow(scroll,width,height,true);
++        popup.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0xFFF5F5F5));
++        popup.setOutsideTouchable(true);
++        return popup;
++    }
++    private void showMenuPopup() {
++        try { exitMenu.showAtLocation(cat,android.view.Gravity.CENTER,0,0); }
++        catch(RuntimeException e) {android.util.Log.e("MeowdokuHelper","Options menu failed",e);}
++    }
++    private void showReportManager() {
++        java.io.File[] files=DiagnosticReport.reports(this);
++        android.widget.LinearLayout menu=new android.widget.LinearLayout(this);
++        menu.setOrientation(android.widget.LinearLayout.VERTICAL);
++        menu.setPadding(16,8,16,8);
++        android.widget.TextView title=new android.widget.TextView(this);
++        title.setText("Saved diagnostic reports ("+files.length+")");
++        title.setTextSize(18);
++        menu.addView(title);
++        android.widget.Button done=new android.widget.Button(this);
++        done.setText("Back to options");
++        menu.addView(done);
++        done.setOnClickListener(v->{exitMenu.dismiss();showExitMenu();});
++        if(files.length>0) {
++            android.widget.Button clear=new android.widget.Button(this);
++            clear.setText("Clear all "+files.length+" saved reports");
++            menu.addView(clear);
++            final boolean[] confirmed={false};
++            clear.setOnClickListener(v->{
++                if(!confirmed[0]) {
++                    confirmed[0]=true;
++                    clear.setText("Confirm permanently clear "+files.length+" reports");
++                    return;
++                }
++                int removed=0;
++                // Clear only reports listed when the manager was opened.
++                for(java.io.File f:files)if(DiagnosticReport.delete(this,f.getName()))removed++;
++                exitMenu.dismiss();
++                refreshReportNotice();
++                showBubble(removed==files.length?"Saved reports cleared.":removed+" reports removed; some could not be deleted.");
++                showReportManager();
++            });
++        }
++        java.text.DateFormat date=java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM,java.text.DateFormat.MEDIUM);
++        for(java.io.File f:files) {
++            android.widget.TextView label=new android.widget.TextView(this);
++            label.setText(date.format(new java.util.Date(f.lastModified()))+
++                " • "+String.format(java.util.Locale.getDefault(),"%.1f MB",f.length()/1048576.0));
++            menu.addView(label);
++            android.widget.Button remove=new android.widget.Button(this);
++            remove.setText("Delete report");
++            menu.addView(remove);
++            final boolean[] confirmed={false};
++            remove.setOnClickListener(v->{
++                if(!confirmed[0]) {
++                    confirmed[0]=true;
++                    remove.setText("Confirm delete");
++                    return;
++                }
++                boolean removed=DiagnosticReport.delete(this,f.getName());
++                exitMenu.dismiss();
++                refreshReportNotice();
++                showBubble(removed?"Report deleted.":"Report could not be deleted or is already gone.");
++                showReportManager();
++            });
++        }
++        exitMenu=scrollingPopup(menu);
++        showMenuPopup();
+     }
+ 
+     private Runnable sadReset;
+diff --git a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+index dec8e6b..8e7ce6d 100644
+--- a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
++++ b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+@@ -26,8 +26,10 @@ final class DiagnosticReport {
+     private static final java.util.concurrent.ExecutorService writer=java.util.concurrent.Executors.newSingleThreadExecutor();
+     private static ReportNoticeRules.Session session;
+     private static String sessionId;
++    private static final java.util.Map<String,Integer> reportNotices=new java.util.HashMap<>();
+     static synchronized void beginSession() {
+         session=new ReportNoticeRules.Session();
++        reportNotices.clear();
+         sessionId=java.util.UUID.randomUUID().toString();
+     }
+     static synchronized int totalNotices() { return session==null?0:session.total(); }
+@@ -94,7 +96,8 @@ final class DiagnosticReport {
+          .append("; Circular skip: ").append(scan.circleSkip==null?"none":scan.circleSkip.x+","+scan.circleSkip.y)
+          .append("; SDK ad wrapper: ").append(scan.rapidWrapper)
+          .append("; adChoices: ").append(scan.adChoices)
+-         .append("; footer ad mark: ").append(scan.footerCloseMark).append('\n');
++         .append("; footer ad mark: ").append(scan.footerCloseMark)
++         .append("; footer ready tick: ").append(scan.footerReadyTick).append('\n');
+         b.append("Recognized captions (OCR or accessibility):\n");
+         int n=0;
+         for(AdExitRules.Caption c:scan.captions) {
+@@ -141,7 +144,7 @@ final class DiagnosticReport {
+         try {if(boardFrame!=null)before=boardFrame.copy(Bitmap.Config.ARGB_8888,false);}
+         catch(RuntimeException | OutOfMemoryError ignored){}
+         final Bitmap planImage=before;
+-        final StringBuilder body=new StringBuilder("Meowdoku Helper v0.60 diagnostic\n");
++        final StringBuilder body=new StringBuilder("Meowdoku Helper v0.62 diagnostic\n");
+         body.append("Captured at: ").append(new java.util.Date()).append('\n');
+         body.append("Reason: ").append(reason).append('\n');
+         body.append("Completed puzzles: ").append(completed).append("\nLast helper status: ").append(status).append('\n');
+@@ -164,11 +167,14 @@ final class DiagnosticReport {
+                 }
+                 synchronized(DiagnosticReport.class) {
+                     if(!temp.renameTo(new File(dir,base+".zip")))throw new java.io.IOException("Report rename failed");
+-                    if(owner!=null && owner==session)owner.saved();
++                    if(owner!=null && owner==session) {
++                        owner.saved();
++                        reportNotices.put(base+".zip",owner.total());
++                    }
+                 }
+                 File[] files=reports(app);
+                 // Keep a useful history across sessions, without unbounded disk use.
+-                for(int i=StallWatchdog.RETAIN;i<files.length;i++)files[i].delete();
++                for(int i=StallWatchdog.RETAIN;i<files.length;i++)delete(app,files[i].getName());
+             } catch(Exception | OutOfMemoryError e) {
+                 if(owner!=null)owner.failed();
+                 android.util.Log.w("MeowdokuHelper","Diagnostic save failed",e);
+@@ -205,7 +211,14 @@ final class DiagnosticReport {
+     }
+     static File exportDirectory(Context c){return new File(c.getCacheDir(),"detective-exports");}
+     static boolean validExportName(String name){return name!=null && name.matches("meowdoku-reports-[0-9]+\\.zip");}
+-    static void clear(Context c){for(File f:reports(c))f.delete();acknowledge(totalNotices());}
++    static synchronized boolean delete(Context c,String name) {
++        if(!validName(name))return false;
++        File f=new File(directory(c),name);
++        if(!f.isFile() || !f.delete())return false;
++        Integer notice=reportNotices.remove(name);
++        if(notice!=null && session!=null)session.discard(notice);
++        return true;
++    }
+     static boolean share(Context c) {
+         final File[] files;
+         final Context app=c.getApplicationContext();
+diff --git a/app/src/main/java/com/meowdoku/helper/FooterCloseRules.java b/app/src/main/java/com/meowdoku/helper/FooterCloseRules.java
+index 6d826de..bd07123 100644
+--- a/app/src/main/java/com/meowdoku/helper/FooterCloseRules.java
++++ b/app/src/main/java/com/meowdoku/helper/FooterCloseRules.java
+@@ -1,11 +1,34 @@
+ package com.meowdoku.helper;
+ 
+ import java.util.List;
++import java.util.Set;
++import java.util.Arrays;
++import java.util.HashSet;
+ 
+ /** A commercial end-card layout with a wide OPEN CTA and a separate CLOSE label.
+  * The small cyan-on-white ad-information mark independently corroborates the
+  * layout. Never use OPEN or the mark as a tap target. */
+ final class FooterCloseRules {
++    // Match full button labels, never synonyms contained in marketing copy.
++    private static final Set<String> CLOSE=labels("close","fermer","cerrar","schließen","schliessen","chiudi","fechar");
++    private static final Set<String> SKIP=labels("skip","passer","ignorer","omitir","saltar","überspringen","ueberspringen","salta","pular");
++    private static final Set<String> OPEN=labels("open","ouvrir","abrir","öffnen","oeffnen","apri");
++    private static final Set<String> CTA=labels("open","ouvrir","abrir","öffnen","oeffnen","apri",
++        "sign up","register","join now","s'inscrire","s’inscrire","inscription","registrarse","regístrate",
++        "registrieren","anmelden","iscriviti","registrati","inscrever-se","cadastre-se");
++    private static Set<String> labels(String... values) {return new HashSet<>(Arrays.asList(values));}
++    static String exitLabel(String text) {
++        String s=AdExitRules.normalize(text);
++        if(CLOSE.contains(s))return "close";
++        if(SKIP.contains(s))return "skip";
++        return s;
++    }
++    static boolean localizedCountdown(String text) {
++        String s=AdExitRules.normalize(text);
++        java.util.regex.Matcher m=java.util.regex.Pattern.compile(
++            "^(.+?)(?: +(?:dans|en|in|tra|em))? *[:(]? *(0*[1-9][0-9]?)(?: *s(?:ec)?)? *[)]?$").matcher(s);
++        return m.matches() && (CLOSE.contains(m.group(1).trim()) || SKIP.contains(m.group(1).trim()));
++    }
+     private static boolean white(int p) {
+         return (p>>16&255)>205 && (p>>8&255)>205 && (p&255)>205;
+     }
+@@ -71,13 +94,13 @@ final class FooterCloseRules {
+         if(!mark || w<=0 || h<=w || AdExitRules.hasCountdown(captions,h)) return null;
+         AdExitRules.Target best=null;
+         for(AdExitRules.Caption close:captions) {
+-            if(!close.accessible || !AdExitRules.normalize(close.text).equals("close") || !bounds(close,w,h)) continue;
++            if(!close.accessible || !exitLabel(close.text).equals("close") || !bounds(close,w,h)) continue;
+             float cx=(close.left+close.right)*.5f,cy=(close.top+close.bottom)*.5f;
+             int cw=close.right-close.left,ch=close.bottom-close.top;
+             if(cx<w*.42 || cx>w*.58 || cy<h*.90 || cy>h*.98 ||
+                 cw<w*.065 || cw>w*.27 || ch<h*.012 || ch>h*.06) continue;
+             for(AdExitRules.Caption open:captions) {
+-                if(!open.accessible || !open.clickable || !AdExitRules.normalize(open.text).equals("open") ||
++                if(!open.accessible || !open.clickable || !OPEN.contains(AdExitRules.normalize(open.text)) ||
+                     !bounds(open,w,h)) continue;
+                 float ox=(open.left+open.right)*.5f,oy=(open.top+open.bottom)*.5f;
+                 int ow=open.right-open.left,oh=open.bottom-open.top;
+@@ -92,6 +115,65 @@ final class FooterCloseRules {
+         }
+         return best;
+     }
++    // The two-button ad footer has a gray Close button at left, a commercial
++    // CTA at right, and a small green circular completion tick beside Close.
++    // Recognize the indicator only in the left footer, never in artwork.
++    private static boolean green(int p) {
++        int r=p>>16&255,g=p>>8&255,b=p&255;
++        return g>110 && g-r>25 && g-b>20;
++    }
++    static boolean readyTick(int[] rgb,int w,int h) {
++        if(w<240 || h<=w || rgb.length!=w*h)return false;
++        int l=w,r=-1,t=h,b=-1,n=0;
++        for(int y=(int)(h*.89);y<h*.965;y++)for(int x=(int)(w*.26);x<w*.44;x++)
++            if(green(rgb[y*w+x])) {l=Math.min(l,x);r=Math.max(r,x);t=Math.min(t,y);b=Math.max(b,y);n++;}
++        int bw=r-l+1,bh=b-t+1;
++        if(bw<w*.035 || bw>w*.075 || bh<w*.035 || bh>w*.075 ||
++            bw<bh*.8 || bw>bh*1.25 || n<bw*bh*.55 || n>bw*bh*.84)return false;
++        // The dark inset tick has two arms, with green present on either
++        // side. Reject a plain solid green circle or a rectangular button.
++        int dark=0;
++        for(int y=t+(int)(bh*.26);y<=t+(int)(bh*.76);y++)
++            for(int x=l+(int)(bw*.22);x<=l+(int)(bw*.80);x++)
++                if(!green(rgb[y*w+x]))dark++;
++        return dark>=bw*bh*.045 && dark<=bw*bh*.22;
++    }
++    static AdExitRules.Target chooseSideBySide(List<AdExitRules.Caption> captions,int w,int h,
++            boolean wrapper,boolean mark,boolean ready) {
++        if(w<=0 || h<=w || !(wrapper||mark) || AdExitRules.hasCountdown(captions,h))return null;
++        AdExitRules.Target best=null;
++        for(AdExitRules.Caption close:captions) {
++            if(!close.accessible || !exitLabel(close.text).equals("close") || !bounds(close,w,h))continue;
++            float cx=(close.left+close.right)*.5f,cy=(close.top+close.bottom)*.5f;
++            int cw=close.right-close.left,ch=close.bottom-close.top;
++            if(cx<w*.12 || cx>w*.33 || cy<h*.88 || cy>h*.97 ||
++                cw<w*.055 || cw>w*.36 || ch<h*.01 || ch>h*.07)continue;
++            boolean waiting=false;
++            for(AdExitRules.Caption timer:captions) {
++                float tx=(timer.left+timer.right)*.5f,ty=(timer.top+timer.bottom)*.5f;
++                String s=AdExitRules.normalize(timer.text);
++                if(tx>w*.28 && tx<w*.46 && Math.abs(ty-cy)<h*.025 &&
++                    (s.matches("0*[1-9][0-9]?(?: *s)?") || localizedCountdown(s)))waiting=true;
++            }
++            // AX may still expose the old "1" while the actual frame shows
++            // the finished green check. Require the visual tick to override
++            // it, or to allow tapping a nonclickable accessibility label.
++            if((waiting||!close.clickable) && !ready)continue;
++            for(AdExitRules.Caption cta:captions) {
++                if(!cta.accessible || !cta.clickable || !CTA.contains(AdExitRules.normalize(cta.text)) ||
++                    !bounds(cta,w,h))continue;
++                float ax=(cta.left+cta.right)*.5f,ay=(cta.top+cta.bottom)*.5f;
++                int aw=cta.right-cta.left,ah=cta.bottom-cta.top;
++                if(ax<w*.63 || ax>w*.87 || Math.abs(ay-cy)>h*.024 ||
++                    aw<w*.30 || aw>w*.49 || ah<h*.025 || ah>h*.085 ||
++                    cta.left<close.right+w*.08)continue;
++                AdExitRules.Target candidate=new AdExitRules.Target("close",cx,cy,w,h,115);
++                if(best!=null && !best.same(candidate))return null;
++                best=candidate;
++            }
++        }
++        return best;
++    }
+     private static boolean bounds(AdExitRules.Caption c,int w,int h) {
+         return c.left>=0 && c.top>=0 && c.right<=w && c.bottom<=h &&
+             c.right>c.left && c.bottom>c.top;
+diff --git a/app/src/main/java/com/meowdoku/helper/ReportNoticeRules.java b/app/src/main/java/com/meowdoku/helper/ReportNoticeRules.java
+index aa85c43..48df494 100644
+--- a/app/src/main/java/com/meowdoku/helper/ReportNoticeRules.java
++++ b/app/src/main/java/com/meowdoku/helper/ReportNoticeRules.java
+@@ -6,15 +6,24 @@ final class ReportNoticeRules {
+     // seed it. An old asynchronous write cannot notify a replacement session.
+     static final class Session {
+         private int saved, acknowledged, pending, failed;
++        private final java.util.Set<Integer> discarded=new java.util.HashSet<>();
+         synchronized void queued() { pending++; }
+         synchronized void saved() { saved++; pending=Math.max(0,pending-1); }
+         synchronized void failed() { failed++; pending=Math.max(0,pending-1); }
+         synchronized int pending() { return pending; }
+         synchronized int failures() { return failed; }
+         synchronized int total() { return saved; }
+-        synchronized int unread() { return saved-acknowledged; }
++        synchronized int unread() {
++            int n=saved-acknowledged;
++            for(int number:discarded)if(number>acknowledged)n--;
++            return Math.max(0,n);
++        }
++        synchronized void discard(int number) {
++            if(number>acknowledged && number<=saved)discarded.add(number);
++        }
+         synchronized void acknowledge(int through) {
+             acknowledged=Math.max(acknowledged,Math.min(saved,Math.max(0,through)));
++            discarded.removeIf(n->n<=acknowledged);
+         }
+     }
+ }
+diff --git a/tests/LocalizedFooter62Test.java b/tests/LocalizedFooter62Test.java
+new file mode 100644
+index 0000000..97a0963
+--- /dev/null
++++ b/tests/LocalizedFooter62Test.java
+@@ -0,0 +1,80 @@
++package com.meowdoku.helper;
++
++import java.util.*;
++import java.awt.Graphics2D;
++import java.awt.RenderingHints;
++import java.awt.image.BufferedImage;
++import java.io.File;
++import javax.imageio.ImageIO;
++
++public final class LocalizedFooter62Test {
++    static final int W=1440,H=3120;
++    static void check(boolean ok,String name){if(!ok)throw new AssertionError(name);}
++    static AdExitRules.Caption ax(String s,int l,int t,int r,int b,boolean click){
++        return new AdExitRules.Caption(s,l,t,r,b,true,click);
++    }
++    static List<AdExitRules.Caption> footer(String close,String cta,boolean clickable,boolean timer){
++        List<AdExitRules.Caption> result=new ArrayList<>();
++        result.add(ax(close,205,2841,400,2965,clickable));
++        result.add(ax(cta,757,2823,1364,2984,true));
++        result.add(ax(cta,933,2841,1184,2965,true));
++        if(timer)result.add(ax("1",468,2857,561,2951,false));
++        return result;
++    }
++    static boolean ready(boolean tick,boolean solid){
++        int w=480,h=1040;
++        int[] image=new int[w*h];
++        Arrays.fill(image,0x717171);
++        for(int y=955;y<980;y++)for(int x=159;x<184;x++){
++            int dx=x-171,dy=y-967;
++            if(dx*dx+dy*dy>12*12)continue;
++            boolean dark=tick && (Math.abs(dy-(dx<0?dx+5:5-dx))<=1.7 && dx>=-7 && dx<=7);
++            if(!dark && (tick||solid))image[y*w+x]=0x66bb6a;
++        }
++        return FooterCloseRules.readyTick(image,w,h);
++    }
++    public static void main(String[] args)throws Exception{
++        check(ready(true,false),"Green check passes");
++        check(!ready(false,true),"Plain green circle fails");
++        check(!ready(false,false),"No green marker");
++        for(String[] labels:new String[][]{{"Fermer","S'inscrire"},{"Cerrar","Registrarse"},{"Schließen","Anmelden"},
++            {"Chiudi","Iscriviti"},{"Fechar","Inscrever-se"},{"Close","Sign up"}}){
++            List<AdExitRules.Caption> captions=footer(labels[0],labels[1],false,true);
++            var target=FooterCloseRules.chooseSideBySide(captions,W,H,true,false,true);
++            check(target!=null && target.label.equals("close") && target.x==302.5f && target.y==2903,
++                "Exact left close chosen for "+labels[0]);
++            check(FooterCloseRules.chooseSideBySide(captions,W,H,true,false,false)==null,"Wait for indicator");
++            check(FooterCloseRules.chooseSideBySide(captions,W,H,false,false,true)==null,"Require ad evidence");
++            check(FooterCloseRules.chooseSideBySide(footer(labels[0],labels[1],true,false),W,H,true,false,false)!=null,
++                "Verified clickable close with no countdown");
++            var gate=new AdExitRules.Gate();
++            check(gate.observe(target)==AdExitRules.Gate.WAIT && gate.observe(target)==AdExitRules.Gate.TAP,"Two frame gate");
++        }
++        check(FooterCloseRules.chooseSideBySide(footer("Fermer la page","S'inscrire",true,false),W,H,true,false,true)==null,"Reject unrelated text");
++        check(FooterCloseRules.chooseSideBySide(footer("S'inscrire","S'inscrire",true,false),W,H,true,false,true)==null,"Never select signup");
++        check(FooterCloseRules.chooseSideBySide(footer("Fermer","Pizza",true,false),W,H,true,false,true)==null,"Require known CTA");
++        for(String s:List.of("Fermer dans 5","Cerrar en 4","Schließen in 3","Chiudi tra 2","Fechar em 1"))
++            check(AdExitRules.countdown(s),"Recognize local countdown: "+s);
++        List<AdExitRules.Caption> timed=footer("Fermer","S'inscrire",true,false);
++        timed.add(ax("Fermer dans 5",1000,120,1300,175,false));
++        check(FooterCloseRules.chooseSideBySide(timed,W,H,true,true,true)==null,"Respect active top countdown");
++        var generic=AdExitRules.choose(List.of(ax("Advertisement",100,100,300,150,false),ax("Cerrar",1100,160,1240,220,true)),W,H,null);
++        check(generic!=null && generic.label.equals("close"),"General confirmed ad accepts local exit");
++        ReportNoticeRules.Session notices=new ReportNoticeRules.Session();
++        notices.saved();notices.saved();notices.saved();notices.discard(2);
++        check(notices.unread()==2 && notices.total()==3,"Deleting one clears only its unread badge");
++        notices.discard(2);check(notices.unread()==2,"Repeated deletion idempotent");
++        notices.acknowledge(1);check(notices.unread()==1,"Sharing older report preserves newest notice");
++        notices.discard(3);check(notices.unread()==0,"Clear last unread notice");
++        notices.saved();check(notices.unread()==1,"New reports still notify");
++        if(args.length>0) {
++            BufferedImage raw=ImageIO.read(new File(args[0]));
++            BufferedImage im=new BufferedImage(480,1040,BufferedImage.TYPE_INT_RGB);
++            Graphics2D graphics=im.createGraphics();
++            graphics.setRenderingHint(RenderingHints.KEY_INTERPOLATION,RenderingHints.VALUE_INTERPOLATION_BILINEAR);
++            graphics.drawImage(raw,0,0,480,1040,null);graphics.dispose();
++            check(FooterCloseRules.readyTick(im.getRGB(0,0,480,1040,null,0,480),480,1040),"Actual report green ready tick");
++        }
++        System.out.println("Multilingual close footer, countdown, notice deletion and safety tests passed.");
++    }
++}
