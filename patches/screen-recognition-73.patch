@@ -1,0 +1,904 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 3cbc1f5..34fed45 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@ android {
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 72
+-        versionName '0.72'
++        versionCode 73
++        versionName '0.73'
+     }
+ }
+ 
+diff --git a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+index 343ad13..4cce0e1 100644
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -91,11 +91,12 @@ public class CatOverlayService extends Service {
+             if ("com.meowdoku.helper.SCAN_PROGRESS".equals(action)) {
+         if(discardScan || verifyingPlacement) return;
+     String progressMessage=intent.getStringExtra("message");
+-    if(progressMessage!=null && progressMessage.startsWith("Looking for puzzle")) { adGate.forgetPending(); homeGate.forgetPending(); }
++    if(progressMessage!=null && progressMessage.startsWith("Recognizing screen")) { adGate.forgetPending(); homeGate.forgetPending(); }
+     showBubble(progressMessage);
+ } else if ("com.meowdoku.helper.CAPTURE_STATUS".equals(action)) {
+         if(discardScan) { discardScan=false; scanInProgress=false; return; }
+         String captureMessage=intent.getStringExtra("message");
++        if(FrameRecoveryRules.terminal(captureMessage))DiagnosticReport.checkpoint(CatOverlayService.this,levelsCompleted,lastStatus);
+         if(FrameRecoveryRules.temporary(captureMessage)) {
+             // A static ad or stalled ImageReader is NOT a completed run.
+             // Preserve the watchdog deadline and require fresh evidence.
+@@ -170,7 +171,15 @@ public class CatOverlayService extends Service {
+         if(continuousRunning && (captureMessage==null || !captureMessage.startsWith("Solved "))) {
+             scanInProgress=false;
+             if(captureMessage!=null && captureMessage.startsWith("Puzzle not detected")) {
+-                reassessUnfamiliar(captureMessage);
++                DiagnosticReport.screenState(ScreenStateTiming.State.UNKNOWN);
++                adGate.forgetPending();homeGate.forgetPending();
++                if(!"Monitoring unfamiliar screen...".equals(lastStatus)) {
++                    lastStatus="Monitoring unfamiliar screen...";
++                    DiagnosticReport.event(lastStatus);
++                }
++                if(bubble!=null)bubble.setVisibility(View.INVISIBLE);
++                int token=continuousToken;
++                handler.postDelayed(()->scanNext(token),ScreenRecognitionRules.POLL_MS);
+                 return;
+             }
+             askForHelp(captureMessage==null?"Capture stopped":captureMessage,false);
+@@ -179,7 +188,7 @@ public class CatOverlayService extends Service {
+                 scanInProgress = false;
+                 if (solutionView == null && !AutoPlaceService.busy()) {
+             String status = intent.getStringExtra("message");
+-            if (status != null && status.startsWith("Puzzle not detected after 3 attempts")) {
++            if (status != null && status.startsWith("Puzzle not detected")) {
+                 autoArmed = false;
+                 setCatState(R.drawable.cat_sad);
+                 sadReset = () -> { sadReset = null; setCatState(R.drawable.cat_ready); };
+@@ -244,7 +253,7 @@ public class CatOverlayService extends Service {
+         }
+ 
+         statistics=VerificationStatistics.get(this);
+-        DiagnosticReport.beginSession();
++        DiagnosticReport.beginSession(this);
+         cat = new ReportCatView(this);
+         cat.setText("");
+         cat.setContentDescription("Meowdoku detective");
+@@ -334,6 +343,8 @@ public class CatOverlayService extends Service {
+                                 }
+                                 scanInProgress = true;
+                                 DiagnosticReport.monitor(true);
++                                ScreenCaptureService.resetScreenRecognition();
++                                DiagnosticReport.screenState(ScreenStateTiming.State.RECOGNIZING);
+                                 resetAdState();
+                                 autoArmed=autoPlace && AutoPlaceService.available();
+         continuousRunning=autoArmed && getSharedPreferences("detective",0).getBoolean("advance",false);
+@@ -453,7 +464,7 @@ public class CatOverlayService extends Service {
+                     if(ad.countdown || !ad.backEligible) adBack.interrupt();
+                     if(ad.countdown || ad.stalledReveal==null)stalledReveal.interrupt();
+                     showBubble(ad.countdown?"Ad countdown. Waiting...":"Advertisement detected. Watching for exit...");
+-                    if(ad.countdown) scheduleAdProbe(active,recheck,stop,1500,false);
++                    if(ad.countdown) scheduleAdProbe(active,recheck,stop,550,false);
+                     else watchFastBadge(active,recheck,stop,4);
+                 }
+             };
+@@ -537,6 +548,7 @@ public class CatOverlayService extends Service {
+         if(fast && tastyPlayable && FastPlayableRules.SKIP.equals(ad.label))
+             ad=new AdExitRules.Target(PlayableAdFlow.SKIP,ad.x,ad.y,ad.width,ad.height,ad.priority);
+         boolean home=HomeScreenRules.isHome(ad);
++        DiagnosticReport.screenState(home?ScreenStateTiming.State.HOME:ScreenStateTiming.State.AD);
+         if(home) {
+             adBack.interrupt();
+             adGate.forgetPending();
+@@ -578,7 +590,7 @@ public class CatOverlayService extends Service {
+             showBubble(detection.countdown?"Ad countdown. Waiting...":
+                 stalledReveal.attempted()?"Reveal tried. Watching for exit...":
+                 adBack.hasAttempted()?"Back tried. Watching for exit...":"Advertisement detected. Watching for exit...");
+-            if(detection.countdown) scheduleAdProbe(active,recheck,stop,1500,false);
++            if(detection.countdown) scheduleAdProbe(active,recheck,stop,550,false);
+             else watchFastBadge(active,recheck,stop,4);
+             return;
+         }
+@@ -595,7 +607,7 @@ public class CatOverlayService extends Service {
+         }
+         if(decision==AdExitRules.Gate.WAIT) {
+             if(fast || rapid) watchFastBadge(active,recheck,stop,3);
+-            else scheduleAdProbe(active,recheck,stop,450,true);
++            else scheduleAdProbe(active,recheck,stop,ScreenRecognitionRules.POLL_MS,true);
+             return;
+         }
+         android.util.DisplayMetrics dm=new android.util.DisplayMetrics();
+@@ -634,7 +646,7 @@ public class CatOverlayService extends Service {
+             if(ok) { transitionTries=0; verificationChecks=0; adWaitStarted=0; }
+             if(ok && reveal) watchFastBadge(active,recheck,stop,5);
+             else if(ok && rapid) handler.postDelayed(()->watchFastBadge(active,recheck,stop,4),450);
+-            else scheduleAdProbe(active,recheck,stop,ok?1000:1500,true);
++            else scheduleAdProbe(active,recheck,stop,ok?ScreenRecognitionRules.NAVIGATION_SETTLE_MS:1500,true);
+         };
+         boolean sent=home || reveal ? AutoPlaceService.tapOnce(ad.x,ad.y,afterTap):
+             AutoPlaceService.tapGenericAdSkip(ad.x,ad.y,afterTap);
+@@ -769,6 +781,7 @@ public class CatOverlayService extends Service {
+     }
+ 
+     private void beginVerification(BoardAnalyzer.Result board) {
++        DiagnosticReport.screenState(ScreenStateTiming.State.PUZZLE);
+         finishFirstCat(VerificationStatistics.Outcome.INTERRUPTED,"Replaced by a new verification");
+         if(board.regions==null || board.fixedColumns==null) {
+             scanInProgress=false; autoArmed=false;
+@@ -1046,6 +1059,7 @@ public class CatOverlayService extends Service {
+         if(continuousRunning) {
+             levelsCompleted++;
+             stallWatchdog.progress(levelsCompleted,android.os.SystemClock.elapsedRealtime());
++            DiagnosticReport.checkpoint(this,levelsCompleted,lastStatus);
+             waitForCompletion();
+         } else {
+             String timings="";
+@@ -1203,6 +1217,7 @@ public class CatOverlayService extends Service {
+         changedBoard=null;
+     }
+     private void beginFrameRecovery() {
++        DiagnosticReport.screenState(ScreenStateTiming.State.CAPTURE_WAIT);
+         forgetFrameEvidence();
+         beginScreenRecovery("Waiting for fresh game capture...");
+     }
+@@ -1256,7 +1271,7 @@ public class CatOverlayService extends Service {
+                 navigateInterstitial(token,screen);
+             } else {
+                 phase=0;
+-                handler.postDelayed(()->scanNext(token),1000);
++                handler.postDelayed(()->scanNext(token),ScreenRecognitionRules.NAVIGATION_SETTLE_MS);
+             }
+         })) handler.postDelayed(()->recoverScreen(token),2000);
+     }
+@@ -1298,7 +1313,7 @@ public class CatOverlayService extends Service {
+                 scheduleVerification(verificationToken,1400);
+             } else {
+                 phase=0;
+-                handler.postDelayed(()->scanNext(token),1400);
++                handler.postDelayed(()->scanNext(token),ScreenRecognitionRules.NAVIGATION_SETTLE_MS);
+             }
+         })) {
+             if(verifyingPlacement) scheduleVerification(verificationToken,1000);
+@@ -1307,6 +1322,8 @@ public class CatOverlayService extends Service {
+     }
+     private void stopContinuous(String reason) {
+         if(!continuousRunning) return;
++        DiagnosticReport.screenState(ScreenStateTiming.State.IDLE);
++        DiagnosticReport.checkpoint(this,levelsCompleted,reason);
+         continuousRunning=false; continuousToken++;
+         invalidateVerification();
+         if(phase==0 && scanInProgress && !AutoPlaceService.busy()) discardScan=true;
+@@ -1318,17 +1335,18 @@ public class CatOverlayService extends Service {
+     }
+     private void waitForCompletion() {
+         if(!continuousRunning) return;
++        DiagnosticReport.screenState(ScreenStateTiming.State.NAVIGATION);
+         phase=1; transitionTries=0; navigationTaps=0;
+         scanInProgress=false;
+         if(bubble!=null) bubble.setVisibility(View.INVISIBLE);
+         final int token=continuousToken;
+-        handler.postDelayed(()->checkCompletion(token),1000);
++        handler.postDelayed(()->checkCompletion(token),ScreenRecognitionRules.POLL_MS);
+     }
+     private void checkCompletion(int token) {
+         if(!continuousRunning || token!=continuousToken) return;
+         if(!AutoPlaceService.gameVisible()) { recoverContinuous("Game not in foreground"); return; }
+-        if(++transitionTries>3) { reassessUnfamiliar("Completion screen not recognized"); return; }
+-        if(!ScreenCaptureService.requestTransition((screen,board,ad)->{
++        // The independent stall watchdog bounds ongoing unknown-screen monitoring.
++        if(!ScreenCaptureService.requestCompletionMonitor((screen,board,ad)->{
+             if(!continuousRunning || token!=continuousToken) return;
+             if(screen==FrameRecoveryRules.FRAME_UNAVAILABLE) {
+                 forgetFrameEvidence();transitionTries=0;
+@@ -1341,10 +1359,9 @@ public class CatOverlayService extends Service {
+                     ()->checkCompletion(token),()->askForHelp("Ad close could not be verified",false));
+                 return;
+             }
+-            boolean afterAd=adGate.hasTapped() || homeGate.hasTapped() || adBack.hasAttempted();
+             adGate.forgetPending(); adBack.interrupt();
+             if(board!=null || screen!=CompletionDetector.NONE) resetAdState();
+-            if(afterAd && board!=null && !java.util.Arrays.equals(board.regions,completedRegions)) {
++            if(board!=null && !java.util.Arrays.equals(board.regions,completedRegions)) {
+                 for(int col:board.solution) if(col>=0) {
+                     phase=0; handler.postDelayed(()->scanNext(token),350); return;
+                 }
+@@ -1354,6 +1371,7 @@ public class CatOverlayService extends Service {
+                 return;
+             }
+             if(screen==CompletionDetector.LEVEL || (phase==1 && screen==CompletionDetector.LEADERBOARD)) {
++                if(++navigationTaps>8){askForHelp("Completion navigation did not advance",false);return;}
+                 boolean next=screen==CompletionDetector.LEVEL;
+                 android.util.DisplayMetrics dm=new android.util.DisplayMetrics();
+                 manager.getDefaultDisplay().getRealMetrics(dm);
+@@ -1367,14 +1385,14 @@ public class CatOverlayService extends Service {
+                     if(!ok) { stopContinuous("Navigation tap cancelled"); return; }
+                     if(next) {
+                         phase=0;
+-                        handler.postDelayed(()->scanNext(token),1000);
++                        handler.postDelayed(()->scanNext(token),ScreenRecognitionRules.NAVIGATION_SETTLE_MS);
+                     } else {
+                         phase=2; transitionTries=0;
+-                        handler.postDelayed(()->checkCompletion(token),1000);
++                        handler.postDelayed(()->checkCompletion(token),ScreenRecognitionRules.NAVIGATION_SETTLE_MS);
+                     }
+                 })) stopContinuous("Navigation unavailable");
+-            } else handler.postDelayed(()->checkCompletion(token),1000);
+-        })) handler.postDelayed(()->checkCompletion(token),1000);
++            } else handler.postDelayed(()->checkCompletion(token),ScreenRecognitionRules.POLL_MS);
++        })) handler.postDelayed(()->checkCompletion(token),ScreenRecognitionRules.POLL_MS);
+     }
+     private void scanNext(int token) {
+         if(!continuousRunning || token!=continuousToken) return;
+@@ -1455,7 +1473,7 @@ public class CatOverlayService extends Service {
+         speedLabel.setText("Cat placement speed");
+         menu.addView(speedLabel);
+         android.widget.RadioGroup speeds=new android.widget.RadioGroup(this);
+-        String[] labels={"Normal (1x)","Fast (1.5x)","Turbo (6x)"};
++        String[] labels={"Normal (1x)","Fast (3x)","Turbo (6x)"};
+         for(int i=0;i<3;i++){
+             android.widget.RadioButton choice=new android.widget.RadioButton(this);
+             choice.setId(100+i); choice.setText(labels[i]); speeds.addView(choice);
+@@ -1892,7 +1910,7 @@ public class CatOverlayService extends Service {
+     public void onDestroy() {
+         destroyed=true; watchdogClock.shutdownNow();
+         cancelHelp();
+-        DiagnosticReport.endSession();
++        DiagnosticReport.endSession(this,levelsCompleted,lastStatus);
+         AutoPlaceService.cancelStoreRecovery();
+         continuousRunning=false; continuousToken++;
+         singleAdRecovery=false; singleAdToken++;
+diff --git a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+index 38259f2..244ee6a 100644
+--- a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
++++ b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+@@ -22,6 +22,32 @@ final class DiagnosticReport {
+     private static final String PREFIX="meowdoku-diagnostic-";
+     private static final ArrayDeque<String> events=new ArrayDeque<>();
+     private static final PuzzleTiming.History timings=new PuzzleTiming.History();
++    private static final ScreenStateTiming screenTimings=new ScreenStateTiming();
++    private static final String HISTORY_PREFS="detective-run-history";
++    private static final String HISTORY_KEY="last-run-text-v73";
++    private static String previousRun="";
++    static synchronized void screenState(ScreenStateTiming.State state) {
++        if(sessionOpen && monitoring)screenTimings.state(state,SystemClock.elapsedRealtime());
++    }
++    static synchronized void screenWork(ScreenStateTiming.Work work,long ms) {
++        if(sessionOpen && monitoring)screenTimings.work(work,ms);
++    }
++    static synchronized void unchangedScreen() {
++        if(sessionOpen && monitoring)screenTimings.unchanged();
++    }
++    // Text only, app-private, bounded to recent decisions and timings. No
++    // previous-session screenshot, OCR text or reusable placement plan is stored.
++    static synchronized void checkpoint(Context context,int completed,String status) {
++        if(!sessionOpen || !screenTimings.useful())return;
++        StringBuilder text=new StringBuilder("Run checkpoint: "+new java.util.Date()+"\n")
++            .append("Completed puzzles: ").append(completed).append("\n")
++            .append("Last status: ").append(status).append("\n")
++            .append(screenTimings.report(SystemClock.elapsedRealtime()))
++            .append("\nLast 10 completed puzzle timings:\n").append(timings.report())
++            .append("\nRecent decisions:\n");
++        for(String e:events)text.append(e).append('\n');
++        context.getSharedPreferences(HISTORY_PREFS,0).edit().putString(HISTORY_KEY,text.toString()).apply();
++    }
+     static synchronized void puzzleTiming(String result) {
+         if(sessionOpen)timings.add(result);
+     }
+@@ -31,7 +57,8 @@ final class DiagnosticReport {
+     private static ReportNoticeRules.Session session;
+     private static String sessionId;
+     private static final java.util.Map<String,Integer> reportNotices=new java.util.HashMap<>();
+-    static synchronized void beginSession() {
++    static synchronized void beginSession(Context context) {
++        previousRun=context.getSharedPreferences(HISTORY_PREFS,0).getString(HISTORY_KEY,"");
+         clearCache();
+         monitoring=false;sessionOpen=true;
+         session=new ReportNoticeRules.Session();
+@@ -83,9 +110,14 @@ final class DiagnosticReport {
+     // the watchdog pauses for help. Clear only when the overlay session ends
+     // or a new overlay session explicitly begins.
+     static synchronized void monitor(boolean active) {
+-        monitoring=sessionOpen && active;
++        boolean next=sessionOpen && active;
++        if(monitoring && !next)screenTimings.state(ScreenStateTiming.State.IDLE,SystemClock.elapsedRealtime());
++        else if(!monitoring && next)screenTimings.state(ScreenStateTiming.State.RECOGNIZING,SystemClock.elapsedRealtime());
++        monitoring=next;
+     }
+-    static synchronized void endSession() {
++    static synchronized void endSession(Context context,int completed,String status) {
++        screenTimings.state(ScreenStateTiming.State.IDLE,SystemClock.elapsedRealtime());
++        checkpoint(context,completed,status);
+         monitoring=false;sessionOpen=false;clearCache();
+     }
+     private static void clearCache() {
+@@ -95,7 +127,7 @@ final class DiagnosticReport {
+         lastFrameAt=-1;lastPlanAt=-1;lastRecognitionAt=-1;recognition="No recognition yet";
+         lastFrameSource="No permitted frame";
+         cachedCapture="Capture state not observed";cachedAccess="Accessibility state not observed";
+-        events.clear();timings.clear();
++        events.clear();timings.clear();screenTimings.clear();
+     }
+     static synchronized void event(String s) {
+         if(!sessionOpen || s==null)return;
+@@ -180,6 +212,8 @@ final class DiagnosticReport {
+         body.append("Last board plan age: ").append(lastPlanAt<0?"none":(now-lastPlanAt)+" ms").append("\n");
+         body.append("\nFirst-cat verification setting: ").append(FirstCatSettings.enabled(app)?"ON":"OFF").append('\n');
+         body.append(VerificationStatistics.get(app).report()).append("\n");
++        body.append(screenTimings.report(now)).append("\n");
++        if(!previousRun.isEmpty())body.append("Previous saved overlay session (text only):\n").append(previousRun).append("\n");
+         body.append(boardPlan).append("\n").append(recognition).append("\nLast 10 completed puzzle timings:\n").append(timings.report()).append("\nRecent decisions:\n");
+         for(String e:events)body.append(e).append('\n');
+         if(owner!=null)owner.queued();
+diff --git a/app/src/main/java/com/meowdoku/helper/PlacementSpeedRules.java b/app/src/main/java/com/meowdoku/helper/PlacementSpeedRules.java
+index 5a74176..b5ea3de 100644
+--- a/app/src/main/java/com/meowdoku/helper/PlacementSpeedRules.java
++++ b/app/src/main/java/com/meowdoku/helper/PlacementSpeedRules.java
+@@ -2,11 +2,11 @@ package com.meowdoku.helper;
+ 
+ /** Only placement gestures use these timings; ad/navigation/scan delays do not. */
+ final class PlacementSpeedRules {
+-    static int tapDuration(int speed) { return speed==2?15:45; }
++    static int tapDuration(int speed) { return speed>=1?15:45; }
+     static int secondTapStart(int speed) {
+-        return Math.round(125/(speed==2?6f:speed==1?1.5f:1f));
++        return Math.round(125/(speed==2?6f:speed==1?3f:1f));
+     }
+     static int betweenCats(int speed) {
+-        return Math.round(350/(speed==2?6f:speed==1?1.5f:1f));
++        return Math.round(350/(speed==2?6f:speed==1?3f:1f));
+     }
+ }
+diff --git a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+index 3efb4b0..f2b1c65 100644
+--- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
++++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+@@ -31,7 +31,11 @@ public class ScreenCaptureService extends Service {
+     private boolean busy = false;
+     private boolean awaitingFrame = false;
+     private long solveStarted;
+-    private int retryCount;
++    private final ScreenRecognitionRules.UnknownFrameGate unknownFrames=new ScreenRecognitionRules.UnknownFrameGate();
++    static void resetScreenRecognition() {
++        ScreenCaptureService a=active;
++        if(a!=null)a.unknownFrames.reset();
++    }
+     private boolean continuousBoard, adEscape;
+     interface ScreenCheck {
+         void accept(int screen, BoardAnalyzer.Result board, AdExitRules.Detection ad);
+@@ -39,7 +43,7 @@ public class ScreenCaptureService extends Service {
+     private ScreenCheck transitionCallback;
+     private Runnable storeCallback;
+     private int storeWindowId=-1;
+-    private boolean lightweightAdProbe,fastBadgeProbe,playoutProbe;
++    private boolean lightweightAdProbe,fastBadgeProbe,playoutProbe,completionMonitor;
+     private int capturedW,capturedH;
+     private boolean captureVisible=true,mappingReady;
+     private android.graphics.Rect mappedBounds;
+@@ -103,6 +107,13 @@ public class ScreenCaptureService extends Service {
+         ScreenCheck cb=verificationCallback;
+         verificationCallback=null; verificationBoard=null; awaitingFrame=false; busy=false;
+         AdExitRules.Detection detection=AutoPlaceService.adDetection(ad);
++        if(detection.lastChance)DiagnosticReport.screenState(ScreenStateTiming.State.WARNING);
++        else if(board!=null)DiagnosticReport.screenState(ScreenStateTiming.State.PUZZLE);
++        else if(screen>CompletionDetector.NONE)DiagnosticReport.screenState(ScreenStateTiming.State.NAVIGATION);
++        else if(HomeScreenRules.isHome(detection.target))DiagnosticReport.screenState(ScreenStateTiming.State.HOME);
++        else if(detection.visible || detection.target!=null)DiagnosticReport.screenState(ScreenStateTiming.State.AD);
++        else if(screen==FrameRecoveryRules.FRAME_UNAVAILABLE)DiagnosticReport.screenState(ScreenStateTiming.State.CAPTURE_WAIT);
++        else DiagnosticReport.screenState(ScreenStateTiming.State.UNKNOWN);
+         if(cb!=null) cb.accept(detection.lastChance?CompletionDetector.LAST_CHANCE:screen,board,detection);
+     }
+ 
+@@ -116,6 +127,11 @@ public class ScreenCaptureService extends Service {
+     public static boolean requestTransition(ScreenCheck cb) {
+         return requestTransition(cb,false,false);
+     }
++    public static boolean requestCompletionMonitor(ScreenCheck cb) {
++        if(!requestTransition(cb,false,false))return false;
++        active.completionMonitor=true;
++        return true;
++    }
+     public static boolean requestAdProbe(ScreenCheck cb) {
+         return requestTransition(cb,true,false);
+     }
+@@ -129,16 +145,23 @@ public class ScreenCaptureService extends Service {
+     private static boolean requestTransition(ScreenCheck cb,boolean light,boolean fast) {
+         ScreenCaptureService a=active;
+         if(a==null || a.finished || a.busy || !AutoPlaceService.gameVisible()) return false;
+-        a.transitionCallback=cb; a.lightweightAdProbe=light; a.fastBadgeProbe=fast; a.playoutProbe=false;
++        a.transitionCallback=cb; a.lightweightAdProbe=light; a.fastBadgeProbe=fast; a.playoutProbe=false; a.completionMonitor=false;
+         a.busy=true; a.awaitingFrame=true; a.resetFrameAttempts();
+         a.drainForDiagnostics();
+-        a.handler.postDelayed(a::readImage,fast?85:150);
++        a.handler.postDelayed(a::readImage,fast?85:100);
+         return true;
+     }
+     private void deliverTransition(int screen,BoardAnalyzer.Result board,AdExitDetector.Scan ad) {
+         ScreenCheck cb=transitionCallback;
+-        transitionCallback=null; lightweightAdProbe=false; fastBadgeProbe=false; playoutProbe=false; awaitingFrame=false; busy=false;
++        transitionCallback=null; lightweightAdProbe=false; fastBadgeProbe=false; playoutProbe=false; completionMonitor=false; awaitingFrame=false; busy=false;
+         AdExitRules.Detection detection=AutoPlaceService.adDetection(ad);
++        if(detection.lastChance)DiagnosticReport.screenState(ScreenStateTiming.State.WARNING);
++        else if(board!=null)DiagnosticReport.screenState(ScreenStateTiming.State.PUZZLE);
++        else if(screen>CompletionDetector.NONE)DiagnosticReport.screenState(ScreenStateTiming.State.NAVIGATION);
++        else if(HomeScreenRules.isHome(detection.target))DiagnosticReport.screenState(ScreenStateTiming.State.HOME);
++        else if(detection.visible || detection.target!=null)DiagnosticReport.screenState(ScreenStateTiming.State.AD);
++        else if(screen==FrameRecoveryRules.FRAME_UNAVAILABLE)DiagnosticReport.screenState(ScreenStateTiming.State.CAPTURE_WAIT);
++        else DiagnosticReport.screenState(ScreenStateTiming.State.UNKNOWN);
+         if(cb!=null) cb.accept(detection.lastChance?CompletionDetector.LAST_CHANCE:screen,board,detection);
+     }
+     public static boolean fullDisplayCaptureReady() {
+@@ -189,11 +212,11 @@ public class ScreenCaptureService extends Service {
+     private void scan() {
+         if (busy || finished) return;
+         busy = true;
+-        retryCount = 0;
+         awaitingFrame = true;
+         resetFrameAttempts();
+-        progress("Finding cats...");
+-        handler.postDelayed(this::readImage, 350);
++        solveStarted=now();
++        if(!continuousBoard)progress("Recognizing screen...");
++        handler.postDelayed(this::readImage, 25);
+     }
+     private int attempts;
+     private boolean readerRefreshTried;
+@@ -476,6 +499,11 @@ public class ScreenCaptureService extends Service {
+             updateDiagnosticCaptureState();
+             report(FrameRecoveryRules.HIDDEN+". Return to Meowdoku.");return;
+         }
++        if(storeCallback==null && (continuousBoard || transitionCallback!=null || verificationCallback!=null || adEscape) &&
++            !AutoPlaceService.gameVisible()) {
++            mappingReady=false;
++            report(FrameRecoveryRules.HIDDEN+". Return to Meowdoku.");return;
++        }
+         if(storeCallback!=null && AutoPlaceService.storeWindow()!=storeWindowId) {
+             deliverStore(null,storeWindowId); return;
+         }
+@@ -566,33 +594,24 @@ public class ScreenCaptureService extends Service {
+             }
+             if (transitionCallback != null) {
+                 image.close(); image=null; awaitingFrame=false;
+-                final boolean light=lightweightAdProbe,fast=fastBadgeProbe,playout=playoutProbe;
++                final boolean light=lightweightAdProbe,fast=fastBadgeProbe,playout=playoutProbe,monitor=completionMonitor;
+                 new Thread(() -> {
+                     try {
+                         if(fast) {
+                             AdExitDetector.Scan ad=playout?AdExitDetector.inspectPlayout(screenshot):AdExitDetector.inspectFastBadge(screenshot);
+-                                handler.post(()->deliverTransition(CompletionDetector.NONE,null,ad));
++                            handler.post(()->deliverTransition(CompletionDetector.NONE,null,ad));
+                             return;
+                         }
+-                        int screen=CompletionDetector.detect(screenshot);
+-                        // Known-ad polling checks exit text first. It is
+-                        // non-actionable: the overlay always requests a fresh
+-                        // full board check before any Back or close gesture.
+-                        AdExitDetector.Scan ad=screen==CompletionDetector.NONE && light ?
+-                            AdExitDetector.inspect(screenshot):null;
+-                        boolean stillAd=ad!=null && (ad.fastBadge!=null || ad.rapidBadge!=null || ad.rapidCountdown || ad.rapidWrapper || ad.labeledNext!=null || ad.busPlayable ||
+-                            CompactAdRules.endCardEvidence(ad.captions,ad.width,ad.height,ad.cross,ad.compactEndCard) || AdExitRules.hasEvidence(ad.captions,ad.width,ad.height) ||
+-                            AdExitRules.cornerAdCross(ad.captions,ad.width,ad.height,ad.cross)!=null ||
+-                            SkipNextRules.evidence(ad.captions,ad.width,ad.height,ad.adChoices,ad.videoHeader,ad.videoCTA,ad.next) ||
+-                            ExploreNextRules.evidence(ad.captions,ad.width,ad.height) ||
+-                            InMobiRules.evidence(ad.captions,ad.width,ad.height) ||
+-                            (ad.homeAllowed && HomeScreenRules.choose(ad.captions,ad.width,ad.height)!=null));
+-                        BoardAnalyzer.Result board=screen==CompletionDetector.NONE && !stillAd &&
+-                            !CompletionDetector.dim(screenshot) ? BoardAnalyzer.analyze(screenshot):null;
+-                        if(screen==CompletionDetector.NONE && board==null && ad==null)
+-                            ad=AdExitDetector.inspect(screenshot);
+-                        final AdExitDetector.Scan resultAd=board==null?ad:null;
+-                        handler.post(() -> deliverTransition(screen,board,resultAd));
++                        Recognition result=recognize(screenshot,true,light,monitor);
++                        handler.post(() -> {
++                            if(finished || transitionCallback==null)return;
++                            if(monitor && !result.unchanged) {
++                                if(result.screen==CompletionDetector.NONE && result.board==null)
++                                    unknownFrames.unknown(result.fingerprint,now());
++                                else unknownFrames.reset();
++                            }
++                            deliverTransition(result.screen,result.board,result.ad);
++                        });
+                     } catch(Throwable e) {
+                         android.util.Log.w("MeowdokuHelper","Transition scan failed",e);
+                         handler.post(() -> deliverTransition(CompletionDetector.NONE,null,null));
+@@ -600,64 +619,52 @@ public class ScreenCaptureService extends Service {
+                 },"MeowTransition").start();
+                 return;
+             }
+-            if(continuousBoard) {
+-                int popup=CompletionDetector.detect(screenshot);
+-                if(popup!=CompletionDetector.NONE) {
+-                    screenshot.recycle();
+-                    report("Continuous navigation:"+popup);
+-                    return;
+-                }
+-            }
+-            final boolean requireNewBoard=continuousBoard;
++            final boolean continuous=continuousBoard;
+             final boolean lookForAd=adEscape;
+-
+-            awaitingFrame = false;
+-            if (retryCount == 0) solveStarted = android.os.SystemClock.elapsedRealtime();
+-            progress("Looking for puzzle ("+(retryCount+1)+"/3)...");
+-            image.close();
+-            image = null;
++            awaitingFrame=false;
++            image.close();image=null;
+             new Thread(() -> {
+                 try {
+-                    AdExitDetector.Scan circular=lookForAd?AdExitDetector.inspectCircularVideo(screenshot):null;
+-                    long recognitionStart=now();
+-                    BoardAnalyzer.Result result = circular!=null || requireNewBoard &&
+-                        (CompletionDetector.dim(screenshot) ||
+-                         CompletionDetector.detect(screenshot)!=CompletionDetector.NONE) ? null :
+-                        BoardAnalyzer.analyze(screenshot, message -> handler.post(() -> { if (!finished && busy) progress(message); }));
+-                    if (result == null || result.solution == null) {
+-                        AdExitDetector.Scan ad=circular!=null?circular:lookForAd ? AdExitDetector.inspect(screenshot):null;
+-                        handler.post(() -> {
+-                            if (finished || !busy) return;
+-                            AdExitRules.Detection detection=AutoPlaceService.adDetection(ad);
+-                            if(detection.lastChance) { report("Last chance warning"); return; }
+-                            if(detection.target!=null) { reportAd(detection.target); return; }
+-                            if(detection.visible) { reportAdWaiting(detection); return; }
+-                            if (retryCount >= 2) {
+-                                report(continuousBoard ? "Puzzle not detected after 3 attempts." : "Puzzle not detected after 3 attempts. Please try again.");
+-                                return;
+-                            }
+-                            retryCount++;
+-                            progress("Looking for puzzle ("+(retryCount+1)+"/3)...");
+-                            handler.postDelayed(() -> {
+-                                if (finished || !busy || reader == null) return;
+-                                drainForDiagnostics();
+-                                resetFrameAttempts();
+-                                awaitingFrame = true;
+-                                handler.postDelayed(this::readImage, 50);
+-                            }, 1000);
++                    Recognition result=recognize(screenshot,lookForAd,false,continuous);
++                    if(result.board!=null && result.board.solution!=null) {
++                        if(diagnosticAllowed)DiagnosticReport.plan(screenshot,result.board);
++                        handler.post(()->{
++                            if(finished || !busy)return;
++                            unknownFrames.reset();
++                            DiagnosticReport.screenState(ScreenStateTiming.State.PUZZLE);
++                            deliver(result.board);
+                         });
+                         return;
+                     }
+-                    stampTiming(result,recognitionStart);
+-                    if(diagnosticAllowed)DiagnosticReport.plan(screenshot,result);
+-                    handler.post(() -> deliver(result));
+-                } catch (Throwable e) {
+-                    android.util.Log.e("MeowdokuHelper", "Analysis failed", e);
+-                    handler.post(() -> report("Analysis failed: " + e));
+-                } finally {
+-                    screenshot.recycle();
+-                }
+-            }, "MeowSolver").start();
++                    handler.post(()->{
++                        if(finished || !busy)return;
++                        if(continuous && result.screen!=CompletionDetector.NONE) {
++                            unknownFrames.reset();
++                            DiagnosticReport.screenState(ScreenStateTiming.State.NAVIGATION);
++                            report("Continuous navigation:"+result.screen);
++                            return;
++                        }
++                        AdExitRules.Detection detection=lookForAd?AutoPlaceService.adDetection(result.ad):AdExitRules.Detection.NONE;
++                        if(detection.lastChance) {
++                            unknownFrames.reset();
++                            DiagnosticReport.screenState(ScreenStateTiming.State.WARNING);
++                            report("Last chance warning");return;
++                        }
++                        if(detection.target!=null || detection.visible) {
++                            unknownFrames.reset();
++                            DiagnosticReport.screenState(HomeScreenRules.isHome(detection.target)?ScreenStateTiming.State.HOME:ScreenStateTiming.State.AD);
++                            if(detection.target!=null)reportAd(detection.target);else reportAdWaiting(detection);
++                            return;
++                        }
++                        if(continuous && !result.unchanged)unknownFrames.unknown(result.fingerprint,now());
++                        DiagnosticReport.screenState(ScreenStateTiming.State.UNKNOWN);
++                        report(continuous?"Puzzle not detected. Monitoring screen.":"Puzzle not detected. Please try again.");
++                    });
++                } catch(Throwable e) {
++                    android.util.Log.e("MeowdokuHelper","Analysis failed",e);
++                    handler.post(()->report("Analysis failed: "+e));
++                } finally { screenshot.recycle(); }
++            },"MeowScreenRecognition").start();
+         } catch (Exception e) {
+             report("Puzzle scan failed: " + e.getMessage());
+         } finally {
+@@ -665,6 +672,79 @@ public class ScreenCaptureService extends Service {
+         }
+     }
+ 
++    private static final class Recognition {
++        int screen=CompletionDetector.NONE;
++        BoardAnalyzer.Result board;
++        AdExitDetector.Scan ad;
++        int[] fingerprint;
++        boolean unchanged;
++    }
++    private AdExitDetector.Scan inspectAd(Bitmap screenshot) {
++        long started=now();
++        try {return AdExitDetector.inspect(screenshot);}
++        finally {DiagnosticReport.screenWork(ScreenStateTiming.Work.AD_RECOGNITION,now()-started);}
++    }
++    private BoardAnalyzer.Result inspectBoard(Bitmap screenshot) {
++        long started=now();
++        try {
++            BoardAnalyzer.Result board=BoardAnalyzer.analyze(screenshot);
++            stampTiming(board,started);
++            return board!=null && board.solution!=null?board:null;
++        } finally {DiagnosticReport.screenWork(ScreenStateTiming.Work.BOARD_ANALYSIS,now()-started);}
++    }
++    private static boolean knownAd(AdExitDetector.Scan ad) {
++        return ad!=null && (ad.fastBadge!=null || ad.rapidBadge!=null || ad.rapidCountdown || ad.rapidWrapper || ad.labeledNext!=null || ad.busPlayable ||
++            ad.playoutCard || ad.circleSkip!=null ||
++            CompactAdRules.endCardEvidence(ad.captions,ad.width,ad.height,ad.cross,ad.compactEndCard) || AdExitRules.hasEvidence(ad.captions,ad.width,ad.height) ||
++            AdExitRules.cornerAdCross(ad.captions,ad.width,ad.height,ad.cross)!=null ||
++            SkipNextRules.evidence(ad.captions,ad.width,ad.height,ad.adChoices,ad.videoHeader,ad.videoCTA,ad.next) ||
++            ExploreNextRules.evidence(ad.captions,ad.width,ad.height) ||
++            InMobiRules.evidence(ad.captions,ad.width,ad.height) ||
++            HelpRecoveryRules.lastChance(ad.captions,ad.width,ad.height) ||
++            (ad.homeAllowed && HomeScreenRules.choose(ad.captions,ad.width,ad.height)!=null));
++    }
++    private Recognition recognize(Bitmap frame,boolean lookForAd,boolean preferAd,boolean continuous) {
++        Recognition out=new Recognition();
++        long started=now();
++        // Completion and warning checks remain authoritative. The sparse
++        // puzzle hint is a scheduling hint, not a new solver or tap rule.
++        out.screen=lookForAd?CompletionDetector.detect(frame):CompletionDetector.NONE;
++        if(out.screen!=CompletionDetector.NONE) {
++            DiagnosticReport.screenWork(ScreenStateTiming.Work.QUICK_SCREEN_CHECK,now()-started);
++            return out;
++        }
++        boolean dim=lookForAd && CompletionDetector.dim(frame);
++        boolean hint=!dim && (!lookForAd || ScreenRecognitionRules.boardHint(frame.getWidth(),frame.getHeight(),frame::getPixel));
++        if(continuous)out.fingerprint=ScreenRecognitionRules.fingerprint(frame.getWidth(),frame.getHeight(),frame::getPixel);
++        DiagnosticReport.screenWork(ScreenStateTiming.Work.QUICK_SCREEN_CHECK,now()-started);
++        if(continuous && !hint && !unknownFrames.shouldInspect(out.fingerprint,now())) {
++            // No target, board, or cached pixels are returned for a skipped
++            // check. Recheck full recognition periodically even if static.
++            out.unchanged=true;
++            DiagnosticReport.unchangedScreen();
++            return out;
++        }
++        if(lookForAd && (preferAd || !hint)) {
++            out.ad=inspectAd(frame);
++            if(knownAd(out.ad))return out;
++        }
++        if(lookForAd && hint && out.ad==null) {
++            long circularStarted=now();
++            out.ad=AdExitDetector.inspectCircularVideo(frame);
++            DiagnosticReport.screenWork(ScreenStateTiming.Work.AD_RECOGNITION,now()-circularStarted);
++            if(out.ad!=null)return out;
++        }
++        // Weak/missing grid hints never permanently exclude a real board.
++        // On repeated unknown frames the fallback is rate-limited; full
++        // transition checks still try all supported board sizes.
++        if(!dim && (hint || !continuous || unknownFrames.fullBoardFallback(now()))) {
++            out.board=inspectBoard(frame);
++            if(out.board!=null){out.ad=null;return out;}
++        }
++        if(lookForAd && out.ad==null)out.ad=inspectAd(frame);
++        return out;
++    }
++
+     private void reportAdWaiting(AdExitRules.Detection detection) {
+         if(finished) return;
+         continuousBoard=false; awaitingFrame=false; busy=false;
+@@ -692,6 +772,7 @@ public class ScreenCaptureService extends Service {
+         sendBroadcast(status);
+     }
+     private void report(String message) {
++        if(FrameRecoveryRules.temporary(message))DiagnosticReport.screenState(ScreenStateTiming.State.CAPTURE_WAIT);
+         if (storeCallback != null) { deliverStore(null,storeWindowId); return; }
+         int result=FrameRecoveryRules.temporary(message)?FrameRecoveryRules.FRAME_UNAVAILABLE:CompletionDetector.NONE;
+         if (verificationCallback != null) { deliverVerification(result,null,null); return; }
+diff --git a/app/src/main/java/com/meowdoku/helper/ScreenRecognitionRules.java b/app/src/main/java/com/meowdoku/helper/ScreenRecognitionRules.java
+new file mode 100644
+index 0000000..a2520ac
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/ScreenRecognitionRules.java
+@@ -0,0 +1,75 @@
++package com.meowdoku.helper;
++
++import java.util.function.IntBinaryOperator;
++
++/** Cheap hints only. A hint never authorizes a tap or accepts a puzzle. */
++final class ScreenRecognitionRules {
++    static final long POLL_MS=200, NAVIGATION_SETTLE_MS=550, UNKNOWN_RECHECK_MS=1200;
++    // Sample the whole frame, with extra attention to the transient top controls.
++    static int[] fingerprint(int w,int h,IntBinaryOperator pixel) {
++        int[] f=new int[32*44+64*14];
++        int i=0;
++        for(int y=0;y<44;y++)for(int x=0;x<32;x++)
++            f[i++]=pixel.applyAsInt((int)((x+.5)*w/32),(int)((y+.5)*h/44));
++        for(int y=0;y<14;y++)for(int x=0;x<64;x++)
++            f[i++]=pixel.applyAsInt((int)((x+.5)*w/64),(int)((y+.5)*h*.24/14));
++        return f;
++    }
++    static boolean changed(int[] a,int[] b) {
++        if(a==null || b==null || a.length!=b.length)return true;
++        int changes=0;
++        for(int i=0;i<a.length;i++) {
++            int p=a[i],q=b[i];
++            int delta=Math.max(Math.abs((p>>16&255)-(q>>16&255)),
++                Math.max(Math.abs((p>>8&255)-(q>>8&255)),Math.abs((p&255)-(q&255))));
++            if(delta>=24 && ++changes>=3)return true;
++        }
++        return false;
++    }
++    static final class UnknownFrameGate {
++        private int[] lastUnknown;
++        private long lastInspection=-1,lastFallback=-1;
++        synchronized boolean shouldInspect(int[] fingerprint,long now) {
++            return lastInspection<0 || now-lastInspection>=UNKNOWN_RECHECK_MS || changed(lastUnknown,fingerprint);
++        }
++        synchronized boolean fullBoardFallback(long now) {
++            if(lastFallback>=0 && now-lastFallback<UNKNOWN_RECHECK_MS)return false;
++            lastFallback=now;return true;
++        }
++        synchronized void unknown(int[] f,long now) {lastUnknown=f;lastInspection=now;}
++        synchronized void reset(){lastUnknown=null;lastInspection=-1;lastFallback=-1;}
++    }
++    // A handful of lines can reject most non-board screens without
++    // running grid-location passes for every supported puzzle size.
++    // Low confidence is not an exclusion: periodic full fallback remains.
++    static boolean boardHint(int w,int h,IntBinaryOperator pixel) {
++        if(w<100 || h<=w)return false;
++        int[] votes=new int[13];
++        int start=(int)(h*.18),end=Math.min(h,(int)(h*.44+w));
++        int step=Math.max(1,w/260);
++        int yStep=Math.max(1,(end-start)/34);
++        for(int y=start;y<end;y+=yStep) {
++            int count=0,run=-1,previous=-1,first=-1,last=-1;
++            double minGap=w,maxGap=0;
++            for(int x=0;x<=w;x+=step) {
++                int rgb=x>=w?0xffffff:pixel.applyAsInt(x,y);
++                int r=rgb>>16&255,g=rgb>>8&255,b=rgb&255;
++                boolean tile=Math.max(r,Math.max(g,b))-Math.min(r,Math.min(g,b))>=22;
++                if(tile && run<0)run=x;
++                if(!tile && run>=0) {
++                    if(x-run>=w*.043 && x-run<=w*.155) {
++                        int center=(run+x)/2;
++                        if(first<0)first=run;
++                        last=x;
++                        if(previous>=0){minGap=Math.min(minGap,center-previous);maxGap=Math.max(maxGap,center-previous);}
++                        previous=center;count++;
++                    }
++                    run=-1;
++                }
++            }
++            if(count>=7 && count<=12 && last-first>=w*.87 && maxGap<=minGap*1.21 && ++votes[count]>=2)
++                return true;
++        }
++        return false;
++    }
++}
+diff --git a/app/src/main/java/com/meowdoku/helper/ScreenStateTiming.java b/app/src/main/java/com/meowdoku/helper/ScreenStateTiming.java
+new file mode 100644
+index 0000000..c1f655d
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/ScreenStateTiming.java
+@@ -0,0 +1,42 @@
++package com.meowdoku.helper;
++
++import java.util.EnumMap;
++
++/** Bounded session counters, with single-state elapsed time and separate
++ * processing totals (which may overlap the state time). */
++final class ScreenStateTiming {
++    enum State { IDLE, RECOGNIZING, UNKNOWN, PUZZLE, NAVIGATION, HOME, AD, WARNING, CAPTURE_WAIT }
++    enum Work { QUICK_SCREEN_CHECK, BOARD_ANALYSIS, AD_RECOGNITION }
++    private final EnumMap<State,Long> elapsed=new EnumMap<>(State.class);
++    private final EnumMap<Work,Long> work=new EnumMap<>(Work.class);
++    private final EnumMap<Work,Integer> calls=new EnumMap<>(Work.class);
++    private State state=State.IDLE;
++    private long since=-1;
++    private int unchanged;
++    void state(State next,long now) {
++        if(next==state && since>=0)return;
++        close(now);state=next;since=now;
++    }
++    private void close(long now) {
++        if(since>=0 && state!=State.IDLE)
++            elapsed.merge(state,Math.max(0,now-since),Long::sum);
++    }
++    void work(Work kind,long ms) {
++        work.merge(kind,Math.max(0,ms),Long::sum);calls.merge(kind,1,Integer::sum);
++    }
++    void unchanged(){unchanged++;}
++    boolean useful(){return !calls.isEmpty() || unchanged>0 || !elapsed.isEmpty();}
++    void clear(){elapsed.clear();work.clear();calls.clear();state=State.IDLE;since=-1;unchanged=0;}
++    String report(long now){
++        StringBuilder b=new StringBuilder("Screen state elapsed (ms, excluding idle):\n");
++        for(State s:State.values())if(s!=State.IDLE) {
++            long ms=elapsed.getOrDefault(s,0L)+(s==state&&since>=0?Math.max(0,now-since):0);
++            b.append(s).append(": ").append(ms).append(" ms\n");
++        }
++        b.append("Recognition work (overlaps elapsed states):\n");
++        for(Work w:Work.values())b.append(w).append(": ").append(calls.getOrDefault(w,0))
++            .append(" calls / ").append(work.getOrDefault(w,0L)).append(" ms\n");
++        b.append("Unchanged unknown frames skipped: ").append(unchanged).append('\n');
++        return b.toString();
++    }
++}
+diff --git a/tests/GoldenFish72Test.java b/tests/GoldenFish72Test.java
+index 94f71c0..7b02583 100644
+--- a/tests/GoldenFish72Test.java
++++ b/tests/GoldenFish72Test.java
+@@ -22,8 +22,8 @@ public final class GoldenFish72Test {
+     public static void main(String[] args) {
+         check(PlacementSpeedRules.tapDuration(0)==45 && PlacementSpeedRules.secondTapStart(0)==125 &&
+               PlacementSpeedRules.betweenCats(0)==350,"Normal unchanged");
+-        check(PlacementSpeedRules.tapDuration(1)==45 && PlacementSpeedRules.secondTapStart(1)==83 &&
+-              PlacementSpeedRules.betweenCats(1)==233,"Fast unchanged");
++        check(PlacementSpeedRules.tapDuration(1)==15 && PlacementSpeedRules.secondTapStart(1)==42 &&
++              PlacementSpeedRules.betweenCats(1)==117,"Fast at 3x");
+         int dur=PlacementSpeedRules.tapDuration(2),second=PlacementSpeedRules.secondTapStart(2),gap=PlacementSpeedRules.betweenCats(2);
+         check(dur==15 && second==21 && gap==58 && second>dur,"Turbo strokes do not overlap");
+         check((63+45+175)/(double)(dur+second+gap)>2.95,"Triple previous Turbo nominal cadence");
+diff --git a/tests/ScreenRecognition73Test.java b/tests/ScreenRecognition73Test.java
+new file mode 100644
+index 0000000..b9d1df0
+--- /dev/null
++++ b/tests/ScreenRecognition73Test.java
+@@ -0,0 +1,57 @@
++package com.meowdoku.helper;
++
++import java.util.function.IntBinaryOperator;
++
++public final class ScreenRecognition73Test {
++    static void check(boolean ok,String why){if(!ok)throw new AssertionError(why);}
++    static final int W=1440,H=3120;
++    private static IntBinaryOperator board(int n) {
++        int[] colors={0xffc47a,0x85b9e8,0xf093b4,0x95d6a2,0xe4b8ef,0xffdd62};
++        double left=W*.025,top=H*.33,side=W*.95,cell=side/n;
++        return (x,y)->{
++            if(x<left || x>=left+side || y<top || y>=top+side)return 0xffffff;
++            int col=(int)((x-left)/cell),row=(int)((y-top)/cell);
++            if((x-left)%cell<3 || (y-top)%cell<3 || (x-left)%cell>cell-3)return 0xffffff;
++            return colors[(row+col)%colors.length];
++        };
++    }
++    public static void main(String[] args) {
++        for(int n=7;n<=12;n++)check(ScreenRecognitionRules.boardHint(W,H,board(n)),"Grid hint "+n);
++        check(!ScreenRecognitionRules.boardHint(W,H,(x,y)->0xffffff),"Blank screen not a board hint");
++        check(!ScreenRecognitionRules.boardHint(W,H,(x,y)->x<W/2?0xd63484:0xffbf55),"Broad colorful ad not a board hint");
++        check(!ScreenRecognitionRules.boardHint(H,W,board(8)),"Landscape not a portrait-board candidate");
++        int[] base=ScreenRecognitionRules.fingerprint(W,H,(x,y)->0xcccccc);
++        int[] button=ScreenRecognitionRules.fingerprint(W,H,(x,y)->x>W*.90 && y>H*.03 && y<H*.09?0x222222:0xcccccc);
++        check(ScreenRecognitionRules.changed(base,button),"New top corner controls trigger changed-screen recognition");
++        check(!ScreenRecognitionRules.changed(base,base.clone()),"Identical frames unchanged");
++        var gate=new ScreenRecognitionRules.UnknownFrameGate();
++        check(gate.shouldInspect(base,0),"First frame inspected");
++        gate.unknown(base,100);
++        check(!gate.shouldInspect(base,300),"No redundant full recognition on identical unknown frame");
++        check(gate.shouldInspect(button,300),"New control recognized before periodic deadline");
++        check(gate.shouldInspect(base,1300),"Static frame gets periodic full inspection");
++        check(gate.fullBoardFallback(0) && !gate.fullBoardFallback(250) && gate.fullBoardFallback(1200),"Rate-limited weak-hint full solver fallback");
++        gate.reset();
++        check(gate.shouldInspect(base,500) && gate.fullBoardFallback(500),"Reset does not suppress first recognition of new session");
++        check(PlacementSpeedRules.tapDuration(1)==15 && PlacementSpeedRules.secondTapStart(1)==42 &&
++              PlacementSpeedRules.betweenCats(1)==117,"Fast 3x, no overlapping strokes");
++        int normal=PlacementSpeedRules.tapDuration(0)+PlacementSpeedRules.secondTapStart(0)+PlacementSpeedRules.betweenCats(0);
++        int fast=PlacementSpeedRules.tapDuration(1)+PlacementSpeedRules.secondTapStart(1)+PlacementSpeedRules.betweenCats(1);
++        check(normal/(double)fast>2.95 && normal/(double)fast<3.05,"Nominal Fast cadence triples");
++        check(PlacementSpeedRules.tapDuration(2)==15 && PlacementSpeedRules.secondTapStart(2)==21 &&
++              PlacementSpeedRules.betweenCats(2)==58,"Turbo unchanged");
++        var timing=new ScreenStateTiming();
++        timing.state(ScreenStateTiming.State.UNKNOWN,0);
++        timing.state(ScreenStateTiming.State.UNKNOWN,100);
++        timing.state(ScreenStateTiming.State.AD,200);
++        timing.work(ScreenStateTiming.Work.AD_RECOGNITION,80);
++        timing.unchanged();
++        timing.state(ScreenStateTiming.State.IDLE,600);
++        String summary=timing.report(1500);
++        check(summary.contains("UNKNOWN: 200 ms") && summary.contains("AD: 400 ms"),"Single-state elapsed accounting");
++        check(summary.contains("AD_RECOGNITION: 1 calls / 80 ms") && summary.contains("frames skipped: 1"),"Processing and skip counts");
++        timing.clear();
++        check(!timing.useful() && timing.report(2500).contains("frames skipped: 0"),"New session resets live counters");
++        System.out.println("ScreenRecognition73Test passed.");
++    }
++}
