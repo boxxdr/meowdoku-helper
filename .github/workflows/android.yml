@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper 0.60
+name: Build Meowdoku Helper 0.61
 
 on:
   workflow_dispatch:
@@ -2029,11 +2029,12 @@ jobs:
           patch --batch --forward --fuzz=0 -p1 < patches/report-cat-58.patch
           patch --batch --forward --fuzz=0 -p1 < patches/session-help-59.patch
           patch --batch --forward --fuzz=0 -p1 < patches/countdown-watchdog-60.patch
-          mkdir -p /tmp/meow-v60-tests
+          patch --batch --forward --fuzz=0 -p1 < patches/footer-close-61.patch
+          mkdir -p /tmp/meow-v61-tests
           root=app/src/main/java/com/meowdoku/helper
-          javac -d /tmp/meow-v60-tests "$root"/{AdExitRules,AdBackRecovery,PlacementRecovery,PlayableAdFlow,StoreExitRules,HomeScreenRules,SkipNextRules,FastPlayableRules,CaptureFrameRules,CompactAdRules,RapidNextRules,StallWatchdog,CircleSkipRules,ReportNoticeRules,HelpRecoveryRules}.java tests/*.java
+          javac -d /tmp/meow-v61-tests "$root"/{AdExitRules,AdBackRecovery,PlacementRecovery,PlayableAdFlow,StoreExitRules,HomeScreenRules,SkipNextRules,FastPlayableRules,CaptureFrameRules,CompactAdRules,RapidNextRules,StallWatchdog,CircleSkipRules,ReportNoticeRules,HelpRecoveryRules,FooterCloseRules}.java tests/*.java
           for test in tests/*Test.java; do
-            java -cp /tmp/meow-v60-tests com.meowdoku.helper."$(basename "$test" .java)"
+            java -cp /tmp/meow-v61-tests com.meowdoku.helper."$(basename "$test" .java)"
           done
 
       - name: Build APK

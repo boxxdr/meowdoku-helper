@@ -1,0 +1,247 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 702bec3..41662df 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@ android {
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 60
+-        versionName '0.60'
++        versionCode 61
++        versionName '0.61'
+     }
+ }
+ 
+diff --git a/app/src/main/java/com/meowdoku/helper/AdExitDetector.java b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+index 73e1de9..3fdb1bc 100644
+--- a/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+@@ -23,7 +23,7 @@ final class AdExitDetector {
+         boolean rapidWrapper,rapidReveal,rapidCountdown;
+         boolean compactEndCard;
+         int[] compactButton;
+-        boolean adChoices,homeAllowed,busPlayable,visualInspected,videoHeader,videoCTA;
++        boolean adChoices,footerCloseMark,homeAllowed,busPlayable,visualInspected,videoHeader,videoCTA;
+         Scan(int w,int h) { width=w; height=h; }
+     }
+     private static void read(TextRecognizer recognizer,Bitmap bitmap,Scan scan) throws Exception {
+@@ -283,6 +283,7 @@ final class AdExitDetector {
+             int[] pixels=new int[w*h];
+             small.getPixels(pixels,0,w,0,0,w,h);
+             scan.adChoices=SkipNextRules.adChoices(pixels,w,h);
++            scan.footerCloseMark=FooterCloseRules.mark(pixels,w,h);
+             scan.busPlayable=FastPlayableRules.busBoard(pixels,w,h);
+             scan.videoHeader=SkipNextRules.videoHeader(pixels,w,h);
+             scan.videoCTA=scan.videoHeader && SkipNextRules.videoCTA(pixels,w,h);
+diff --git a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+index 87e064f..97ab58b 100644
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -368,7 +368,9 @@ public class AutoPlaceService extends AccessibilityService {
+         } finally { root.recycle(); }
+         boolean compactEvidence=CompactAdRules.endCardEvidence(scan.captions,scan.width,scan.height,scan.cross,scan.compactEndCard);
+         AdExitRules.Target cornerCross=AdExitRules.cornerAdCross(scan.captions,scan.width,scan.height,scan.cross);
+-        boolean adEvidence=AdExitRules.hasEvidence(scan.captions,scan.width,scan.height) || compactEvidence ||
++        AdExitRules.Target footerClose=FooterCloseRules.choose(scan.captions,scan.width,scan.height,
++            scan.footerCloseMark);
++        boolean adEvidence=footerClose!=null || AdExitRules.hasEvidence(scan.captions,scan.width,scan.height) || compactEvidence ||
+             cornerCross!=null || scan.labeledNext!=null || scan.rapidWrapper;
+         boolean nextEvidence=SkipNextRules.evidence(scan.captions,scan.width,scan.height,scan.adChoices,
+             scan.videoHeader,scan.videoCTA,scan.next);
+@@ -409,7 +411,9 @@ public class AutoPlaceService extends AccessibilityService {
+             target=RapidNextRules.reveal(scan.width,scan.height,true,scan.captions);
+         if(scan.busPlayable && target==null && !AdExitRules.hasCountdown(scan.captions,scan.height))
+             target=new AdExitRules.Target(FastPlayableRules.BUS_REVEAL,scan.width*.50f,scan.height*.435f,scan.width,scan.height,30);
+-        String reason=target!=null?(cornerCross!=null && cornerCross.same(target)?
++        if(footerClose!=null) target=footerClose;
++        String reason=target!=null?(footerClose!=null && footerClose.same(target)?
++            "Verified footer CLOSE below OPEN + ad-information mark":cornerCross!=null && cornerCross.same(target)?
+             "Corner Ad badge + corroborated X":"Exit/home candidate"):
+             AdExitRules.hasCountdown(scan.captions,scan.height)?"Countdown":
+             "No verified target; "+AdExitRules.cornerAdDiagnostic(scan.captions,scan.width,scan.height,scan.cross);
+diff --git a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+index 8338ea9..dec8e6b 100644
+--- a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
++++ b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+@@ -93,7 +93,8 @@ final class DiagnosticReport {
+          .append("; Next: ").append(scan.next==null?"none":scan.next.x+","+scan.next.y)
+          .append("; Circular skip: ").append(scan.circleSkip==null?"none":scan.circleSkip.x+","+scan.circleSkip.y)
+          .append("; SDK ad wrapper: ").append(scan.rapidWrapper)
+-         .append("; adChoices: ").append(scan.adChoices).append('\n');
++         .append("; adChoices: ").append(scan.adChoices)
++         .append("; footer ad mark: ").append(scan.footerCloseMark).append('\n');
+         b.append("Recognized captions (OCR or accessibility):\n");
+         int n=0;
+         for(AdExitRules.Caption c:scan.captions) {
+diff --git a/app/src/main/java/com/meowdoku/helper/FooterCloseRules.java b/app/src/main/java/com/meowdoku/helper/FooterCloseRules.java
+new file mode 100644
+index 0000000..6d826de
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/FooterCloseRules.java
+@@ -0,0 +1,99 @@
++package com.meowdoku.helper;
++
++import java.util.List;
++
++/** A commercial end-card layout with a wide OPEN CTA and a separate CLOSE label.
++ * The small cyan-on-white ad-information mark independently corroborates the
++ * layout. Never use OPEN or the mark as a tap target. */
++final class FooterCloseRules {
++    private static boolean white(int p) {
++        return (p>>16&255)>205 && (p>>8&255)>205 && (p&255)>205;
++    }
++    private static boolean cyan(int p) {
++        int r=p>>16&255,g=p>>8&255,b=p&255;
++        return g-r>30 && b-r>36 && g>110 && b>110;
++    }
++    private static boolean ink(int p) { return white(p)||cyan(p); }
++
++    static boolean mark(int[] rgb,int w,int h) {
++        if(w<240 || h<=w || rgb.length!=w*h) return false;
++        int band=(int)(w*.085f),top=(int)(h*.94f);
++        return inCorner(rgb,w,h,0,band,top) || inCorner(rgb,w,h,w-band,w,top);
++    }
++    private static boolean inCorner(int[] rgb,int w,int h,int x0,int x1,int y0) {
++        int stride=x1-x0,rows=h-y0;
++        boolean[] seen=new boolean[stride*rows];
++        int[] q=new int[seen.length];
++        for(int y=y0;y<h;y++) for(int x=x0;x<x1;x++) {
++            int seed=(y-y0)*stride+x-x0;
++            if(seen[seed] || !ink(rgb[y*w+x])) continue;
++            int head=0,tail=0,l=x,r=x,t=y,b=y;
++            q[tail++]=seed; seen[seed]=true;
++            while(head<tail) {
++                int i=q[head++],px=x0+i%stride,py=y0+i/stride;
++                l=Math.min(l,px);r=Math.max(r,px);t=Math.min(t,py);b=Math.max(b,py);
++                for(int dy=-1;dy<=1;dy++) for(int dx=-1;dx<=1;dx++) {
++                    int nx=px+dx,ny=py+dy;
++                    if(nx<x0||nx>=x1||ny<y0||ny>=h) continue;
++                    int j=(ny-y0)*stride+nx-x0;
++                    if(!seen[j] && ink(rgb[ny*w+nx])) {seen[j]=true;q[tail++]=j;}
++                }
++            }
++            int bw=r-l+1,bh=b-t+1,area=bw*bh;
++            if(bw<w*.025 || bw>w*.058 || bh<w*.025 || bh>w*.058 ||
++                bw<bh*.75 || bw>bh*1.30 || tail<area*.83 || t<h*.95 ||
++                (x0==0?l>w*.025:r<w*.975)) continue;
++            int whites=0,cyans=0,baseRows=0,midTip=0,endTip=0;
++            for(int yy=t;yy<=b;yy++) {
++                boolean base=false;
++                for(int xx=l;xx<=r;xx++) {
++                    int p=rgb[yy*w+xx];
++                    if(white(p)) whites++;
++                    if(!cyan(p)) continue;
++                    cyans++;
++                    if(xx<=l+bw*.33) base=true;
++                    if(xx>=l+bw*.63) {
++                        if(yy>=t+bh*.25 && yy<=t+bh*.75) midTip++;
++                        else endTip++;
++                    }
++                }
++                if(base) baseRows++;
++            }
++            // A white square with a substantial cyan right-pointing mark
++            // (wide in its middle, narrow near its top and bottom).
++            if(whites>=area*.36 && cyans>=area*.12 && cyans<=area*.52 &&
++                baseRows>=bh*.58 && midTip>=2 && midTip>endTip*1.5) return true;
++        }
++        return false;
++    }
++
++    static AdExitRules.Target choose(List<AdExitRules.Caption> captions,int w,int h,boolean mark) {
++        if(!mark || w<=0 || h<=w || AdExitRules.hasCountdown(captions,h)) return null;
++        AdExitRules.Target best=null;
++        for(AdExitRules.Caption close:captions) {
++            if(!close.accessible || !AdExitRules.normalize(close.text).equals("close") || !bounds(close,w,h)) continue;
++            float cx=(close.left+close.right)*.5f,cy=(close.top+close.bottom)*.5f;
++            int cw=close.right-close.left,ch=close.bottom-close.top;
++            if(cx<w*.42 || cx>w*.58 || cy<h*.90 || cy>h*.98 ||
++                cw<w*.065 || cw>w*.27 || ch<h*.012 || ch>h*.06) continue;
++            for(AdExitRules.Caption open:captions) {
++                if(!open.accessible || !open.clickable || !AdExitRules.normalize(open.text).equals("open") ||
++                    !bounds(open,w,h)) continue;
++                float ox=(open.left+open.right)*.5f,oy=(open.top+open.bottom)*.5f;
++                int ow=open.right-open.left,oh=open.bottom-open.top;
++                if(Math.abs(ox-cx)>w*.055 || ox<w*.40 || ox>w*.60 || oy<h*.80 || oy>h*.92 ||
++                    ow<w*.42 || ow>w*.88 || oh<h*.025 || oh>h*.085 ||
++                    open.bottom>=close.top || cy-oy<h*.035 || cy-oy>h*.12) continue;
++                AdExitRules.Target candidate=new AdExitRules.Target("close",cx,cy,w,h,110);
++                // Ambiguous labels at distinct positions are unsafe.
++                if(best!=null && !best.same(candidate)) return null;
++                best=candidate;
++            }
++        }
++        return best;
++    }
++    private static boolean bounds(AdExitRules.Caption c,int w,int h) {
++        return c.left>=0 && c.top>=0 && c.right<=w && c.bottom<=h &&
++            c.right>c.left && c.bottom>c.top;
++    }
++}
+diff --git a/tests/FooterClose61Test.java b/tests/FooterClose61Test.java
+new file mode 100644
+index 0000000..2e023e6
+--- /dev/null
++++ b/tests/FooterClose61Test.java
+@@ -0,0 +1,60 @@
++package com.meowdoku.helper;
++
++import java.util.*;
++import java.awt.image.BufferedImage;
++import java.io.File;
++import javax.imageio.ImageIO;
++
++public final class FooterClose61Test {
++    static final int W=1440,H=3120;
++    static void check(boolean ok,String message) {if(!ok)throw new AssertionError(message);}
++    static AdExitRules.Caption ax(String s,int l,int t,int r,int b,boolean click) {
++        return new AdExitRules.Caption(s,l,t,r,b,true,click);
++    }
++    static final AdExitRules.Caption CLOSE=ax("CLOSE",629,2883,809,2969,false);
++    static final AdExitRules.Caption OPEN=ax("OPEN",284,2669,1155,2812,true);
++    static final AdExitRules.Caption OPEN_TEXT=ax("OPEN",360,2696,1080,2785,false);
++    static int[] synthetic(boolean glyph) {
++        int w=480,h=1040;
++        int[] rgb=new int[w*h];
++        Arrays.fill(rgb,0x17100b);
++        for(int y=1014;y<1032;y++) for(int x=2;x<20;x++) rgb[y*w+x]=0xffffff;
++        if(glyph) for(int y=1015;y<1031;y++) {
++            int extent=3+Math.min(y-1015,1030-y)*2;
++            for(int x=4;x<Math.min(18,4+extent);x++)
++                if(x<=6 || x>=4+extent-3) rgb[y*w+x]=0x0aa3ce;
++        }
++        return rgb;
++    }
++    public static void main(String[] args)throws Exception {
++        var captions=List.of(CLOSE,OPEN,OPEN_TEXT);
++        check(FooterCloseRules.mark(synthetic(true),480,1040),"Footer ad mark recognized");
++        check(!FooterCloseRules.mark(synthetic(false),480,1040),"Plain white square rejected");
++        var t=FooterCloseRules.choose(captions,W,H,true);
++        check(t!=null && t.label.equals("close") && t.x==719 && t.y==2926,
++            "Exact reported non-clickable CLOSE selected; never OPEN");
++        check(FooterCloseRules.choose(captions,W,H,false)==null,"No independent ad mark, no tap");
++        check(FooterCloseRules.choose(List.of(CLOSE),W,H,true)==null,"No OPEN button, no tap");
++        check(FooterCloseRules.choose(List.of(CLOSE,OPEN_TEXT),W,H,true)==null,"No clickable CTA, no tap");
++        check(FooterCloseRules.choose(List.of(OPEN),W,H,true)==null,"Never taps OPEN alone");
++        check(FooterCloseRules.choose(List.of(CLOSE,ax("OPEN",284,2880,1155,3020,true)),W,H,true)==null,
++            "Overlapping or reversed controls rejected");
++        check(FooterCloseRules.choose(List.of(ax("CLOSE",629,1383,809,1469,false),OPEN),W,H,true)==null,
++            "Ordinary interior dialog rejected");
++        check(FooterCloseRules.choose(List.of(CLOSE,OPEN,ax("Close in 5",1000,120,1300,175,false)),W,H,true)==null,
++            "Countdown suppresses exit");
++        check(FooterCloseRules.choose(List.of(ax("CLOSE",629,2883,809,3220,false),OPEN),W,H,true)==null,
++            "Out of bounds rejected");
++        var gate=new AdExitRules.Gate();
++        check(gate.observe(t)==AdExitRules.Gate.WAIT && gate.observe(FooterCloseRules.choose(captions,W,H,true))==AdExitRules.Gate.TAP,
++            "Two separate matching frames required");
++        check(gate.observe(t)==AdExitRules.Gate.WAIT && gate.observe(t)==AdExitRules.Gate.TAP &&
++            gate.observe(t)==AdExitRules.Gate.BLOCKED,"Repeated target capped");
++        if(args.length>0) {
++            BufferedImage image=ImageIO.read(new File(args[0]));
++            int w=image.getWidth(),h=image.getHeight();
++            check(FooterCloseRules.mark(image.getRGB(0,0,w,h,null,0,w),w,h),"Actual reported screenshot footer mark recognized");
++        }
++        System.out.println("Footer CLOSE v0.61: exact report, independent mark, negative cases, countdown and two-frame gate passed.");
++    }
++}
