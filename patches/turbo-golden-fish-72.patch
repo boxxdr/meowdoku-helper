@@ -1,0 +1,391 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index b0bc625..3cbc1f5 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@ android {
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 71
+-        versionName '0.71'
++        versionCode 72
++        versionName '0.72'
+     }
+ }
+ 
+diff --git a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+index aa091de..5a68f20 100644
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -7,9 +7,8 @@ import android.os.Looper;
+ import android.view.accessibility.AccessibilityEvent;
+ import android.view.accessibility.AccessibilityNodeInfo;
+ public class AutoPlaceService extends AccessibilityService {
+-    private int speedDelay(int ms) {
+-        int speed=getSharedPreferences("detective",0).getInt("speed",0);
+-        return Math.round(ms/(speed==2?2f:speed==1?1.5f:1f));
++    private int placementSpeed() {
++        return getSharedPreferences("detective",0).getInt("speed",0);
+     }
+     private static AutoPlaceService active;
+     private final Handler h = new Handler(Looper.getMainLooper());
+@@ -544,15 +543,17 @@ public class AutoPlaceService extends AccessibilityService {
+         if(i>=xs.length || !inGame() || !ScreenCaptureService.uiActionsAllowed()) { stopRun(); return; }
+         if(firstCat && i==0)ScreenCaptureService.reserveFirstCatFrame();
+         Path p=new Path(); p.moveTo(xs[i],ys[i]);
++        final int speed=placementSpeed();
++        final int duration=PlacementSpeedRules.tapDuration(speed);
+         GestureDescription g=new GestureDescription.Builder()
+-            .addStroke(new GestureDescription.StrokeDescription(p,0,45))
+-            .addStroke(new GestureDescription.StrokeDescription(p,speedDelay(125),45)).build();
++            .addStroke(new GestureDescription.StrokeDescription(p,0,duration))
++            .addStroke(new GestureDescription.StrokeDescription(p,PlacementSpeedRules.secondTapStart(speed),duration)).build();
+         boolean accepted=dispatchGesture(g,new GestureResultCallback(){
+             @Override public void onCompleted(GestureDescription d) {
+                 if(token!=generation || !running) return;
+                 if(placed!=null) placed.accept(i+1);
+                 if(i+1==xs.length) stopRun();
+-                else h.postDelayed(()->next(xs,ys,i+1,token,false),speedDelay(350));
++                else h.postDelayed(()->next(xs,ys,i+1,token,false),PlacementSpeedRules.betweenCats(speed));
+             }
+             @Override public void onCancelled(GestureDescription d) { if(token==generation) stopRun(); }
+         },h);
+diff --git a/app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java b/app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java
+index 2b80811..2914c9b 100644
+--- a/app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java
++++ b/app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java
+@@ -17,6 +17,8 @@ public class BoardAnalyzer {
+         public int screenWidth, screenHeight;
+         public double quality;
+         int[] appearance, lives;
++        int goldenFishHeader;
++        boolean goldenFishReward;
+     }
+ 
+     private static class Sample {
+@@ -99,6 +101,8 @@ public class BoardAnalyzer {
+         for(int row=0;row<5;row++)for(int col=0;col<12;col++)
+             lives[i++]=pixel(b,w*(.36+.28*(col+.5)/12),h*(.122+.042*(row+.5)/5));
+         result.appearance=signature;result.lives=lives;
++        result.goldenFishHeader=GoldenFishRules.header(w,h,b::getPixel);
++        result.goldenFishReward=GoldenFishRules.reward(result.goldenFishHeader,n,w,h,top,cell,b::getPixel);
+         return result;
+     }
+     private static int pixel(Bitmap b,double x,double y) {
+diff --git a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+index 8fc34f6..343ad13 100644
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -205,6 +205,8 @@ public class CatOverlayService extends Service {
+                     board.fixedColumns=intent.getIntArrayExtra("fixedColumns");
+                     board.appearance=intent.getIntArrayExtra("appearance");
+                     board.lives=intent.getIntArrayExtra("lives");
++                    board.goldenFishHeader=intent.getIntExtra("goldenFishHeader",GoldenFishRules.NONE);
++                    board.goldenFishReward=intent.getBooleanExtra("goldenFishReward",false);
+                     board.analysisStartMs=intent.getLongExtra("analysisStarted",-1);
+                     board.recognitionMs=intent.getLongExtra("recognitionMs",0);
+                     board.mathMs=intent.getLongExtra("mathMs",0);
+@@ -727,7 +729,7 @@ public class CatOverlayService extends Service {
+     private int verificationToken, verificationChecks;
+     private boolean preflightPending,cautiousPreflight;
+     private int[] fastBatchLives;
+-    private boolean verificationDisabledBatch;
++    private boolean verificationDisabledBatch,goldenFishBoard;
+     private int firstRow=-1,firstColumn=-1;
+     private FirstCatRecovery firstRecovery;
+     private long firstCatStarted=-1;
+@@ -752,7 +754,7 @@ public class CatOverlayService extends Service {
+         finishFirstCat(VerificationStatistics.Outcome.INTERRUPTED,"Verification stopped or replaced");
+         verifyingPlacement=false; retryBackoff=false; verificationToken++; resetAdState();
+         verificationBoard=null; recovery=null; changedBoard=null; placementSummary=null; puzzleTiming=null;
+-        preflightPending=false; cautiousPreflight=false; fastBatchLives=null; verificationDisabledBatch=false; firstRow=-1; firstColumn=-1; firstRecovery=null; firstCatStarted=-1; firstCatMissing=false;
++        preflightPending=false; cautiousPreflight=false; fastBatchLives=null; verificationDisabledBatch=false; goldenFishBoard=false; firstRow=-1; firstColumn=-1; firstRecovery=null; firstCatStarted=-1; firstCatMissing=false;
+         ScreenCaptureService.cancelFirstCatFrame();
+     }
+ 
+@@ -782,7 +784,7 @@ public class CatOverlayService extends Service {
+         phase=5; scanInProgress=true; autoArmed=false; navigationTaps=0;
+         // Do not tap from the first recognition. Confirm against a new frame
+         // using the full locator, not the previous grid geometry.
+-        preflightPending=true; cautiousPreflight=false; fastBatchLives=null; verificationDisabledBatch=false; firstRow=-1; firstColumn=-1; firstRecovery=null;
++        preflightPending=true; cautiousPreflight=false; fastBatchLives=null; verificationDisabledBatch=false; goldenFishBoard=false; firstRow=-1; firstColumn=-1; firstRecovery=null;
+         scheduleVerification(verificationToken,BoardReadyRules.INITIAL_SETTLE_MS);
+     }
+ 
+@@ -913,6 +915,8 @@ public class CatOverlayService extends Service {
+                     DiagnosticReport.event("First-cat verification off: waiting for stable grid, plan and life counter");
+                     scheduleVerification(token,BoardReadyRules.RETRY_SETTLE_MS);return;
+                 }
++                goldenFishBoard=GoldenFishRules.confirmed(previous.goldenFishHeader,board.goldenFishHeader);
++                if(goldenFishBoard)DiagnosticReport.event("Golden Fish: two stable positive header observations");
+                 preflightPending=false;
+                 verificationBoard=board;
+                 recovery=new PlacementRecovery(board.size,board.regions,board.solution,board.fixedColumns);
+@@ -935,9 +939,27 @@ public class CatOverlayService extends Service {
+                 placeBatch(board,first,token);
+                 return;
+             }
++            // The Golden Fish reward changes the sampled life-strip pixels
++            // and can cover cats with animated coins. A faded fish, gold score
++            // and every tray cat observed together prove completion, provided
++            // the recognized placements do not contradict the original plan.
++            if(goldenFishBoard) {
++                if(recovery.rewardCompatible(board.fixedColumns) &&
++                        (board.goldenFishReward || GoldenFishRules.allObserved(board.fixedColumns))) {
++                    DiagnosticReport.event(board.goldenFishReward?
++                        "Golden Fish reward confirmed by completed tray; no life counter on this board":
++                        "Golden Fish: every expected cat positively observed");
++                    verifiedComplete();return;
++                }
++                if(board.goldenFishHeader!=GoldenFishRules.ACTIVE) {
++                    // Never retry a potentially occluded cat mid-reward.
++                    DiagnosticReport.event("Golden Fish header changed; waiting for reward animation");
++                    scheduleVerification(token,750);return;
++                }
++            }
+             if(firstRecovery!=null) {
+                 FirstCatRecovery.Decision decision=firstRecovery.observe(board.fixedColumns,
+-                    board.solution,board.appearance,board.lives);
++                    board.solution,board.appearance,board.lives,goldenFishBoard);
+                 if(decision==FirstCatRecovery.Decision.STOP) {
+                     FirstCatRecovery.StopReason why=firstRecovery.stopReason();
+                     VerificationStatistics.Outcome outcome=why==FirstCatRecovery.StopReason.SAFETY_ANOMALY?
+@@ -986,7 +1008,7 @@ public class CatOverlayService extends Service {
+             }
+             // If a fast batch lost a life, do not blindly repeat any
+             // remaining gestures. The last-chance detector still runs first.
+-            if(fastBatchLives!=null && !BoardReadyRules.livesUnchanged(fastBatchLives,board.lives)) {
++            if(!goldenFishBoard && fastBatchLives!=null && !BoardReadyRules.livesUnchanged(fastBatchLives,board.lives)) {
+                 askForHelp("Life counter changed during batch — please check the board",true);return;
+             }
+             boolean progressed=recovery.confirmedCount()>before;
+@@ -1433,7 +1455,7 @@ public class CatOverlayService extends Service {
+         speedLabel.setText("Cat placement speed");
+         menu.addView(speedLabel);
+         android.widget.RadioGroup speeds=new android.widget.RadioGroup(this);
+-        String[] labels={"Normal (1x)","Fast (1.5x)","Turbo (2x)"};
++        String[] labels={"Normal (1x)","Fast (1.5x)","Turbo (6x)"};
+         for(int i=0;i<3;i++){
+             android.widget.RadioButton choice=new android.widget.RadioButton(this);
+             choice.setId(100+i); choice.setText(labels[i]); speeds.addView(choice);
+diff --git a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+index f6550d4..38259f2 100644
+--- a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
++++ b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+@@ -70,6 +70,7 @@ final class DiagnosticReport {
+             }
+         } catch(RuntimeException | OutOfMemoryError ignored){}
+         boardPlan="Grid: "+result.size+"x"+result.size+
++            "\nGolden Fish header: "+result.goldenFishHeader+"; reward: "+result.goldenFishReward+
+             "\nRegions: "+Arrays.toString(result.regions)+
+             "\nExisting cats: "+Arrays.toString(result.fixedColumns)+
+             "\nProposed columns (zero-based): "+Arrays.toString(result.solution);
+diff --git a/app/src/main/java/com/meowdoku/helper/FirstCatRecovery.java b/app/src/main/java/com/meowdoku/helper/FirstCatRecovery.java
+index 10c1db5..2b602d4 100644
+--- a/app/src/main/java/com/meowdoku/helper/FirstCatRecovery.java
++++ b/app/src/main/java/com/meowdoku/helper/FirstCatRecovery.java
+@@ -24,15 +24,18 @@ final class FirstCatRecovery {
+         return Decision.WAIT;
+     }
+     Decision observe(int[] fixed,int[] solution,int[] appearance,int[] currentLives) {
++        return observe(fixed,solution,appearance,currentLives,false);
++    }
++    Decision observe(int[] fixed,int[] solution,int[] appearance,int[] currentLives,boolean goldenFish) {
+         if(fixed==null || fixed.length!=before.length || solution==null ||
+             solution.length!=before.length || appearance==null)return noFrame();
+         if(fixed[row]==col) return Decision.ACCEPTED;
+-        if(!BoardReadyRules.samePositions(before,fixed) || solution[row]!=col ||
+-                !BoardReadyRules.livesUnchanged(lives,currentLives)){
++        boolean lifeChanged=!goldenFish && !BoardReadyRules.livesUnchanged(lives,currentLives);
++        if(!BoardReadyRules.samePositions(before,fixed) || solution[row]!=col || lifeChanged){
+             stopReason=StopReason.SAFETY_ANOMALY;
+             stopDetail=(!BoardReadyRules.samePositions(before,fixed)?"unexpected positions; ":"")+
+                 (solution[row]!=col?"changed planned first column; ":"")+
+-                (!BoardReadyRules.livesUnchanged(lives,currentLives)?"life-strip change; ":"");
++                (lifeChanged?"life-strip change; ":"");
+             return Decision.STOP;
+         }
+         uncertain=0;
+diff --git a/app/src/main/java/com/meowdoku/helper/GoldenFishRules.java b/app/src/main/java/com/meowdoku/helper/GoldenFishRules.java
+new file mode 100644
+index 0000000..af27b70
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/GoldenFishRules.java
+@@ -0,0 +1,68 @@
++package com.meowdoku.helper;
++
++import java.util.function.IntBinaryOperator;
++
++/** Positive evidence from the centered Golden Fish pill, and its completed tray.
++ * Never treat an arbitrary change in the nominal life-strip area as a reward. */
++final class GoldenFishRules {
++    static final int NONE=0, ACTIVE=1, FADING=2;
++    private static int rgb(int p,int shift) { return (p>>shift)&255; }
++    static int header(int w,int h,IntBinaryOperator pixel) {
++        if(w<300 || h<=w)return NONE;
++        int gold=0,pale=0,whiteSides=0;
++        for(int j=0;j<11;j++)for(int i=0;i<25;i++) {
++            int p=pixel.applyAsInt((int)((.37+.26*(i+.5)/25)*w),(int)((.12+.046*(j+.5)/11)*h));
++            int r=rgb(p,16),g=rgb(p,8),b=rgb(p,0);
++            if(j>=2 && j<=8 && i>=8 && i<=16) {
++                if(r>170 && g>80 && g<235 && r-g>8 && g-b>30)gold++;
++                if(r>245 && g>225 && b>175 && b<250 && r-b>10)pale++;
++            } else if(j>=3 && j<=7 && (i>=3 && i<=7 || i>=17 && i<=21)) {
++                if(Math.min(r,Math.min(g,b))>247)whiteSides++;
++            }
++        }
++        if(whiteSides<42)return NONE;
++        if(gold>=13)return ACTIVE;
++        if(gold<=3 && pale>=12)return FADING;
++        return NONE;
++    }
++    static boolean confirmed(int before,int now) { return before==ACTIVE && now==ACTIVE; }
++    static boolean reward(int header,int n,int w,int h,double top,double cell,IntBinaryOperator pixel) {
++        // The real reward frame is an 8x8 Golden Fish board. Do not infer
++        // another-size reward from untested tray spacing; keep normal scans.
++        if(header!=FADING || n!=8 || cell<=0)return false;
++        int score=0;
++        for(int j=0;j<9;j++)for(int i=0;i<25;i++) {
++            int p=pixel.applyAsInt((int)((.39+.22*(i+.5)/25)*w),(int)((.067+.028*(j+.5)/9)*h));
++            int r=rgb(p,16),g=rgb(p,8),b=rgb(p,0);
++            if(r>170 && g>140 && g-b>45 && r-g<90)score++;
++        }
++        if(score<12)return false;
++        // Every tray indicator must be a dark cat face rather than its
++        // initial colored silhouette. Gold score + faded fish alone is not enough.
++        for(int k=0;k<n;k++) {
++            double cx=w*(.5+(k-(n-1)/2.0)*.064),cy=top-cell*.49;
++            int dark=0;
++            for(double dx:new double[]{-.019,-.01,0,.01,.019})
++                for(double dy:new double[]{-.11,0,.08}) {
++                    int x=(int)(cx+dx*w),y=(int)(cy+dy*cell);
++                    if(x<0 || y<0 || x>=w || y>=h)return false;
++                    int p=pixel.applyAsInt(x,y);
++                    if(Math.max(rgb(p,16),Math.max(rgb(p,8),rgb(p,0)))<155)dark++;
++                }
++            if(dark<6)return false;
++        }
++        return true;
++    }
++    static boolean allObserved(int[] fixed) {
++        if(fixed==null || fixed.length==0)return false;
++        for(int x:fixed)if(x<0)return false;
++        return true;
++    }
++    /** A reward can occlude expected cats but must not contradict their plan. */
++    static boolean compatible(int[] planned,int[] fixed) {
++        if(planned==null || fixed==null || planned.length!=fixed.length)return false;
++        for(int i=0;i<planned.length;i++)
++            if(fixed[i]<-1 || fixed[i]>=0 && planned[i]!=fixed[i])return false;
++        return true;
++    }
++}
+diff --git a/app/src/main/java/com/meowdoku/helper/PlacementRecovery.java b/app/src/main/java/com/meowdoku/helper/PlacementRecovery.java
+index 80724f8..f314058 100644
+--- a/app/src/main/java/com/meowdoku/helper/PlacementRecovery.java
++++ b/app/src/main/java/com/meowdoku/helper/PlacementRecovery.java
+@@ -35,6 +35,10 @@ final class PlacementRecovery {
+         return this.size == size && Arrays.equals(this.regions, regions);
+     }
+ 
++    boolean rewardCompatible(int[] fixed) {
++        return GoldenFishRules.compatible(expected,fixed);
++    }
++
+     int confirmedCount() {
+         int count = 0;
+         for (int col : confirmed) if (col >= 0) count++;
+diff --git a/app/src/main/java/com/meowdoku/helper/PlacementSpeedRules.java b/app/src/main/java/com/meowdoku/helper/PlacementSpeedRules.java
+new file mode 100644
+index 0000000..5a74176
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/PlacementSpeedRules.java
+@@ -0,0 +1,12 @@
++package com.meowdoku.helper;
++
++/** Only placement gestures use these timings; ad/navigation/scan delays do not. */
++final class PlacementSpeedRules {
++    static int tapDuration(int speed) { return speed==2?15:45; }
++    static int secondTapStart(int speed) {
++        return Math.round(125/(speed==2?6f:speed==1?1.5f:1f));
++    }
++    static int betweenCats(int speed) {
++        return Math.round(350/(speed==2?6f:speed==1?1.5f:1f));
++    }
++}
+diff --git a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+index 2c080ae..3efb4b0 100644
+--- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
++++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+@@ -733,6 +733,8 @@ public class ScreenCaptureService extends Service {
+                 solution.putExtra("fixedColumns", result.fixedColumns);
+                 solution.putExtra("appearance",result.appearance);
+                 solution.putExtra("lives",result.lives);
++                solution.putExtra("goldenFishHeader",result.goldenFishHeader);
++                solution.putExtra("goldenFishReward",result.goldenFishReward);
+                 solution.putExtra("left", result.leftFraction);
+                 solution.putExtra("top", result.topFraction);
+                 solution.putExtra("side", result.sideFraction);
+diff --git a/tests/GoldenFish72Test.java b/tests/GoldenFish72Test.java
+new file mode 100644
+index 0000000..94f71c0
+--- /dev/null
++++ b/tests/GoldenFish72Test.java
+@@ -0,0 +1,57 @@
++package com.meowdoku.helper;
++import java.util.Arrays;
++import java.util.function.IntBinaryOperator;
++
++public final class GoldenFish72Test {
++    static void check(boolean ok,String why) {if(!ok)throw new AssertionError(why);}
++    static final int W=1440,H=3120;
++    static final double TOP=1035,CELL=169;
++    static IntBinaryOperator frame(int icon,boolean score,int completed,boolean pill) {
++        return (x,y)->{
++            if(x>W*.39&&x<W*.61 && y>H*.067&&y<H*.095 && score)return 0xeaca43;
++            if(y>H*.129&&y<H*.157 && x>W*.47&&x<W*.53)return icon;
++            if(y>H*.127&&y<H*.160 && x>W*.38&&x<W*.62 && pill)return 0xffffff;
++            if(y>TOP-CELL*.64&&y<TOP-CELL*.36)
++                for(int k=0;k<completed;k++) {
++                    double cx=W*(.5+(k-3.5)*.064);
++                    if(Math.abs(x-cx)<W*.022)return 0x333333;
++                }
++            return 0xf5efe9;
++        };
++    }
++    public static void main(String[] args) {
++        check(PlacementSpeedRules.tapDuration(0)==45 && PlacementSpeedRules.secondTapStart(0)==125 &&
++              PlacementSpeedRules.betweenCats(0)==350,"Normal unchanged");
++        check(PlacementSpeedRules.tapDuration(1)==45 && PlacementSpeedRules.secondTapStart(1)==83 &&
++              PlacementSpeedRules.betweenCats(1)==233,"Fast unchanged");
++        int dur=PlacementSpeedRules.tapDuration(2),second=PlacementSpeedRules.secondTapStart(2),gap=PlacementSpeedRules.betweenCats(2);
++        check(dur==15 && second==21 && gap==58 && second>dur,"Turbo strokes do not overlap");
++        check((63+45+175)/(double)(dur+second+gap)>2.95,"Triple previous Turbo nominal cadence");
++        int active=GoldenFishRules.header(W,H,frame(0xeaa12a,false,0,true));
++        int fading=GoldenFishRules.header(W,H,frame(0xffefd2,true,8,true));
++        check(active==GoldenFishRules.ACTIVE && fading==GoldenFishRules.FADING,"Gold and faded reward icons are distinct");
++        check(GoldenFishRules.header(W,H,frame(0xe33b48,false,0,true))==GoldenFishRules.NONE,"Red hearts are not a gold fish");
++        check(GoldenFishRules.header(W,H,frame(0xeaa12a,false,0,false))==GoldenFishRules.NONE,"Gold alone not enough");
++        check(GoldenFishRules.confirmed(active,active) && !GoldenFishRules.confirmed(active,fading)
++                && !GoldenFishRules.confirmed(GoldenFishRules.NONE,active),"Requires two active headers");
++        check(GoldenFishRules.reward(fading,8,W,H,TOP,CELL,frame(0xffefd2,true,8,true)),"Faded fish, gold score, full tray");
++        check(!GoldenFishRules.reward(fading,8,W,H,TOP,CELL,frame(0xffefd2,true,7,true)),"Missing tray cat prevents completion");
++        check(!GoldenFishRules.reward(fading,8,W,H,TOP,CELL,frame(0xffefd2,false,8,true)),"No reward score prevents completion");
++        check(!GoldenFishRules.reward(active,8,W,H,TOP,CELL,frame(0xeaa12a,true,8,true)),"Active pill not reward animation");
++        check(!GoldenFishRules.reward(fading,9,W,H,TOP,CELL,frame(0xffefd2,true,8,true)),"Unknown tray geometry not accepted as complete");
++        int[] plan={3,7,4,6,1,5,0,2},partial=plan.clone(),wrong=plan.clone();
++        partial[2]=-1;wrong[2]=7;
++        check(GoldenFishRules.compatible(plan,partial) && !GoldenFishRules.allObserved(partial),"Animation may hide expected cat");
++        check(!GoldenFishRules.compatible(plan,wrong),"Unexpected known position not ignored");
++        check(GoldenFishRules.allObserved(plan),"All observed positions");
++        int[] fixed=new int[8],lives=new int[60],changed=new int[60],appearance=new int[124];
++        Arrays.fill(fixed,-1);Arrays.fill(changed,0xffffff);
++        var normal=new FirstCatRecovery(0,3,fixed,lives);
++        var golden=new FirstCatRecovery(0,3,fixed,lives);
++        check(normal.observe(fixed,plan,appearance,changed)==FirstCatRecovery.Decision.STOP,"Normal life safety remains");
++        check(golden.observe(fixed,plan,appearance,changed,true)==FirstCatRecovery.Decision.WAIT,"Confirmed Golden Fish ignores nominal life strip");
++        fixed[0]=2;
++        check(golden.observe(fixed,plan,appearance,changed,true)==FirstCatRecovery.Decision.STOP,"Golden Fish still stops on wrong placement");
++        System.out.println("GoldenFish72Test passed.");
++    }
++}
