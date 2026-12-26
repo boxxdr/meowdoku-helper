@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper 0.68
+name: Build Meowdoku Helper 0.69
 
 on:
   workflow_dispatch:
@@ -2950,6 +2950,19 @@ jobs:
           for test in tests/*Test.java; do
             java -cp /tmp/meow-v68-tests com.meowdoku.helper."$(basename "$test" .java)"
           done
+
+      - name: Add persistent performance statistics and stalled ad reveal (0.69)
+        run: |
+          set -euo pipefail
+          patch --batch --forward --fuzz=0 -p1 < patches/performance-69.patch
+          mkdir -p /tmp/meow-v69-tests /tmp/meow-v69-metrics
+          root=app/src/main/java/com/meowdoku/helper
+          javac -d /tmp/meow-v69-tests "$root"/{AdExitRules,AdBackRecovery,PlacementRecovery,PlayableAdFlow,StoreExitRules,HomeScreenRules,SkipNextRules,FastPlayableRules,CaptureFrameRules,CompactAdRules,RapidNextRules,StallWatchdog,CircleSkipRules,ReportNoticeRules,HelpRecoveryRules,FooterCloseRules,PlayablePuzzleExitRules,BoardReadyRules,FirstCatRecovery,FrameRecoveryRules,ExploreNextRules,InMobiRules,KnownPlanRules,AccessibleSkipRules,PuzzleTiming,InfoBadgeRules,StalledAdReveal}.java tests/*.java
+          for test in tests/*Test.java; do
+            java -cp /tmp/meow-v69-tests com.meowdoku.helper."$(basename "$test" .java)"
+          done
+          javac -d /tmp/meow-v69-metrics tests/metrics/android/content/*.java "$root"/VerificationStatistics.java tests/metrics/VerificationStatisticsTest.java
+          java -cp /tmp/meow-v69-metrics com.meowdoku.helper.VerificationStatisticsTest
 
       - name: Build APK
         run: |

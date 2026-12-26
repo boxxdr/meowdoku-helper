@@ -1,0 +1,827 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 4a2c398..4d0fd88 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@ android {
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 68
+-        versionName '0.68'
++        versionCode 69
++        versionName '0.69'
+     }
+ }
+ 
+diff --git a/app/src/main/java/com/meowdoku/helper/AdExitDetector.java b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+index 1ea1be2..b761fdc 100644
+--- a/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+@@ -19,7 +19,7 @@ final class AdExitDetector {
+     static final class Scan {
+         final int width,height;
+         final List<AdExitRules.Caption> captions=new ArrayList<>();
+-        AdExitRules.Target cross,next,fastBadge,labeledNext,rapidBadge,circleSkip;
++        AdExitRules.Target cross,next,fastBadge,labeledNext,rapidBadge,circleSkip,quietReveal;
+         boolean rapidWrapper,rapidReveal,rapidCountdown;
+         boolean compactEndCard,infoBadge;
+         int[] compactButton;
+@@ -294,6 +294,7 @@ final class AdExitDetector {
+             scan.videoHeader=SkipNextRules.videoHeader(pixels,w,h);
+             scan.videoCTA=scan.videoHeader && SkipNextRules.videoCTA(pixels,w,h);
+             scan.rapidWrapper=RapidNextRules.wrapper(pixels,w,h);
++            if(scan.rapidWrapper)scan.quietReveal=StalledAdReveal.quietPatch(pixels,w,h,scan.width,scan.height);
+             scan.circleSkip=CircleSkipRules.find(pixels,w,h,scan.width,scan.height,scan.rapidWrapper,scan.videoHeader);
+             if(scan.circleSkip==null)
+                 scan.circleSkip=CircleSkipRules.findLightCard(pixels,w,h,scan.width,scan.height,scan.rapidWrapper);
+diff --git a/app/src/main/java/com/meowdoku/helper/AdExitRules.java b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+index 7c436ca..a415d27 100644
+--- a/app/src/main/java/com/meowdoku/helper/AdExitRules.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+@@ -45,7 +45,7 @@ final class AdExitRules {
+     static final class Detection {
+         static final Detection NONE=new Detection(false,null,false);
+         final boolean visible;
+-        final Target target;
++        final Target target, stalledReveal;
+         final boolean countdown,backEligible,lastChance;
+         Detection(boolean visible,Target target) { this(visible,target,false,false); }
+         Detection(boolean visible,Target target,boolean countdown) { this(visible,target,countdown,false); }
+@@ -53,6 +53,10 @@ final class AdExitRules {
+             this(visible,target,countdown,backEligible,false);
+         }
+         Detection(boolean visible,Target target,boolean countdown,boolean backEligible,boolean lastChance) {
++            this(visible,target,countdown,backEligible,lastChance,null);
++        }
++        Detection(boolean visible,Target target,boolean countdown,boolean backEligible,boolean lastChance,Target stalledReveal) {
++            this.stalledReveal=stalledReveal;
+             this.visible=visible; this.target=target; this.countdown=countdown;
+             this.backEligible=backEligible; this.lastChance=lastChance;
+         }
+diff --git a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+index 174f501..88cdc9b 100644
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -469,7 +469,10 @@ public class AutoPlaceService extends AccessibilityService {
+             adEvidence || nextEvidence || scan.busPlayable,
+             target,
+             AdExitRules.hasCountdown(scan.captions,scan.height),
+-            AdExitRules.backEligible(scan.captions,scan.width,scan.height));
++            AdExitRules.backEligible(scan.captions,scan.width,scan.height),false,
++            target==null && scan.cross==null && scan.next==null ?
++                StalledAdReveal.choose(scan.rapidWrapper,scan.visualInspected,scan.compactEndCard,
++                    scan.captions,scan.width,scan.height,scan.quietReveal):null);
+     }
+ 
+     private static void collectAdCaptions(AccessibilityNodeInfo node,AdExitDetector.Scan scan,int[] count,int depth) {
+diff --git a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+index b52e0e4..3c132ab 100644
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -31,6 +31,7 @@ public class CatOverlayService extends Service {
+     private Runnable hideBubble;
+     private volatile boolean scanInProgress = false;
+     private final StallWatchdog stallWatchdog=new StallWatchdog();
++    private VerificationStatistics statistics;
+     private volatile String lastStatus="Starting helper";
+     private int seenReportTotal,seenReportFailures;
+     private volatile boolean helpWaiting;
+@@ -131,8 +132,12 @@ public class CatOverlayService extends Service {
+                 new AdExitRules.Target(intent.getStringExtra("adLabel"),
+                     intent.getFloatExtra("adX",-1),intent.getFloatExtra("adY",-1),
+                     intent.getIntExtra("adWidth",0),intent.getIntExtra("adHeight",0),0):null;
++            AdExitRules.Target reveal=intent.hasExtra("revealX")?
++                new AdExitRules.Target(StalledAdReveal.LABEL,intent.getFloatExtra("revealX",-1),
++                    intent.getFloatExtra("revealY",-1),intent.getIntExtra("revealWidth",0),
++                    intent.getIntExtra("revealHeight",0),0):null;
+             AdExitRules.Detection detection=new AdExitRules.Detection(true,ad,
+-                intent.getBooleanExtra("adCountdown",false),intent.getBooleanExtra("backEligible",false));
++                intent.getBooleanExtra("adCountdown",false),intent.getBooleanExtra("backEligible",false),false,reveal);
+             if(continuousRunning) {
+                 final int token=continuousToken;
+                 handleAd(detection,()->continuousRunning && token==continuousToken,
+@@ -236,6 +241,7 @@ public class CatOverlayService extends Service {
+             registerReceiver(receiver, filter);
+         }
+ 
++        statistics=VerificationStatistics.get(this);
+         DiagnosticReport.beginSession();
+         cat = new ReportCatView(this);
+         cat.setText("");
+@@ -361,13 +367,14 @@ public class CatOverlayService extends Service {
+     private final AdExitRules.Gate homeGate=new AdExitRules.Gate();
+     private long adWaitStarted;
+     private final AdBackRecovery adBack=new AdBackRecovery();
++    private final StalledAdReveal.Gate stalledReveal=new StalledAdReveal.Gate();
+     private int adProbeCount;
+     private boolean tastyPlayable;
+ 
+     private void resetAdState() {
+         adGate.reset(); homeGate.reset();
+         AutoPlaceService.cancelStoreRecovery();
+-        adBack.reset(); adProbeCount=0; tastyPlayable=false;
++        adBack.reset(); stalledReveal.reset(); adProbeCount=0; tastyPlayable=false;
+         adWaitStarted=0;
+     }
+     private volatile boolean singleAdRecovery;
+@@ -405,7 +412,7 @@ public class CatOverlayService extends Service {
+         handler.postDelayed(()->{
+             if(!active.getAsBoolean()) return;
+             if(!AutoPlaceService.gameVisible()) {
+-                adBack.interrupt();
++                stalledReveal.interrupt();adBack.interrupt();
+                 if(AutoPlaceService.storeRecoveryPending()) watchExpectedStore(active,recheck,stop);
+                 else recheck.run();
+                 return;
+@@ -421,7 +428,7 @@ public class CatOverlayService extends Service {
+                     scheduleAdProbe(active,recheck,stop,1500,true);return;
+                 }
+                 if(!ad.visible && ad.target==null) {
+-                    adBack.interrupt(); adGate.forgetPending(); homeGate.forgetPending();
++                    stalledReveal.interrupt(); adBack.interrupt(); adGate.forgetPending(); homeGate.forgetPending();
+                     if(board!=null || screen!=CompletionDetector.NONE)
+                         showBubble("Advertisement cleared. Resuming...");
+                     recheck.run();
+@@ -438,6 +445,7 @@ public class CatOverlayService extends Service {
+                     scheduleAdProbe(active,recheck,stop,350,true);
+                 } else {
+                     if(ad.countdown || !ad.backEligible) adBack.interrupt();
++                    if(ad.countdown || ad.stalledReveal==null)stalledReveal.interrupt();
+                     showBubble(ad.countdown?"Ad countdown. Waiting...":"Advertisement detected. Watching for exit...");
+                     if(ad.countdown) scheduleAdProbe(active,recheck,stop,1500,false);
+                     else watchFastBadge(active,recheck,stop,4);
+@@ -485,6 +493,7 @@ public class CatOverlayService extends Service {
+         handler.postDelayed(()->{
+             if(!active.getAsBoolean()) return;
+             if(!AutoPlaceService.gameVisible()) {
++                stalledReveal.interrupt();
+                 if(AutoPlaceService.storeRecoveryPending()) watchExpectedStore(active,recheck,stop);
+                 else recheck.run();
+                 return;
+@@ -536,18 +545,34 @@ public class CatOverlayService extends Service {
+             transitionTries=0; verificationChecks=0;
+             setCatState(R.drawable.cat_scanning);
+             if(adBack.observe(now,detection.backEligible,detection.countdown,false)) {
++                stalledReveal.interrupt();
+                 showBubble("Attempting Back button...");
+                 AutoPlaceService.backFromAd();
+                 scheduleAdProbe(active,recheck,stop,1200,true);
+                 return;
+             }
++            AdExitRules.Target reveal=detection.visible && !detection.countdown?detection.stalledReveal:null;
++            if(stalledReveal.observe(now,reveal)) {
++                // The frame has excluded a puzzle and a real exit, and the
++                // same guarded candidate was present for at least 60 seconds.
++                // Check exact game window and overlay bounds again at dispatch.
++                if(reveal!=null && safeRevealPoint(reveal) && AutoPlaceService.gameVisible()) {
++                    if(bubble!=null)bubble.setVisibility(View.INVISIBLE);
++                    DiagnosticReport.event("One-time stalled playable reveal tap at "+reveal.x+","+reveal.y);
++                    if(AutoPlaceService.tapOnce(reveal.x,reveal.y,ok->{
++                        if(active.getAsBoolean())scheduleAdProbe(active,recheck,stop,ok?700:1300,true);
++                    }))return;
++                }
++                DiagnosticReport.event("Stalled playable reveal withheld; point or foreground not safe");
++            }
+             showBubble(detection.countdown?"Ad countdown. Waiting...":
++                stalledReveal.attempted()?"Reveal tried. Watching for exit...":
+                 adBack.hasAttempted()?"Back tried. Watching for exit...":"Advertisement detected. Watching for exit...");
+             if(detection.countdown) scheduleAdProbe(active,recheck,stop,1500,false);
+             else watchFastBadge(active,recheck,stop,4);
+             return;
+         }
+-        adBack.interrupt(); // Prefer a real exit over Back.
++        adBack.interrupt(); stalledReveal.interrupt(); // Prefer a real exit over fallbacks.
+         if(bubble!=null) bubble.setVisibility(View.INVISIBLE);
+         setCatState(R.drawable.cat_scanning);
+         int decision=(home?homeGate:adGate).observe(ad);
+@@ -605,6 +630,17 @@ public class CatOverlayService extends Service {
+             AutoPlaceService.tapGenericAdSkip(ad.x,ad.y,afterTap);
+         if(!sent) scheduleAdProbe(active,recheck,stop,1500,true);
+     }
++    private boolean safeRevealPoint(AdExitRules.Target t) {
++        if(cat==null || !ScreenCaptureService.uiActionsAllowed())return false;
++        android.util.DisplayMetrics dm=new android.util.DisplayMetrics();
++        manager.getDefaultDisplay().getRealMetrics(dm);
++        android.graphics.Rect bounds=AutoPlaceService.gameBounds();
++        int[] location=new int[2];cat.getLocationOnScreen(location);
++        return t.width==dm.widthPixels && t.height==dm.heightPixels &&
++            bounds!=null && bounds.contains((int)t.x,(int)t.y) &&
++            !(t.x>=location[0] && t.x<location[0]+cat.getWidth() &&
++              t.y>=location[1] && t.y<location[1]+cat.getHeight());
++    }
+     private volatile boolean verifyingPlacement;
+     private boolean retryBackoff;
+     private int verificationToken, verificationChecks;
+@@ -613,16 +649,28 @@ public class CatOverlayService extends Service {
+     private int firstRow=-1,firstColumn=-1;
+     private FirstCatRecovery firstRecovery;
+     private long firstCatStarted=-1;
++    private boolean firstCatMissing;
+     private PuzzleTiming puzzleTiming;
+     private int[] completedRegions;
+     private BoardAnalyzer.Result verificationBoard, changedBoard;
+     private PlacementRecovery recovery;
+     private String placementSummary;
+ 
++    private void finishFirstCat(VerificationStatistics.Outcome outcome,String details) {
++        if(firstCatStarted<0)return;
++        long now=android.os.SystemClock.elapsedRealtime();
++        if(statistics!=null)statistics.finish(outcome,Math.max(0,now-firstCatStarted),
++            firstRecovery!=null && firstRecovery.retries()>0,
++            "row="+firstRow+", col="+firstColumn+" (zero-based); "+details);
++        firstCatStarted=-1;
++        firstCatMissing=false;
++    }
++
+     private void invalidateVerification() {
++        finishFirstCat(VerificationStatistics.Outcome.INTERRUPTED,"Verification stopped or replaced");
+         verifyingPlacement=false; retryBackoff=false; verificationToken++; resetAdState();
+         verificationBoard=null; recovery=null; changedBoard=null; placementSummary=null; puzzleTiming=null;
+-        preflightPending=false; cautiousPreflight=false; fastBatchLives=null; firstRow=-1; firstColumn=-1; firstRecovery=null; firstCatStarted=-1;
++        preflightPending=false; cautiousPreflight=false; fastBatchLives=null; firstRow=-1; firstColumn=-1; firstRecovery=null; firstCatStarted=-1; firstCatMissing=false;
+         ScreenCaptureService.cancelFirstCatFrame();
+     }
+ 
+@@ -637,6 +685,7 @@ public class CatOverlayService extends Service {
+     }
+ 
+     private void beginVerification(BoardAnalyzer.Result board) {
++        finishFirstCat(VerificationStatistics.Outcome.INTERRUPTED,"Replaced by a new verification");
+         if(board.regions==null || board.fixedColumns==null) {
+             scanInProgress=false; autoArmed=false;
+             if(continuousRunning) stopContinuous("Board verification unavailable");
+@@ -683,11 +732,13 @@ public class CatOverlayService extends Service {
+         if(!ScreenCaptureService.requestVerification(verificationBoard,preflightPending,firstRecovery!=null,(screen,board,ad)->{
+             if(!verifyingPlacement || token!=verificationToken) return;
+             if(screen==FrameRecoveryRules.FRAME_UNAVAILABLE) {
++                if(firstCatStarted>=0)statistics.uncertain();
+                 forgetFrameEvidence();
+                 verificationChecks=0;
+                 scheduleVerification(token,1500);return;
+             }
+             if(screen==CompletionDetector.LAST_CHANCE) {
++                finishFirstCat(VerificationStatistics.Outcome.SAFETY_ANOMALY,"Last-chance warning during first-cat verification");
+                 askForHelp("Last chance warning — please clear it",false);return;
+             }
+             if(ad.visible || ad.target!=null) {
+@@ -716,7 +767,9 @@ public class CatOverlayService extends Service {
+                 changedBoard=null; retryBackoff=false;
+                 if(firstRecovery!=null) {
+                     DiagnosticReport.event("First cat verification: no clear fresh board; checking again");
++                    if(firstCatStarted>=0)statistics.uncertain();
+                     if(firstRecovery.noFrame()==FirstCatRecovery.Decision.STOP) {
++                        finishFirstCat(VerificationStatistics.Outcome.INCONCLUSIVE,"No clear fresh board after bounded checks");
+                         askForHelp("First cat could not be verified — no clear fresh board",true);return;
+                     }
+                 }
+@@ -731,6 +784,13 @@ public class CatOverlayService extends Service {
+                 // handing a changed puzzle back to continuous mode.
+                 if(changedBoard!=null && changedBoard.size==board.size &&
+                         java.util.Arrays.equals(changedBoard.regions,board.regions)) {
++                    if(firstCatStarted>=0) {
++                        String detail="Different layout confirmed on two frames: "+board.size+"x"+board.size+
++                            "; regions="+java.util.Arrays.toString(board.regions);
++                        finishFirstCat(VerificationStatistics.Outcome.SAFETY_ANOMALY,detail);
++                        DiagnosticReport.event(detail);
++                        ScreenCaptureService.saveIncident(this,lastStatus,levelsCompleted,"First-cat verification: "+detail);
++                    }
+                     if(continuousRunning) beginVerification(board);
+                     else stopVerification("Puzzle changed. No further taps sent.");
+                 } else {
+@@ -787,13 +847,28 @@ public class CatOverlayService extends Service {
+                 FirstCatRecovery.Decision decision=firstRecovery.observe(board.fixedColumns,
+                     board.solution,board.appearance,board.lives);
+                 if(decision==FirstCatRecovery.Decision.STOP) {
++                    FirstCatRecovery.StopReason why=firstRecovery.stopReason();
++                    VerificationStatistics.Outcome outcome=why==FirstCatRecovery.StopReason.SAFETY_ANOMALY?
++                        VerificationStatistics.Outcome.SAFETY_ANOMALY:
++                        why==FirstCatRecovery.StopReason.MISSING_LIMIT?VerificationStatistics.Outcome.MISSING_STOP:
++                        VerificationStatistics.Outcome.INCONCLUSIVE;
++                    if(outcome==VerificationStatistics.Outcome.INCONCLUSIVE && firstCatStarted>=0)statistics.uncertain();
++                    String details=why+"; "+firstRecovery.stopDetail()+"fixed="+java.util.Arrays.toString(board.fixedColumns)+
++                        "; solution="+java.util.Arrays.toString(board.solution);
++                    DiagnosticReport.event("First-cat STOP: "+details);
++                    finishFirstCat(outcome,details);
+                     askForHelp("First cat not accepted or board/lives changed — please check the board",true);return;
+                 }
+                 if(decision==FirstCatRecovery.Decision.WAIT) {
++                    if(firstCatStarted>=0)statistics.uncertain();
+                     DiagnosticReport.event("First cat not confirmed at row "+firstRow+", column "+firstColumn+"; checking again");
+                     scheduleVerification(token,BoardReadyRules.RETRY_SETTLE_MS);return;
+                 }
+                 if(decision==FirstCatRecovery.Decision.RETRY) {
++                    if(firstCatStarted>=0) {
++                        statistics.retry();
++                        if(!firstCatMissing){statistics.missingEpisode();firstCatMissing=true;}
++                    }
+                     DiagnosticReport.event("First cat retry "+firstRecovery.retries()+"/"+FirstCatRecovery.MAX_RETRIES+
+                         " on two matching clear frames");
+                     verificationBoard=board;
+@@ -802,7 +877,7 @@ public class CatOverlayService extends Service {
+                 }
+                 DiagnosticReport.event("First cat confirmed after "+(android.os.SystemClock.elapsedRealtime()-firstCatStarted)+" ms");
+                 if(puzzleTiming!=null)puzzleTiming.firstAccepted(android.os.SystemClock.elapsedRealtime());
+-                firstCatStarted=-1;
++                finishFirstCat(VerificationStatistics.Outcome.ACCEPTED,"First cat verified");
+                 firstRow=-1; firstColumn=-1; firstRecovery=null;
+                 verificationChecks=0;
+             }
+@@ -840,7 +915,15 @@ public class CatOverlayService extends Service {
+         int size=recovery.size;
+         completedRegions=recovery.regions.clone();
+         String summary=placementSummary;
+-        if(puzzleTiming!=null)DiagnosticReport.puzzleTiming(puzzleTiming.completed(android.os.SystemClock.elapsedRealtime()));
++        long now=android.os.SystemClock.elapsedRealtime();
++        if(firstCatStarted>=0) {
++            if(puzzleTiming!=null)puzzleTiming.firstAccepted(now);
++            finishFirstCat(VerificationStatistics.Outcome.ACCEPTED,"Verified completion");
++        }
++        if(puzzleTiming!=null) {
++            statistics.puzzle(puzzleTiming.elapsed(now),fastBatchLives!=null);
++            DiagnosticReport.puzzleTiming(puzzleTiming.completed(now));
++        }
+         invalidateVerification();
+         scanInProgress=false; autoArmed=false;
+         setCatState(R.drawable.cat_triumph);
+@@ -882,7 +965,7 @@ public class CatOverlayService extends Service {
+         if(bubble!=null) bubble.setVisibility(View.INVISIBLE);
+         final boolean first=firstRecovery!=null;
+         if(first) {
+-            if(firstCatStarted<0)firstCatStarted=android.os.SystemClock.elapsedRealtime();
++            if(firstCatStarted<0) {firstCatStarted=android.os.SystemClock.elapsedRealtime();firstCatMissing=false;statistics.start();}
+             if(puzzleTiming!=null)puzzleTiming.firstQueued(firstCatStarted);
+             DiagnosticReport.event("First cat gesture queued; verifying before remaining cats");
+         } else if(puzzleTiming!=null) {
+@@ -912,6 +995,7 @@ public class CatOverlayService extends Service {
+     }
+     private void askForHelp(String reason,boolean requireManualReview,boolean alreadyReported) {
+         if(helpWaiting)return;
++        finishFirstCat(VerificationStatistics.Outcome.INCONCLUSIVE,"Help requested: "+reason);
+         helpContinuous=continuousRunning;
+         if(!alreadyReported)ScreenCaptureService.saveIncident(this,lastStatus,levelsCompleted,reason);
+         if(continuousRunning)stopContinuous(reason);
+@@ -1000,7 +1084,7 @@ public class CatOverlayService extends Service {
+         beginScreenRecovery();
+     }
+     private void forgetFrameEvidence() {
+-        adGate.forgetPending();homeGate.forgetPending();adBack.interrupt();
++        adGate.forgetPending();homeGate.forgetPending();adBack.interrupt();stalledReveal.interrupt();
+         if(firstRecovery!=null)firstRecovery.interrupt();
+         changedBoard=null;
+     }
+@@ -1293,6 +1377,19 @@ public class CatOverlayService extends Service {
+             // Let the popup disappear before attempting a fresh permitted frame.
+             handler.postDelayed(()->ScreenCaptureService.saveIncident(this,status,levelsCompleted,"Manual diagnostic requested"),300);
+         });
++        android.widget.Button resetStats=new android.widget.Button(this);
++        resetStats.setText("Reset performance statistics");
++        menu.addView(resetStats);
++        final boolean[] confirmReset={false};
++        resetStats.setOnClickListener(v->{
++            if(watchdogActive() || firstCatStarted>=0) {
++                exitMenu.dismiss();showBubble("Stop solving before resetting statistics.");return;
++            }
++            if(!confirmReset[0]) {
++                confirmReset[0]=true;resetStats.setText("Confirm reset all performance statistics");return;
++            }
++            statistics.reset();exitMenu.dismiss();showBubble("Performance statistics reset. Saved reports kept.");
++        });
+         android.widget.Button diagnostics = new android.widget.Button(this);
+         int reportCount=DiagnosticReport.reports(this).length;
+         diagnostics.setText("Share all diagnostics ("+reportCount+" saved)");
+diff --git a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+index fba4413..4975cd9 100644
+--- a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
++++ b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+@@ -167,13 +167,17 @@ final class DiagnosticReport {
+         try {if(boardFrame!=null)before=boardFrame.copy(Bitmap.Config.ARGB_8888,false);}
+         catch(RuntimeException | OutOfMemoryError ignored){}
+         final Bitmap planImage=before;
+-        final StringBuilder body=new StringBuilder("Meowdoku Helper v0.67 diagnostic\n");
++        String version="unknown";
++        try {version=app.getPackageManager().getPackageInfo(app.getPackageName(),0).versionName;}
++        catch(Exception ignored){}
++        final StringBuilder body=new StringBuilder("Meowdoku Helper v"+version+" diagnostic\n");
+         body.append("Captured at: ").append(new java.util.Date()).append('\n');
+         body.append("Reason: ").append(reason).append('\n');
+         body.append("Completed puzzles: ").append(completed).append("\nLast helper status: ").append(status).append('\n');
+         body.append(captureState).append('\n').append(accessState).append('\n').append(source).append('\n');
+         body.append("Last recognition age: ").append(lastRecognitionAt<0?"none":(now-lastRecognitionAt)+" ms").append("\n");
+         body.append("Last board plan age: ").append(lastPlanAt<0?"none":(now-lastPlanAt)+" ms").append("\n");
++        body.append("\n").append(VerificationStatistics.get(app).report()).append("\n");
+         body.append(boardPlan).append("\n").append(recognition).append("\nLast 10 completed puzzle timings:\n").append(timings.report()).append("\nRecent decisions:\n");
+         for(String e:events)body.append(e).append('\n');
+         if(owner!=null)owner.queued();
+diff --git a/app/src/main/java/com/meowdoku/helper/FirstCatRecovery.java b/app/src/main/java/com/meowdoku/helper/FirstCatRecovery.java
+index 834e6e5..10c1db5 100644
+--- a/app/src/main/java/com/meowdoku/helper/FirstCatRecovery.java
++++ b/app/src/main/java/com/meowdoku/helper/FirstCatRecovery.java
+@@ -4,6 +4,11 @@ package com.meowdoku.helper;
+ final class FirstCatRecovery {
+     static final int MAX_RETRIES=3, MAX_UNCERTAIN=3;
+     enum Decision { WAIT, RETRY, ACCEPTED, STOP }
++    enum StopReason { NONE, INCONCLUSIVE, SAFETY_ANOMALY, MISSING_LIMIT }
++    private StopReason stopReason=StopReason.NONE;
++    StopReason stopReason(){return stopReason;}
++    private String stopDetail="";
++    String stopDetail(){return stopDetail;}
+     private final int row,col;
+     private final int[] before,lives;
+     private int retries,uncertain;
+@@ -15,21 +20,28 @@ final class FirstCatRecovery {
+     void interrupt() {previousMissing=null;uncertain=0;}
+     Decision noFrame() {
+         previousMissing=null;
+-        return ++uncertain>=MAX_UNCERTAIN?Decision.STOP:Decision.WAIT;
++        if(++uncertain>=MAX_UNCERTAIN){stopReason=StopReason.INCONCLUSIVE;return Decision.STOP;}
++        return Decision.WAIT;
+     }
+     Decision observe(int[] fixed,int[] solution,int[] appearance,int[] currentLives) {
+         if(fixed==null || fixed.length!=before.length || solution==null ||
+             solution.length!=before.length || appearance==null)return noFrame();
+         if(fixed[row]==col) return Decision.ACCEPTED;
+         if(!BoardReadyRules.samePositions(before,fixed) || solution[row]!=col ||
+-                !BoardReadyRules.livesUnchanged(lives,currentLives))return Decision.STOP;
++                !BoardReadyRules.livesUnchanged(lives,currentLives)){
++            stopReason=StopReason.SAFETY_ANOMALY;
++            stopDetail=(!BoardReadyRules.samePositions(before,fixed)?"unexpected positions; ":"")+
++                (solution[row]!=col?"changed planned first column; ":"")+
++                (!BoardReadyRules.livesUnchanged(lives,currentLives)?"life-strip change; ":"");
++            return Decision.STOP;
++        }
+         uncertain=0;
+         // Require TWO clear matching empty-cell frames since the most recent
+         // attempt. Never retry merely because no image arrived.
+         boolean stable=BoardReadyRules.stable(previousMissing,appearance);
+         previousMissing=appearance.clone();
+         if(!stable)return Decision.WAIT;
+-        if(retries>=MAX_RETRIES)return Decision.STOP;
++        if(retries>=MAX_RETRIES){stopReason=StopReason.MISSING_LIMIT;return Decision.STOP;}
+         retries++;previousMissing=null;
+         return Decision.RETRY;
+     }
+diff --git a/app/src/main/java/com/meowdoku/helper/PuzzleTiming.java b/app/src/main/java/com/meowdoku/helper/PuzzleTiming.java
+index e2f641f..b2ef16f 100644
+--- a/app/src/main/java/com/meowdoku/helper/PuzzleTiming.java
++++ b/app/src/main/java/com/meowdoku/helper/PuzzleTiming.java
+@@ -21,6 +21,7 @@ final class PuzzleTiming {
+     private static String duration(long from,long to) {
+         return from<0 || to<from?"n/a":(to-from)+" ms";
+     }
++    long elapsed(long now){return Math.max(0,now-start);}
+     String completed(long now) {
+         return size+"x"+size+" | verified scans="+scans+
+             " | board recognition="+recognition+" ms | math solver="+math+" ms"+
+diff --git a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+index 24794bd..8b5fa68 100644
+--- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
++++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+@@ -620,7 +620,7 @@ public class ScreenCaptureService extends Service {
+                             AdExitRules.Detection detection=AutoPlaceService.adDetection(ad);
+                             if(detection.lastChance) { report("Last chance warning"); return; }
+                             if(detection.target!=null) { reportAd(detection.target); return; }
+-                            if(detection.visible) { reportAdWaiting(detection.countdown,detection.backEligible); return; }
++                            if(detection.visible) { reportAdWaiting(detection); return; }
+                             if (retryCount >= 2) {
+                                 report(continuousBoard ? "Puzzle not detected after 3 attempts." : "Puzzle not detected after 3 attempts. Please try again.");
+                                 return;
+@@ -654,14 +654,19 @@ public class ScreenCaptureService extends Service {
+         }
+     }
+ 
+-    private void reportAdWaiting(boolean countdown,boolean backEligible) {
++    private void reportAdWaiting(AdExitRules.Detection detection) {
+         if(finished) return;
+         continuousBoard=false; awaitingFrame=false; busy=false;
+         Intent status=new Intent("com.meowdoku.helper.CAPTURE_STATUS");
+         status.setPackage(getPackageName());
+         status.putExtra("message","Ad waiting for close");
+-        status.putExtra("adCountdown",countdown);
+-        status.putExtra("backEligible",backEligible);
++        status.putExtra("adCountdown",detection.countdown);
++        status.putExtra("backEligible",detection.backEligible);
++        if(detection.stalledReveal!=null) {
++            AdExitRules.Target t=detection.stalledReveal;
++            status.putExtra("revealX",t.x);status.putExtra("revealY",t.y);
++            status.putExtra("revealWidth",t.width);status.putExtra("revealHeight",t.height);
++        }
+         sendBroadcast(status);
+     }
+     private void reportAd(AdExitRules.Target target) {
+diff --git a/app/src/main/java/com/meowdoku/helper/StalledAdReveal.java b/app/src/main/java/com/meowdoku/helper/StalledAdReveal.java
+new file mode 100644
+index 0000000..f5021e2
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/StalledAdReveal.java
+@@ -0,0 +1,70 @@
++package com.meowdoku.helper;
++
++import java.util.List;
++
++/** Deliberately narrow last resort: a confirmed SDK playable ad, no exit,
++ * no countdown, a text-free low-detail patch away from its download link. */
++final class StalledAdReveal {
++    static final long WAIT_MS=60000L;
++    static final String LABEL="stalled ad reveal";
++    static AdExitRules.Target quietPatch(int[] rgb,int w,int h,int width,int height) {
++        if(w<120 || h<w || rgb==null || rgb.length!=w*h)return null;
++        // Middle of the playable scene, well away from header/footer and
++        // the typical bottom controls. Do not search arbitrarily across it.
++        for(float y:new float[]{.51f,.55f,.47f}) {
++            int cx=Math.round(w*.50f),cy=Math.round(h*y),r=Math.max(4,w/28);
++            int[] min={255,255,255},max={0,0,0};
++            for(int j=cy-r;j<=cy+r;j+=2)for(int i=cx-r;i<=cx+r;i+=2) {
++                int c=rgb[j*w+i];
++                for(int k=0;k<3;k++) {
++                    int v=(c>>(k*8))&255;
++                    min[k]=Math.min(min[k],v);max[k]=Math.max(max[k],v);
++                }
++            }
++            if(max[0]-min[0]<=30 && max[1]-min[1]<=30 && max[2]-min[2]<=30 &&
++                    max[0]+max[1]+max[2]>75 && min[0]+min[1]+min[2]<690)
++                return new AdExitRules.Target(LABEL,width*.50f,height*y,width,height,0);
++        }
++        return null;
++    }
++
++    static AdExitRules.Target choose(boolean wrapper,boolean visualInspected,boolean compact,
++            List<AdExitRules.Caption> captions,int w,int h,AdExitRules.Target quiet) {
++        if(!wrapper || !visualInspected || compact || quiet==null ||
++            AdExitRules.hasCountdown(captions,h))return null;
++        boolean download=false;
++        for(AdExitRules.Caption c:captions) {
++            String s=AdExitRules.normalize(c.text);
++            // Corroboration from a visible upper-page ad CTA; reject the
++            // typical end card and never touch text or a recognized control.
++            if(s.contains("download now") && c.bottom<h*.25f)download=true;
++            if(s.contains("not interested") || s.equals("interested") ||
++                s.equals("install") || s.equals("get") || s.equals("open") ||
++                s.equals("skip") || AdExitRules.explicit(s))return null;
++            float mx=w*.065f,my=h*.035f;
++            if(quiet.x>=c.left-mx && quiet.x<=c.right+mx &&
++                quiet.y>=c.top-my && quiet.y<=c.bottom+my)return null;
++        }
++        return download?quiet:null;
++    }
++
++    static final class Gate {
++        private long since=-1;
++        private int observations;
++        private AdExitRules.Target pending;
++        private boolean attempted;
++        void interrupt(){since=-1;observations=0;pending=null;}
++        void reset(){interrupt();attempted=false;}
++        boolean attempted(){return attempted;}
++        boolean observe(long now,AdExitRules.Target candidate) {
++            if(attempted)return false;
++            if(candidate==null){interrupt();return false;}
++            if(pending==null || !pending.same(candidate) || now<since) {
++                since=now;observations=0;pending=candidate;
++            }
++            observations++;
++            if(observations<2 || now-since<WAIT_MS)return false;
++            attempted=true;return true;
++        }
++    }
++}
+diff --git a/app/src/main/java/com/meowdoku/helper/VerificationStatistics.java b/app/src/main/java/com/meowdoku/helper/VerificationStatistics.java
+new file mode 100644
+index 0000000..19121f2
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/VerificationStatistics.java
+@@ -0,0 +1,83 @@
++package com.meowdoku.helper;
++
++import android.content.Context;
++import android.content.SharedPreferences;
++import java.util.Date;
++import java.util.Locale;
++
++/** Private, cumulative metrics independent of the session diagnostic ring.
++ * Each event is persisted when it happens, not when a report is requested. */
++final class VerificationStatistics {
++    private static final String PREFS="first-cat-performance-v1";
++    enum Outcome { ACCEPTED, SAFETY_ANOMALY, MISSING_STOP, INCONCLUSIVE, INTERRUPTED }
++    private final SharedPreferences prefs;
++    private static VerificationStatistics instance;
++    static synchronized VerificationStatistics get(Context c){
++        if(instance==null)instance=new VerificationStatistics(c);
++        return instance;
++    }
++    private VerificationStatistics(Context c){prefs=c.getApplicationContext().getSharedPreferences(PREFS,Context.MODE_PRIVATE);}
++    private long n(String key){return prefs.getLong(key,0);}
++    private SharedPreferences.Editor increment(SharedPreferences.Editor e,String key,long amount){
++        return e.putLong(key,n(key)+Math.max(0,amount));
++    }
++    private synchronized void count(String key){increment(prefs.edit(),key,1).apply();}
++    synchronized void start() {count("started");}
++    synchronized void retry() {count("retries");}
++    synchronized void uncertain() {count("inconclusive_observations");}
++    synchronized void missingEpisode(){count("missing_episodes");}
++    synchronized void puzzle(long ms,boolean fast) {
++        SharedPreferences.Editor e=prefs.edit();
++        increment(e,"puzzles",1);increment(e,"puzzle_ms",ms);
++        if(fast)increment(e,"fast_completed",1);
++        e.apply();
++    }
++    synchronized void finish(Outcome outcome,long ms,boolean retried,String details) {
++        SharedPreferences.Editor e=prefs.edit();
++        increment(e,"finished",1);increment(e,"verification_ms",ms);
++        increment(e,outcome.name(),1);
++        if(outcome==Outcome.ACCEPTED && retried)increment(e,"accepted_after_retry",1);
++        if(outcome==Outcome.SAFETY_ANOMALY || outcome==Outcome.MISSING_STOP ||
++            outcome==Outcome.INCONCLUSIVE) {
++            // Keep the most recent 50 detailed exceptional outcomes; full
++            // counts never expire. Existing incident ZIPs hold the images.
++            String old=prefs.getString("exception_history","");
++            String[] lines=old.isEmpty()?new String[0]:old.split("\\n");
++            StringBuilder b=new StringBuilder();
++            for(int i=Math.max(0,lines.length-49);i<lines.length;i++)b.append(lines[i]).append('\n');
++            b.append(new Date()).append(" | ").append(outcome).append(" | ").append(ms)
++                .append(" ms | ").append(details==null?"":details.replace('\n',' ')).append('\n');
++            e.putString("exception_history",b.toString());
++        }
++        e.apply();
++    }
++    synchronized void reset(){prefs.edit().clear().putLong("reset_at",System.currentTimeMillis()).apply();}
++    private String average(long total,long count) {
++        return count==0?"n/a":String.format(Locale.US,"%.2f s",total/(1000.0*count));
++    }
++    synchronized String report() {
++        long started=n("started"),finished=n("finished"),accepted=n(Outcome.ACCEPTED.name()),
++            retried=n("accepted_after_retry"), puzzles=n("puzzles");
++        StringBuilder b=new StringBuilder("Persistent first-cat / puzzle statistics (since last reset or v0.69 install)\n");
++        if(n("reset_at")>0)b.append("Reset at: ").append(new Date(n("reset_at"))).append('\n');
++        b.append("Verified puzzles completed: ").append(puzzles)
++         .append(" (stable-preflight fast batch: ").append(n("fast_completed")).append(")\n")
++         .append("Average puzzle completion: ").append(average(n("puzzle_ms"),puzzles)).append('\n')
++         .append("First-cat verifications started: ").append(started).append('\n')
++         .append("Accepted: ").append(accepted).append(" (without retry: ").append(Math.max(0,accepted-retried))
++         .append("; after retry: ").append(retried).append(")\n")
++         .append("Genuine safety anomalies (wrong position, layout, solution or lives): ").append(n(Outcome.SAFETY_ANOMALY.name())).append('\n')
++         .append("Verified first cat missing on two clear scans: ").append(n("missing_episodes")).append(" verification episodes\n")
++         .append("Retry gestures requested: ").append(n("retries")).append('\n')
++         .append("Stopped after retry limit: ").append(n(Outcome.MISSING_STOP.name())).append('\n')
++         .append("Inconclusive/timeouts: ").append(n(Outcome.INCONCLUSIVE.name())).append('\n')
++         .append("Inconclusive observations (may later succeed): ").append(n("inconclusive_observations")).append('\n')
++         .append("Interrupted: ").append(n(Outcome.INTERRUPTED.name())).append('\n')
++         .append("Unfinished at reporting time (including abrupt prior exit): ").append(Math.max(0,started-finished)).append('\n')
++         .append("Total completed verification time: ").append(n("verification_ms")).append(" ms\n")
++         .append("Average verification time (all finished outcomes): ").append(average(n("verification_ms"),finished)).append('\n')
++         .append("Recent exceptional outcomes (up to 50; counters retain totals):\n");
++        String history=prefs.getString("exception_history","");
++        return b.append(history.isEmpty()?"None.\n":history).toString();
++    }
++}
+diff --git a/tests/Performance69Test.java b/tests/Performance69Test.java
+new file mode 100644
+index 0000000..7edf937
+--- /dev/null
++++ b/tests/Performance69Test.java
+@@ -0,0 +1,60 @@
++package com.meowdoku.helper;
++import java.util.Arrays;
++import java.util.List;
++
++public final class Performance69Test {
++    static void check(boolean result,String reason){if(!result)throw new AssertionError(reason);}
++    static AdExitRules.Caption c(String text,int x,int y,int x2,int y2) {
++        return new AdExitRules.Caption(text,x,y,x2,y2,false,false);
++    }
++    public static void main(String[] args) {
++        int w=480,h=1040,W=1440,H=3120;
++        int[] image=new int[w*h];Arrays.fill(image,0x627480);
++        // Same approximate central surface as the actual Z Route capture.
++        AdExitRules.Target quiet=StalledAdReveal.quietPatch(image,w,h,W,H);
++        check(quiet!=null && quiet.x==720f,"quiet middle of playable");
++        List<AdExitRules.Caption> labels=List.of(c("REDEMPTION",109,322,419,379),c("Download Now",63,449,462,524));
++        check(StalledAdReveal.choose(true,true,false,labels,W,H,quiet)==quiet,"SDK + CTA + quiet center");
++        check(StalledAdReveal.choose(false,true,false,labels,W,H,quiet)==null,"not on ordinary game");
++        check(StalledAdReveal.choose(true,false,false,labels,W,H,quiet)==null,"requires visual inspection");
++        check(StalledAdReveal.choose(true,true,true,labels,W,H,quiet)==null,"not on end card");
++        check(StalledAdReveal.choose(true,true,false,List.of(c("Skip in 5",1300,120,1430,180),labels.get(1)),W,H,quiet)==null,"active timer");
++        check(StalledAdReveal.choose(true,true,false,List.of(labels.get(1),c("GET",620,1500,800,1700)),W,H,quiet)==null,"do not tap controls");
++        check(StalledAdReveal.choose(true,true,false,List.of(labels.get(1),c("Continue",600,1500,850,1700)),W,H,quiet)==null,"do not tap OCR text");
++        check(StalledAdReveal.choose(true,true,false,List.of(labels.get(0)),W,H,quiet)==null,"wrapper alone insufficient");
++        for(int y=0;y<h;y++)for(int x=0;x<w;x++)image[y*w+x]=(x%4<2?0x111111:0xeeeeee);
++        check(StalledAdReveal.quietPatch(image,w,h,W,H)==null,"busy background rejected");
++        StalledAdReveal.Gate gate=new StalledAdReveal.Gate();
++        check(!gate.observe(1000,quiet),"first observation");
++        check(!gate.observe(60999,quiet),"not before 60 s");
++        check(gate.observe(61000,quiet),"one attempt at 60 s");
++        check(!gate.observe(90000,quiet),"never repeat");
++        gate.interrupt();
++        check(!gate.observe(100000,quiet),"interrupt does not rearm attempt");
++        gate.reset();
++        check(!gate.observe(100000,quiet),"new ad clock");
++        check(!gate.observe(130000,null),"lost evidence resets clock");
++        check(!gate.observe(180000,quiet),"fresh candidate begins new clock");
++        check(gate.observe(240000,quiet),"new episode can try once");
++
++        int[] fixed={-1,-1,-1,-1,-1,-1,-1,-1},solution={6,3,0,4,1,5,2,7},
++            appearance=new int[BoardReadyRules.TRAY_SAMPLES+64],lives=new int[60];
++        FirstCatRecovery r=new FirstCatRecovery(0,6,fixed,lives);
++        check(r.noFrame()==FirstCatRecovery.Decision.WAIT,"unclear first frame is not an anomaly");
++        r.noFrame();check(r.noFrame()==FirstCatRecovery.Decision.STOP &&
++            r.stopReason()==FirstCatRecovery.StopReason.INCONCLUSIVE,"timeout distinct");
++        r=new FirstCatRecovery(0,6,fixed,lives);
++        int[] wrong=fixed.clone();wrong[0]=4;
++        check(r.observe(wrong,solution,appearance,lives)==FirstCatRecovery.Decision.STOP &&
++            r.stopReason()==FirstCatRecovery.StopReason.SAFETY_ANOMALY,"wrong placement detected");
++        r=new FirstCatRecovery(0,6,fixed,lives);
++        for(int i=0;i<FirstCatRecovery.MAX_RETRIES;i++) {
++            check(r.observe(fixed,solution,appearance,lives)==FirstCatRecovery.Decision.WAIT,"empty first");
++            check(r.observe(fixed,solution,appearance,lives)==FirstCatRecovery.Decision.RETRY,"empty matched");
++        }
++        r.observe(fixed,solution,appearance,lives);
++        check(r.observe(fixed,solution,appearance,lives)==FirstCatRecovery.Decision.STOP &&
++            r.stopReason()==FirstCatRecovery.StopReason.MISSING_LIMIT,"missing retry limit not counted as unsafe placement");
++        System.out.println("Performance69Test passed");
++    }
++}
+diff --git a/tests/metrics/VerificationStatisticsTest.java b/tests/metrics/VerificationStatisticsTest.java
+new file mode 100644
+index 0000000..09332db
+--- /dev/null
++++ b/tests/metrics/VerificationStatisticsTest.java
+@@ -0,0 +1,49 @@
++package com.meowdoku.helper;
++import android.content.Context;
++import android.content.SharedPreferences;
++import java.util.HashMap;
++import java.util.Map;
++
++public final class VerificationStatisticsTest {
++    static void check(boolean result,String reason){if(!result)throw new AssertionError(reason);}
++    static final class MemoryPrefs implements SharedPreferences {
++        final Map<String,Object> v=new HashMap<>();
++        public long getLong(String k,long f){return (Long)v.getOrDefault(k,f);}
++        public String getString(String k,String f){return (String)v.getOrDefault(k,f);}
++        public Editor edit(){return new Editor() {
++            final Map<String,Object> changes=new HashMap<>();boolean clear;
++            public Editor putLong(String k,long x){changes.put(k,x);return this;}
++            public Editor putString(String k,String x){changes.put(k,x);return this;}
++            public Editor clear(){clear=true;return this;}
++            public void apply(){if(clear)v.clear();v.putAll(changes);}
++        };}
++    }
++    public static void main(String[] args) throws Exception {
++        MemoryPrefs prefs=new MemoryPrefs();
++        Context context=new Context(){public SharedPreferences getSharedPreferences(String n,int m){return prefs;}};
++        VerificationStatistics s=VerificationStatistics.get(context);
++        s.start();s.finish(VerificationStatistics.Outcome.ACCEPTED,2000,false,"clean");
++        s.start();s.uncertain();s.retry();s.missingEpisode();s.finish(VerificationStatistics.Outcome.ACCEPTED,4000,true,"retried");
++        s.start();s.finish(VerificationStatistics.Outcome.SAFETY_ANOMALY,3000,false,"wrong row");
++        s.start();s.finish(VerificationStatistics.Outcome.INCONCLUSIVE,1000,false,"no frame");
++        s.start();s.finish(VerificationStatistics.Outcome.INTERRUPTED,1000,false,"stopped");
++        s.start(); // Simulate abrupt process exit, no report generated.
++        s.puzzle(12000,false);s.puzzle(8000,true);
++        var instance=VerificationStatistics.class.getDeclaredField("instance");
++        instance.setAccessible(true);instance.set(null,null);
++        s=VerificationStatistics.get(context);
++        String report=s.report();
++        check(report.contains("First-cat verifications started: 6"),"started counters survive new instance");
++        check(report.contains("Accepted: 2 (without retry: 1; after retry: 1)"),"successful vs retried");
++        check(report.contains("Genuine safety anomalies (wrong position, layout, solution or lives): 1"),"anomaly counter");
++        check(report.contains("Verified first cat missing on two clear scans: 1"),"miss counter");
++        check(report.contains("Unfinished at reporting time (including abrupt prior exit): 1"),"unfinished is not mistaken for an anomaly");
++        check(report.contains("Average verification time (all finished outcomes): 2.20 s"),"duration calculation");
++        check(report.contains("Average puzzle completion: 10.00 s"),"puzzle duration");
++        check(report.contains("wrong row") && report.contains("no frame"),"persistent exceptional details");
++        s.reset();
++        report=s.report();
++        check(report.contains("First-cat verifications started: 0") && report.contains("Average verification time (all finished outcomes): n/a") && !report.contains("wrong row"),"reset");
++        System.out.println("VerificationStatisticsTest passed");
++    }
++}
+diff --git a/tests/metrics/android/content/Context.java b/tests/metrics/android/content/Context.java
+new file mode 100644
+index 0000000..1d9d271
+--- /dev/null
++++ b/tests/metrics/android/content/Context.java
+@@ -0,0 +1,6 @@
++package android.content;
++public abstract class Context {
++    public static final int MODE_PRIVATE=0;
++    public Context getApplicationContext(){return this;}
++    public abstract SharedPreferences getSharedPreferences(String name,int mode);
++}
+diff --git a/tests/metrics/android/content/SharedPreferences.java b/tests/metrics/android/content/SharedPreferences.java
+new file mode 100644
+index 0000000..56c6810
+--- /dev/null
++++ b/tests/metrics/android/content/SharedPreferences.java
+@@ -0,0 +1,13 @@
++package android.content;
++// Host-side substitute for the narrow API used by the persistent metrics.
++public interface SharedPreferences {
++    long getLong(String key,long fallback);
++    String getString(String key,String fallback);
++    Editor edit();
++    interface Editor {
++        Editor putLong(String key,long value);
++        Editor putString(String key,String value);
++        Editor clear();
++        void apply();
++    }
++}
