@@ -1,0 +1,197 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index edd4661..9315fae 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@ android {
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 62
+-        versionName '0.62'
++        versionCode 63
++        versionName '0.63'
+     }
+ }
+ 
+diff --git a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+index 24ca93c..91732d3 100644
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -366,6 +366,16 @@ public class AutoPlaceService extends AccessibilityService {
+             android.util.Log.w("MeowdokuHelper","Ad accessibility inspection failed",e);
+             return AdExitRules.Detection.NONE;
+         } finally { root.recycle(); }
++        // This playable has an unrelated diagonal-cross pattern in its
++        // merchant header. Never allow that generic visual fallback here.
++        if(PlayablePuzzleExitRules.evidence(scan.captions,scan.width,scan.height)) {
++            AdExitRules.Target playable=PlayablePuzzleExitRules.choose(scan.captions,scan.width,scan.height);
++            DiagnosticReport.recognition("Game ad",scan,playable,playable!=null?
++                "Verified drag-piece ad: accessible Ad closed + visible double-chevron":
++                "Drag-piece ad: waiting for verified skip");
++            return new AdExitRules.Detection(true,playable,
++                AdExitRules.hasCountdown(scan.captions,scan.height),false);
++        }
+         boolean compactEvidence=CompactAdRules.endCardEvidence(scan.captions,scan.width,scan.height,scan.cross,scan.compactEndCard);
+         AdExitRules.Target cornerCross=AdExitRules.cornerAdCross(scan.captions,scan.width,scan.height,scan.cross);
+         AdExitRules.Target footerClose=FooterCloseRules.choose(scan.captions,scan.width,scan.height,
+diff --git a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+index 8e7ce6d..8e9719a 100644
+--- a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
++++ b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+@@ -144,7 +144,7 @@ final class DiagnosticReport {
+         try {if(boardFrame!=null)before=boardFrame.copy(Bitmap.Config.ARGB_8888,false);}
+         catch(RuntimeException | OutOfMemoryError ignored){}
+         final Bitmap planImage=before;
+-        final StringBuilder body=new StringBuilder("Meowdoku Helper v0.62 diagnostic\n");
++        final StringBuilder body=new StringBuilder("Meowdoku Helper v0.63 diagnostic\n");
+         body.append("Captured at: ").append(new java.util.Date()).append('\n');
+         body.append("Reason: ").append(reason).append('\n');
+         body.append("Completed puzzles: ").append(completed).append("\nLast helper status: ").append(status).append('\n');
+diff --git a/app/src/main/java/com/meowdoku/helper/PlayablePuzzleExitRules.java b/app/src/main/java/com/meowdoku/helper/PlayablePuzzleExitRules.java
+new file mode 100644
+index 0000000..7bdcffc
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/PlayablePuzzleExitRules.java
+@@ -0,0 +1,64 @@
++package com.meowdoku.helper;
++
++import java.util.List;
++
++/** Verify the skip control on full-screen drag-piece advertising puzzles.
++ * Never tap the artwork, feedback icon or commercial call to action. */
++final class PlayablePuzzleExitRules {
++    private static boolean bounds(AdExitRules.Caption c,int w,int h) {
++        return c.left>=0 && c.top>=0 && c.right<=w && c.bottom<=h &&
++            c.right>c.left && c.bottom>c.top;
++    }
++    private static float x(AdExitRules.Caption c) {return (c.left+c.right)*.5f;}
++    private static float y(AdExitRules.Caption c) {return (c.top+c.bottom)*.5f;}
++    static boolean evidence(List<AdExitRules.Caption> captions,int w,int h) {
++        if(w<=0 || h<=w)return false;
++        boolean badge=false,prompt=false,cta=false;
++        for(AdExitRules.Caption c:captions) {
++            if(!bounds(c,w,h))continue;
++            String s=AdExitRules.normalize(c.text);
++            float x=x(c),y=y(c);
++            int cw=c.right-c.left,ch=c.bottom-c.top;
++            // A small standalone AD caption at the very bottom, not
++            // a random occurrence of the word in advertising copy.
++            if(s.equals("ad") && x<=w*.14 && y>=h*.95 && y<h*.998 &&
++                cw>=w*.012 && cw<=w*.08 && ch>=h*.003 && ch<=h*.035)badge=true;
++            if(s.equals("drag pieces to complete puzzle") && x>=w*.28 && x<=w*.72 &&
++                y>=h*.18 && y<=h*.34 && cw>=w*.24 && cw<=w*.80 && ch<=h*.065)prompt=true;
++            if((s.equals("learn more") || s.equals("view now")) && x>=w*.30 && x<=w*.70 &&
++                y>=h*.84 && y<=h*.94 && cw>=w*.10 && cw<=w*.95 && ch<=h*.09)cta=true;
++        }
++        return badge && prompt && cta;
++    }
++    static AdExitRules.Target choose(List<AdExitRules.Caption> captions,int w,int h) {
++        if(!evidence(captions,w,h) || AdExitRules.hasCountdown(captions,h))return null;
++        AdExitRules.Target best=null;
++        for(AdExitRules.Caption c:captions) {
++            if(!c.accessible || !c.clickable || !bounds(c,w,h) ||
++                !AdExitRules.normalize(c.text).equals("ad closed"))continue;
++            float cx=x(c),cy=y(c);
++            int cw=c.right-c.left,ch=c.bottom-c.top;
++            if(cx<w*.82 || cx>w*.98 || cy<h*.04 || cy>h*.14 ||
++                cw<w*.035 || cw>w*.13 || ch<w*.035 || ch>w*.13 ||
++                cw<ch*.70 || cw>ch*1.45)continue;
++            boolean chevron=false,timer=false;
++            for(AdExitRules.Caption g:captions) {
++                if(!bounds(g,w,h))continue;
++                float gx=x(g),gy=y(g);
++                String text=AdExitRules.normalize(g.text).replace(" ","");
++                // Require a second modality: visible OCR double right
++                // chevron must lie inside this clickable AX control.
++                if(gx<c.left || gx>c.right || gy<c.top || gy>c.bottom)continue;
++                if(text.matches("[1-9][0-9]?s?"))timer=true;
++                if(!g.accessible && (text.equals(">>") || text.equals("»") ||
++                    text.equals("››") || text.equals("❯❯")) &&
++                    g.right-g.left<=cw && g.bottom-g.top<=ch)chevron=true;
++            }
++            if(!chevron || timer)continue;
++            AdExitRules.Target target=new AdExitRules.Target(SkipNextRules.NEXT,cx,cy,w,h,120);
++            if(best!=null && !best.same(target))return null;
++            best=target;
++        }
++        return best;
++    }
++}
+diff --git a/tests/PlayablePuzzle63Test.java b/tests/PlayablePuzzle63Test.java
+new file mode 100644
+index 0000000..21c4acb
+--- /dev/null
++++ b/tests/PlayablePuzzle63Test.java
+@@ -0,0 +1,72 @@
++package com.meowdoku.helper;
++
++import java.util.*;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++
++/** Exact captions/geometry from both reported Wealthsimple ads. */
++public final class PlayablePuzzle63Test {
++    static final int W=1440,H=3120;
++    static void check(boolean condition,String name){if(!condition)throw new AssertionError(name);}
++    static AdExitRules.Caption cap(String s,int l,int t,int r,int b,boolean ax,boolean click) {
++        return new AdExitRules.Caption(s,l,t,r,b,ax,click);
++    }
++    static final AdExitRules.Caption EXIT=cap("Ad closed",1275,203,1380,308,true,true);
++    static final AdExitRules.Caption GLYPH=cap(">>",1303,235,1348,276,false,false);
++    static final AdExitRules.Caption BADGE=cap("AD",63,3029,108,3068,true,false);
++    static final AdExitRules.Caption PROMPT=cap("Drag pieces to complete puzzle",375,735,1064,799,true,false);
++    static List<AdExitRules.Caption> captions(String cta) {
++        return new ArrayList<>(Arrays.asList(EXIT,GLYPH,BADGE,PROMPT,
++            cap(cta,71,2771,1368,2847,true,false),
++            cap("Wealthsimple",385,393,735,468,true,false)));
++    }
++    static void verify(List<AdExitRules.Caption> captions) {
++        check(PlayablePuzzleExitRules.evidence(captions,W,H),"Verified full-page ad");
++        AdExitRules.Target t=PlayablePuzzleExitRules.choose(captions,W,H);
++        check(t!=null && t.label.equals(SkipNextRules.NEXT) && t.x==1327.5f && t.y==255.5f,
++            "Select accessible double-chevron, not false X at 1278,531 or CTA");
++        AdExitRules.Gate gate=new AdExitRules.Gate();
++        check(gate.observe(t)==AdExitRules.Gate.WAIT && gate.observe(t)==AdExitRules.Gate.TAP,
++            "Independent matching frames required");
++    }
++    public static void main(String[] args)throws Exception {
++        for(String cta:Arrays.asList("View now","Learn More")) {
++            List<AdExitRules.Caption> c=captions(cta);
++            verify(c);
++            for(AdExitRules.Caption required:Arrays.asList(EXIT,GLYPH,BADGE,PROMPT,c.get(4))){
++                List<AdExitRules.Caption> missing=new ArrayList<>(c);missing.remove(required);
++                check(PlayablePuzzleExitRules.choose(missing,W,H)==null,"Require "+required.text);
++            }
++            List<AdExitRules.Caption> inactive=new ArrayList<>(c);
++            inactive.set(0,cap("Ad closed",1275,203,1380,308,true,false));
++            check(PlayablePuzzleExitRules.choose(inactive,W,H)==null,"Nonclickable node rejected");
++            List<AdExitRules.Caption> misplaced=new ArrayList<>(c);
++            misplaced.set(1,cap(">>",900,235,945,276,false,false));
++            check(PlayablePuzzleExitRules.choose(misplaced,W,H)==null,"OCR must corroborate button position");
++            List<AdExitRules.Caption> countdown=new ArrayList<>(c);
++            countdown.add(cap("Skip in 5",100,110,300,170,false,false));
++            check(PlayablePuzzleExitRules.choose(countdown,W,H)==null,"Top countdown suppresses tap");
++            countdown.remove(countdown.size()-1);
++            countdown.add(cap("5",1300,235,1325,275,false,false));
++            check(PlayablePuzzleExitRules.choose(countdown,W,H)==null,"Number in skip control suppresses tap");
++            List<AdExitRules.Caption> ctaOnly=new ArrayList<>(c);
++            ctaOnly.set(0,cap(cta,1275,203,1380,308,true,true));
++            check(PlayablePuzzleExitRules.choose(ctaOnly,W,H)==null,"Never touch commercial CTA");
++        }
++        // Optional private input: replay all captions in each actual report.
++        Pattern row=Pattern.compile("^(AX|OCR)( clickable)? (\\d+),(\\d+)-(\\d+),(\\d+): (.*)$");
++        for(String file:args) {
++            List<AdExitRules.Caption> actual=new ArrayList<>();
++            for(String line:Files.readAllLines(Path.of(file))) {
++                Matcher m=row.matcher(line);
++                if(m.matches())actual.add(cap(m.group(7),Integer.parseInt(m.group(3)),
++                    Integer.parseInt(m.group(4)),Integer.parseInt(m.group(5)),Integer.parseInt(m.group(6)),
++                    m.group(1).equals("AX"),m.group(2)!=null));
++            }
++            verify(actual);
++        }
++        System.out.println("Drag-piece ad reports verified: exact skip, both CTA variants, countdown, missing-evidence and two-frame tests passed.");
++    }
++}
