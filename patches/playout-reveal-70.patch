@@ -1,0 +1,477 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 4d0fd88..ecb2b38 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@ android {
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 69
+-        versionName '0.69'
++        versionCode 70
++        versionName '0.70'
+     }
+ }
+ 
+diff --git a/app/src/main/java/com/meowdoku/helper/AdExitDetector.java b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+index b761fdc..5fd6c52 100644
+--- a/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+@@ -19,7 +19,8 @@ final class AdExitDetector {
+     static final class Scan {
+         final int width,height;
+         final List<AdExitRules.Caption> captions=new ArrayList<>();
+-        AdExitRules.Target cross,next,fastBadge,labeledNext,rapidBadge,circleSkip,quietReveal;
++        AdExitRules.Target cross,next,fastBadge,labeledNext,rapidBadge,circleSkip,quietReveal,playoutNext,playoutBlank;
++        boolean playoutCard;
+         boolean rapidWrapper,rapidReveal,rapidCountdown;
+         boolean compactEndCard,infoBadge;
+         int[] compactButton;
+@@ -142,6 +143,21 @@ final class AdExitDetector {
+             return false;
+         } finally { if(enlarged!=crop) enlarged.recycle(); if(crop!=bitmap) crop.recycle(); }
+     }
++    static Scan inspectPlayout(Bitmap bitmap) {
++        Scan scan=new Scan(bitmap.getWidth(),bitmap.getHeight());
++        if(scan.height<=scan.width)return scan;
++        int w=Math.min(720,scan.width),h=Math.round(scan.height*w/(float)scan.width);
++        Bitmap small=Bitmap.createScaledBitmap(bitmap,w,h,true);
++        try {
++            int[] rgb=new int[w*h];small.getPixels(rgb,0,w,0,0,w,h);
++            scan.playoutCard=PlayoutRevealRules.card(rgb,w,h);
++            if(scan.playoutCard){
++                scan.playoutNext=PlayoutRevealRules.arrow(rgb,w,h,scan.width,scan.height);
++                scan.playoutBlank=PlayoutRevealRules.blank(rgb,w,h,scan.width,scan.height);
++            }
++        } finally {if(small!=bitmap)small.recycle();}
++        return scan;
++    }
+     static Scan inspectFastBadge(Bitmap bitmap) {
+         Scan scan=new Scan(bitmap.getWidth(),bitmap.getHeight());
+         if(scan.height<=scan.width) return scan;
+@@ -190,6 +206,8 @@ final class AdExitDetector {
+         return scan;
+     }
+     static Scan inspect(Bitmap bitmap) {
++        Scan playout=inspectPlayout(bitmap);
++        if(playout.playoutCard)return playout; // independent current accessibility corroboration is required
+         Scan scan=inspectFastBadge(bitmap);
+         if(scan.height<=scan.width || scan.fastBadge!=null || scan.rapidBadge!=null || scan.rapidCountdown) return scan;
+         scan.homeAllowed=!CompletionDetector.dim(bitmap);
+diff --git a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+index 88cdc9b..bc60f1b 100644
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -128,6 +128,14 @@ public class AutoPlaceService extends AccessibilityService {
+         return root==null || root.getPackageName()==null?"":root.getPackageName().toString();
+     }
+     public static boolean gameVisible() { return active != null && active.inGame(); }
++    static int gameWindowId() {
++        AutoPlaceService a=active;
++        if(a==null)return -1;
++        AccessibilityNodeInfo root=a.getRootInActiveWindow();
++        if(root==null)return -1;
++        try {return StoreExitRules.GAME.equals(packageOf(root))?root.getWindowId():-1;}
++        finally {root.recycle();}
++    }
+     static android.graphics.Rect gameBounds() {
+         AutoPlaceService a=active;
+         if(a==null) return null;
+@@ -366,6 +374,13 @@ public class AutoPlaceService extends AccessibilityService {
+             android.util.Log.w("MeowdokuHelper","Ad accessibility inspection failed",e);
+             return AdExitRules.Detection.NONE;
+         } finally { root.recycle(); }
++        if(scan.playoutCard && PlayoutRevealRules.evidence(scan.captions,scan.width,scan.height)) {
++            AdExitRules.Target arrow=scan.playoutNext;
++            AdExitRules.Target blank=arrow==null&&PlayoutRevealRules.blankAllowed(scan.playoutBlank,scan.captions)?scan.playoutBlank:null;
++            DiagnosticReport.recognition("Game ad",scan,arrow,arrow!=null?
++                "Verified Playout transient skip glyph":"Playout reward card; waiting for revealed exit");
++            return new AdExitRules.Detection(true,arrow,false,false,false,blank);
++        }
+         // This playable has an unrelated diagonal-cross pattern in its
+         // merchant header. Never allow that generic visual fallback here.
+         if(PlayablePuzzleExitRules.evidence(scan.captions,scan.width,scan.height)) {
+diff --git a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+index 3c132ab..3d53867 100644
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -133,7 +133,7 @@ public class CatOverlayService extends Service {
+                     intent.getFloatExtra("adX",-1),intent.getFloatExtra("adY",-1),
+                     intent.getIntExtra("adWidth",0),intent.getIntExtra("adHeight",0),0):null;
+             AdExitRules.Target reveal=intent.hasExtra("revealX")?
+-                new AdExitRules.Target(StalledAdReveal.LABEL,intent.getFloatExtra("revealX",-1),
++                new AdExitRules.Target(intent.hasExtra("revealLabel")?intent.getStringExtra("revealLabel"):StalledAdReveal.LABEL,intent.getFloatExtra("revealX",-1),
+                     intent.getFloatExtra("revealY",-1),intent.getIntExtra("revealWidth",0),
+                     intent.getIntExtra("revealHeight",0),0):null;
+             AdExitRules.Detection detection=new AdExitRules.Detection(true,ad,
+@@ -368,13 +368,15 @@ public class CatOverlayService extends Service {
+     private long adWaitStarted;
+     private final AdBackRecovery adBack=new AdBackRecovery();
+     private final StalledAdReveal.Gate stalledReveal=new StalledAdReveal.Gate();
++    private final PlayoutRevealRules.Gate playoutGate=new PlayoutRevealRules.Gate();
++    private int playoutWindow=-1;
+     private int adProbeCount;
+     private boolean tastyPlayable;
+ 
+     private void resetAdState() {
+         adGate.reset(); homeGate.reset();
+         AutoPlaceService.cancelStoreRecovery();
+-        adBack.reset(); stalledReveal.reset(); adProbeCount=0; tastyPlayable=false;
++        adBack.reset(); stalledReveal.reset(); playoutGate.reset(); playoutWindow=-1; adProbeCount=0; tastyPlayable=false;
+         adWaitStarted=0;
+     }
+     private volatile boolean singleAdRecovery;
+@@ -412,7 +414,7 @@ public class CatOverlayService extends Service {
+         handler.postDelayed(()->{
+             if(!active.getAsBoolean()) return;
+             if(!AutoPlaceService.gameVisible()) {
+-                stalledReveal.interrupt();adBack.interrupt();
++                stalledReveal.interrupt();adBack.interrupt();playoutGate.reset();playoutWindow=-1;
+                 if(AutoPlaceService.storeRecoveryPending()) watchExpectedStore(active,recheck,stop);
+                 else recheck.run();
+                 return;
+@@ -429,12 +431,14 @@ public class CatOverlayService extends Service {
+                 }
+                 if(!ad.visible && ad.target==null) {
+                     stalledReveal.interrupt(); adBack.interrupt(); adGate.forgetPending(); homeGate.forgetPending();
+-                    if(board!=null || screen!=CompletionDetector.NONE)
++                    if(board!=null || screen!=CompletionDetector.NONE) {
++                        playoutGate.reset();playoutWindow=-1;
+                         showBubble("Advertisement cleared. Resuming...");
++                    }
+                     recheck.run();
+                     return;
+                 }
+-                if(full) {
++                if(full || PlayoutRevealRules.reveal(ad.stalledReveal) || PlayoutRevealRules.next(ad.target)) {
+                     handleAd(ad,active,recheck,stop);
+                 } else if(FastPlayableRules.fast(ad.target) || RapidNextRules.rapid(ad.target)) {
+                     // A lightweight observation never itself taps. Force a
+@@ -519,6 +523,10 @@ public class CatOverlayService extends Service {
+             Runnable recheck,Runnable stop) {
+         if(!active.getAsBoolean()) return;
+         AdExitRules.Target ad=detection.target;
++        if(PlayoutRevealRules.next(ad)||PlayoutRevealRules.reveal(detection.stalledReveal)){
++            handlePlayout(detection,active,recheck,stop,0);return;
++        }
++        if(ad!=null || !detection.visible) {playoutGate.reset();playoutWindow=-1;}
+         boolean fast=FastPlayableRules.fast(ad);
+         boolean rapid=RapidNextRules.rapid(ad);
+         // Only an already recognized Tasty playable supplies its expected
+@@ -630,6 +638,79 @@ public class CatOverlayService extends Service {
+             AutoPlaceService.tapGenericAdSkip(ad.x,ad.y,afterTap);
+         if(!sent) scheduleAdProbe(active,recheck,stop,1500,true);
+     }
++    private void watchPlayout(java.util.function.BooleanSupplier active,Runnable recheck,Runnable stop,long deadline) {
++        handler.postDelayed(()->{
++            if(!active.getAsBoolean())return;
++            if(AutoPlaceService.gameWindowId()!=playoutWindow || playoutWindow<0){
++                playoutGate.reset();playoutWindow=-1;recheck.run();return;
++            }
++            if(android.os.SystemClock.elapsedRealtime()>=deadline){
++                playoutGate.missing();
++                DiagnosticReport.event("Playout reveal window ended; rescanning for retry");
++                scheduleAdProbe(active,recheck,stop,100,true);return;
++            }
++            if(bubble!=null)bubble.setVisibility(View.INVISIBLE);
++            if(!ScreenCaptureService.requestPlayoutProbe((screen,board,ad)->{
++                if(!active.getAsBoolean())return;
++                if(AutoPlaceService.gameWindowId()!=playoutWindow){playoutGate.reset();playoutWindow=-1;recheck.run();return;}
++                if(android.os.SystemClock.elapsedRealtime()>=deadline){
++                    playoutGate.missing();
++                    scheduleAdProbe(active,recheck,stop,100,true);return;
++                }
++                if(screen==FrameRecoveryRules.FRAME_UNAVAILABLE){
++                    playoutGate.missing();watchPlayout(active,recheck,stop,deadline);return;
++                }
++                if(PlayoutRevealRules.next(ad.target)||PlayoutRevealRules.reveal(ad.stalledReveal))
++                    handlePlayout(ad,active,recheck,stop,deadline);
++                else {
++                    playoutGate.missing();
++                    scheduleAdProbe(active,recheck,stop,100,true);
++                }
++            }))watchPlayout(active,recheck,stop,deadline);
++        },80);
++    }
++    private void handlePlayout(AdExitRules.Detection d,java.util.function.BooleanSupplier active,
++            Runnable recheck,Runnable stop,long deadline){
++        if(!active.getAsBoolean())return;
++        int window=AutoPlaceService.gameWindowId();
++        if(window<0){recheck.run();return;}
++        if(playoutWindow!=window){playoutGate.reset();playoutWindow=window;}
++        long now=android.os.SystemClock.elapsedRealtime();
++        if(d.countdown){playoutGate.missing();scheduleAdProbe(active,recheck,stop,1500,true);return;}
++        if(PlayoutRevealRules.next(d.target)){
++            if(playoutGate.hasAdvanced()){scheduleAdProbe(active,recheck,stop,1500,true);return;}
++            if(playoutGate.confirmNext(d.target)){
++                if(safeRevealPoint(d.target)&&AutoPlaceService.gameWindowId()==window){
++                    if(bubble!=null)bubble.setVisibility(View.INVISIBLE);
++                    DiagnosticReport.event("Playout transient arrow confirmed at "+d.target.x+","+d.target.y+"; reveal attempts="+playoutGate.attempts());
++                    if(AutoPlaceService.tapGenericAdSkip(d.target.x,d.target.y,ok->{
++                        if(!active.getAsBoolean())return;
++                        if(ok){playoutGate.advanced();DiagnosticReport.event("Playout transient advance dispatched");}
++                        scheduleAdProbe(active,recheck,stop,ok?500:150,true);
++                    }))return;
++                }
++                playoutGate.missing();
++            }
++            watchPlayout(active,recheck,stop,deadline>0?deadline:now+PlayoutRevealRules.WINDOW_MS);return;
++        }
++        if(deadline>0&&now<deadline){
++            playoutGate.missing();watchPlayout(active,recheck,stop,deadline);return;
++        }
++        if(playoutGate.observeBlank(now,d.stalledReveal)&&safeRevealPoint(d.stalledReveal)&&
++                AutoPlaceService.gameWindowId()==window){
++            if(bubble!=null)bubble.setVisibility(View.INVISIBLE);
++            playoutGate.revealed(now);
++            DiagnosticReport.event("Playout blank reveal attempt "+playoutGate.attempts()+" at "+d.stalledReveal.x+","+d.stalledReveal.y);
++            if(AutoPlaceService.tapOnce(d.stalledReveal.x,d.stalledReveal.y,ok->{
++                if(active.getAsBoolean()){
++                    if(ok)watchPlayout(active,recheck,stop,android.os.SystemClock.elapsedRealtime()+PlayoutRevealRules.WINDOW_MS);
++                    else scheduleAdProbe(active,recheck,stop,500,true);
++                }
++            }))return;
++        }
++        showBubble(playoutGate.exhausted()?"Playout reveal limit reached. Watching for exit...":"Playout ad detected. Watching for exit...");
++        scheduleAdProbe(active,recheck,stop,playoutGate.exhausted()?1500:700,true);
++    }
+     private boolean safeRevealPoint(AdExitRules.Target t) {
+         if(cat==null || !ScreenCaptureService.uiActionsAllowed())return false;
+         android.util.DisplayMetrics dm=new android.util.DisplayMetrics();
+diff --git a/app/src/main/java/com/meowdoku/helper/PlayoutRevealRules.java b/app/src/main/java/com/meowdoku/helper/PlayoutRevealRules.java
+new file mode 100644
+index 0000000..84cf990
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/PlayoutRevealRules.java
+@@ -0,0 +1,103 @@
++package com.meowdoku.helper;
++
++import java.util.List;
++
++/** The reported Playout reward card has a transient, unlabeled top-left
++ * triangle + bar. Never click its Accept/Connect reward or a guessed icon. */
++final class PlayoutRevealRules {
++    static final String REVEAL="playout-blank-reveal", NEXT="playout-transient-next";
++    static final long WAIT_MS=20000, WINDOW_MS=3000;
++    static final int MAX_ATTEMPTS=3;
++    static boolean reveal(AdExitRules.Target t){return t!=null&&REVEAL.equals(t.label);}
++    static boolean next(AdExitRules.Target t){return t!=null&&NEXT.equals(t.label);}
++    static boolean evidence(List<AdExitRules.Caption> captions,int w,int h) {
++        boolean brand=false,reward=false,level=false,cta=false;
++        for(AdExitRules.Caption c:captions){
++            String s=AdExitRules.normalize(c.text);
++            float y=(c.top+c.bottom)*.5f/h;
++            if(s.equals("playout")&&y>.45&&y<.72)brand=true;
++            if(s.contains("connect your playout account")&&y>.50&&y<.73)reward=true;
++            if(s.equals("level complete")&&y>.065&&y<.20)level=true;
++            if((s.startsWith("accept $")||s.startsWith("connect playout"))&&y>.68&&y<.83)cta=true;
++        }
++        return w>0&&h>w&&brand&&reward&&level&&cta&&!AdExitRules.hasCountdown(captions,h);
++    }
++    private static int pixel(int[] p,int w,int h,double x,double y){
++        return p[Math.min(h-1,Math.max(0,(int)Math.round(y*h)))*w+Math.min(w-1,Math.max(0,(int)Math.round(x*w)))];
++    }
++    private static boolean darkPurple(int c){
++        int r=c>>16&255,g=c>>8&255,b=c&255;
++        return r>=8&&r<=57&&g>=5&&g<=50&&b>=30&&b<=120&&b-r>=13&&b-g>=17;
++    }
++    private static boolean purple(int c){
++        int r=c>>16&255,g=c>>8&255,b=c&255;
++        return r>=45&&r<=175&&g>=25&&g<=135&&b>=125&&b-r>=70&&b-g>=85;
++    }
++    static boolean card(int[] p,int w,int h){
++        if(w<300||h<w||p==null||p.length!=w*h)return false;
++        return darkPurple(pixel(p,w,h,.50,.060))&&darkPurple(pixel(p,w,h,.50,.205))&&
++            darkPurple(pixel(p,w,h,.05,.50))&&darkPurple(pixel(p,w,h,.50,.93))&&
++            purple(pixel(p,w,h,.12,.23))&&purple(pixel(p,w,h,.50,.48));
++    }
++    static AdExitRules.Target blank(int[] p,int w,int h,int fw,int fh){
++        if(!card(p,w,h))return null;
++        for(double x=.48;x<=.52;x+=.01)for(double y=.201;y<=.209;y+=.002)
++            if(!darkPurple(pixel(p,w,h,x,y)))return null;
++        return new AdExitRules.Target(REVEAL,fw*.50f,fh*.205f,fw,fh,0);
++    }
++    static boolean blankAllowed(AdExitRules.Target t,List<AdExitRules.Caption> captions) {
++        if(!reveal(t))return false;
++        for(AdExitRules.Caption c:captions)
++            if(t.x>=c.left-t.width*.012f&&t.x<=c.right+t.width*.012f&&
++               t.y>=c.top-t.height*.005f&&t.y<=c.bottom+t.height*.005f)return false;
++        return true;
++    }
++    private static boolean light(int c){return Math.min(c>>16&255,Math.min(c>>8&255,c&255))>=170;}
++    private static boolean ink(int[] p,int w,int h,int x,int y,int dx,int dy){
++        return light(pixel(p,w,h,(x+dx)/720.0,(y+dy)/1560.0));
++    }
++    /** Sample the actual separated right-pointing triangle + upright bar,
++     * with a dark gap and dark perimeter; search only its known top-left area. */
++    static AdExitRules.Target arrow(int[] p,int w,int h,int fw,int fh){
++        if(!card(p,w,h))return null;
++        for(int y=100;y<=114;y++)for(int x=47;x<=55;x++){
++            if(ink(p,w,h,x,y,-6,0)&&ink(p,w,h,x,y,-6,-4)&&ink(p,w,h,x,y,-6,4)&&
++               ink(p,w,h,x,y,0,0)&&!ink(p,w,h,x,y,0,-5)&&!ink(p,w,h,x,y,0,5)&&
++               !ink(p,w,h,x,y,4,0)&&!ink(p,w,h,x,y,4,-4)&&!ink(p,w,h,x,y,4,4)&&
++               ink(p,w,h,x,y,8,0)&&ink(p,w,h,x,y,8,-5)&&ink(p,w,h,x,y,8,5)&&
++               !ink(p,w,h,x,y,12,0)&&!ink(p,w,h,x,y,-11,0)&&
++               !ink(p,w,h,x,y,8,-10)&&!ink(p,w,h,x,y,8,10))
++                return new AdExitRules.Target(NEXT,fw*(x+1)/720f,fh*y/1560f,fw,fh,150);
++        }
++        return null;
++    }
++    static final class Gate {
++        private long since=-1,lastTap=-1;
++        private int attempts,observations;
++        private AdExitRules.Target pending,remembered;
++        private boolean advanced;
++        void reset(){since=-1;lastTap=-1;attempts=0;observations=0;pending=null;remembered=null;advanced=false;}
++        void missing(){pending=null;}
++        int attempts(){return attempts;}
++        boolean hasAdvanced(){return advanced;}
++        boolean exhausted(){return advanced||attempts>=MAX_ATTEMPTS;}
++        boolean observeBlank(long now,AdExitRules.Target blank){
++            pending=null;
++            if(!reveal(blank)||advanced)return false;
++            if(since<0||now<since){since=now;observations=0;}
++            observations++;
++            if(attempts>=MAX_ATTEMPTS||observations<2||now-since<WAIT_MS||
++                (lastTap>=0&&now-lastTap<WINDOW_MS))return false;
++            return true;
++        }
++        void revealed(long now){attempts++;lastTap=now;pending=null;}
++        boolean confirmNext(AdExitRules.Target t){
++            if(!next(t)||advanced)return false;
++            if(remembered!=null&&!remembered.same(t)){pending=null;remembered=t;return false;}
++            remembered=t;
++            if(pending==null||!pending.same(t)){pending=t;return false;}
++            pending=null;return true;
++        }
++        void advanced(){advanced=true;}
++    }
++}
+diff --git a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+index 8b5fa68..2c080ae 100644
+--- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
++++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+@@ -39,7 +39,7 @@ public class ScreenCaptureService extends Service {
+     private ScreenCheck transitionCallback;
+     private Runnable storeCallback;
+     private int storeWindowId=-1;
+-    private boolean lightweightAdProbe,fastBadgeProbe;
++    private boolean lightweightAdProbe,fastBadgeProbe,playoutProbe;
+     private int capturedW,capturedH;
+     private boolean captureVisible=true,mappingReady;
+     private android.graphics.Rect mappedBounds;
+@@ -122,10 +122,14 @@ public class ScreenCaptureService extends Service {
+     public static boolean requestFastBadgeProbe(ScreenCheck cb) {
+         return requestTransition(cb,true,true);
+     }
++    public static boolean requestPlayoutProbe(ScreenCheck cb) {
++        if(!requestTransition(cb,true,true))return false;
++        active.playoutProbe=true;return true;
++    }
+     private static boolean requestTransition(ScreenCheck cb,boolean light,boolean fast) {
+         ScreenCaptureService a=active;
+         if(a==null || a.finished || a.busy || !AutoPlaceService.gameVisible()) return false;
+-        a.transitionCallback=cb; a.lightweightAdProbe=light; a.fastBadgeProbe=fast;
++        a.transitionCallback=cb; a.lightweightAdProbe=light; a.fastBadgeProbe=fast; a.playoutProbe=false;
+         a.busy=true; a.awaitingFrame=true; a.resetFrameAttempts();
+         a.drainForDiagnostics();
+         a.handler.postDelayed(a::readImage,fast?85:150);
+@@ -133,7 +137,7 @@ public class ScreenCaptureService extends Service {
+     }
+     private void deliverTransition(int screen,BoardAnalyzer.Result board,AdExitDetector.Scan ad) {
+         ScreenCheck cb=transitionCallback;
+-        transitionCallback=null; lightweightAdProbe=false; fastBadgeProbe=false; awaitingFrame=false; busy=false;
++        transitionCallback=null; lightweightAdProbe=false; fastBadgeProbe=false; playoutProbe=false; awaitingFrame=false; busy=false;
+         AdExitRules.Detection detection=AutoPlaceService.adDetection(ad);
+         if(cb!=null) cb.accept(detection.lastChance?CompletionDetector.LAST_CHANCE:screen,board,detection);
+     }
+@@ -249,6 +253,13 @@ public class ScreenCaptureService extends Service {
+     private void missingFrame(String cause) {
+         attempts++;
+         mappingReady=false;
++        // In a bounded reveal window request fresh composition immediately
++        // rather than waiting the normal static-ad timeout. Never reuse pixels.
++        if(playoutProbe){
++            if(attempts>=4){report(FrameRecoveryRules.NO_FRAME+". Rapid reveal probe timed out.");return;}
++            if(!readerRefreshTried && AutoPlaceService.gameVisible())refreshReader();
++            handler.postDelayed(this::readImage,100);return;
++        }
+         FrameRecoveryRules.Action action=FrameRecoveryRules.decide(attempts,readerRefreshTried,
+             now(),lastReaderRefreshAt,captureVisible && display!=null && projection!=null && reader!=null,
+             lightweightAdProbe && !fastBadgeProbe);
+@@ -555,11 +566,11 @@ public class ScreenCaptureService extends Service {
+             }
+             if (transitionCallback != null) {
+                 image.close(); image=null; awaitingFrame=false;
+-                final boolean light=lightweightAdProbe,fast=fastBadgeProbe;
++                final boolean light=lightweightAdProbe,fast=fastBadgeProbe,playout=playoutProbe;
+                 new Thread(() -> {
+                     try {
+                         if(fast) {
+-                            AdExitDetector.Scan ad=AdExitDetector.inspectFastBadge(screenshot);
++                            AdExitDetector.Scan ad=playout?AdExitDetector.inspectPlayout(screenshot):AdExitDetector.inspectFastBadge(screenshot);
+                                 handler.post(()->deliverTransition(CompletionDetector.NONE,null,ad));
+                             return;
+                         }
+@@ -664,7 +675,7 @@ public class ScreenCaptureService extends Service {
+         status.putExtra("backEligible",detection.backEligible);
+         if(detection.stalledReveal!=null) {
+             AdExitRules.Target t=detection.stalledReveal;
+-            status.putExtra("revealX",t.x);status.putExtra("revealY",t.y);
++            status.putExtra("revealLabel",t.label);status.putExtra("revealX",t.x);status.putExtra("revealY",t.y);
+             status.putExtra("revealWidth",t.width);status.putExtra("revealHeight",t.height);
+         }
+         sendBroadcast(status);
+diff --git a/tests/PlayoutReveal70Test.java b/tests/PlayoutReveal70Test.java
+new file mode 100644
+index 0000000..e40fb51
+--- /dev/null
++++ b/tests/PlayoutReveal70Test.java
+@@ -0,0 +1,47 @@
++package com.meowdoku.helper;
++import java.util.Arrays;
++import java.util.List;
++final class PlayoutReveal70Test {
++    private static void check(boolean condition,String message){if(!condition)throw new AssertionError(message);}
++    static AdExitRules.Caption c(String s,int l,int t,int r,int b){return new AdExitRules.Caption(s,l,t,r,b,true,false);}
++    public static void main(String[] args){
++        int w=720,h=1560;
++        int[] p=new int[w*h];
++        Arrays.fill(p,0x171136);
++        for(int y=340;y<760;y++)for(int x=40;x<680;x++)p[y*w+x]=0x7254ed;
++        List<AdExitRules.Caption> labels=List.of(c("Level complete!",210,170,650,240),
++            c("Playout",195,860,345,925),c("Connect your Playout account to receive the reward",75,958,645,1050),
++            c("Accept $3.58",45,1117,675,1247));
++        check(PlayoutRevealRules.evidence(labels,w,h),"specific reward card");
++        check(!PlayoutRevealRules.evidence(labels.subList(0,3),w,h),"no reward CTA corroboration");
++        check(!PlayoutRevealRules.evidence(List.of(labels.get(0),labels.get(1),labels.get(3)),w,h),"no connection text");
++        check(PlayoutRevealRules.card(p,w,h),"purple card visual signature");
++        AdExitRules.Target blank=PlayoutRevealRules.blank(p,w,h,w,h);
++        check(blank!=null&&PlayoutRevealRules.blankAllowed(blank,labels),"blank above reward panel");
++        check(!PlayoutRevealRules.blankAllowed(blank,List.of(c("CTA",330,310,400,330))),"do not touch text/control");
++        check(PlayoutRevealRules.arrow(p,w,h,w,h)==null,"invisible arrow never actionable");
++        for(int dy=-6;dy<=6;dy++)for(int x=43;x<=52-Math.abs(dy);x++)p[(107+dy)*w+x]=0xffffff;
++        for(int y=100;y<=114;y++)for(int x=58;x<=60;x++)p[y*w+x]=0xffffff;
++        AdExitRules.Target next=PlayoutRevealRules.arrow(p,w,h,w,h);
++        check(next!=null&&Math.abs(next.x-51)<5&&Math.abs(next.y-107)<5,"revealed triangle + bar");
++        for(int y=100;y<=114;y++)for(int x=58;x<=60;x++)p[y*w+x]=0x171136;
++        check(PlayoutRevealRules.arrow(p,w,h,w,h)==null,"triangle alone not a skip");
++        PlayoutRevealRules.Gate gate=new PlayoutRevealRules.Gate();
++        check(!gate.observeBlank(100,blank)&&!gate.observeBlank(20000,blank),"wait 20s");
++        check(gate.observeBlank(20100,blank),"first safe reveal");
++        gate.revealed(20100);
++        check(!gate.confirmNext(next),"first observation never taps");
++        gate.missing();
++        check(!gate.confirmNext(next),"missing observation clears pending");
++        check(gate.confirmNext(next),"second independently visible arrow");
++        check(!gate.observeBlank(23000,blank),"wait three seconds");
++        check(gate.observeBlank(23100,blank),"second reveal");gate.revealed(23100);
++        check(gate.observeBlank(26100,blank),"third reveal");gate.revealed(26100);
++        check(!gate.observeBlank(40000,blank)&&gate.attempts()==3,"bounded retries");
++        gate.advanced();
++        check(!gate.confirmNext(next)&&gate.hasAdvanced(),"no repeat after dispatch");
++        gate.reset();
++        check(!gate.observeBlank(50000,blank)&&gate.attempts()==0,"new puzzle/ad resets");
++        System.out.println("Playout transient reveal rules passed");
++    }
++}
