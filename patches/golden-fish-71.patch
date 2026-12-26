@@ -1,0 +1,382 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index ecb2b38..b0bc625 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@ android {
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 70
+-        versionName '0.70'
++        versionCode 71
++        versionName '0.71'
+     }
+ }
+ 
+diff --git a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+index bc60f1b..aa091de 100644
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -439,7 +439,10 @@ public class AutoPlaceService extends AccessibilityService {
+         }
+         if(scan.homeAllowed && !adEvidence && !nextEvidence && !scan.adChoices) {
+             AdExitRules.Target home=HomeScreenRules.choose(scan.captions,scan.width,scan.height);
+-            if(home!=null) return new AdExitRules.Detection(false,home,false,false);
++            if(home!=null) {
++                DiagnosticReport.recognition("Home screen",scan,home,HomeScreenRules.displayName(home));
++                return new AdExitRules.Detection(false,home,false,false);
++            }
+         }
+         AdExitRules.Target target=AdExitRules.choose(scan.captions,scan.width,scan.height,scan.cross);
+         AdExitRules.Target next=SkipNextRules.choose(scan.captions,scan.width,scan.height,scan.adChoices,scan.next,
+diff --git a/app/src/main/java/com/meowdoku/helper/BoardReadyRules.java b/app/src/main/java/com/meowdoku/helper/BoardReadyRules.java
+index b7a6183..db146d9 100644
+--- a/app/src/main/java/com/meowdoku/helper/BoardReadyRules.java
++++ b/app/src/main/java/com/meowdoku/helper/BoardReadyRules.java
+@@ -34,6 +34,15 @@ final class BoardReadyRules {
+             samePositions(beforeFixed,fixed) && samePositions(beforePlan,plan) &&
+             livesUnchanged(beforeLives,lives);
+     }
++    enum PlacementMode { WAIT, FIRST_CAT, STABLE_BATCH, VERIFICATION_DISABLED_BATCH }
++    static PlacementMode placementMode(boolean verifyFirstCat,boolean fast,boolean geometryStable,
++            int[] beforePlan,int[] plan,int[] beforeLives,int[] lives) {
++        if(verifyFirstCat) return fast?PlacementMode.STABLE_BATCH:PlacementMode.FIRST_CAT;
++        // With no first-cat pause, still insist on a current, stable playable
++        // board. A shifted grid, changed solution or life strip needs a fresh scan.
++        return geometryStable && samePositions(beforePlan,plan) && livesUnchanged(beforeLives,lives)?
++            PlacementMode.VERIFICATION_DISABLED_BATCH:PlacementMode.WAIT;
++    }
+     static boolean samePositions(int[] a,int[] b) {
+         return a!=null && b!=null && Arrays.equals(a,b);
+     }
+diff --git a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+index 3d53867..8fc34f6 100644
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -538,7 +538,7 @@ public class CatOverlayService extends Service {
+         if(home) {
+             adBack.interrupt();
+             adGate.forgetPending();
+-            showBubble("Home screen detected. Confirming Level "+HomeScreenRules.level(ad)+"...");
++            showBubble("Home screen detected. Confirming "+HomeScreenRules.displayName(ad)+"...");
+         } else homeGate.forgetPending();
+         if(adGate.usedSpecial(ad)) ad=null;
+         if(ad==null) {
+@@ -618,7 +618,7 @@ public class CatOverlayService extends Service {
+             return;
+         }
+         final boolean reveal=FastPlayableRules.reveal(ad);
+-        if(home) { tastyPlayable=false; showBubble("Opening Level "+HomeScreenRules.level(ad)+"..."); }
++        if(home) { tastyPlayable=false; showBubble("Opening "+HomeScreenRules.displayName(ad)+"..."); }
+         else if(SkipNextRules.NEXT.equals(ad.label) || ExploreNextRules.NEXT.equals(ad.label) || fast || rapid) { tastyPlayable=false; showBubble("Skipping advertisement..."); }
+         else if(reveal) {
+             tastyPlayable=PlayableAdFlow.REVEAL.equals(ad.label);
+@@ -727,6 +727,7 @@ public class CatOverlayService extends Service {
+     private int verificationToken, verificationChecks;
+     private boolean preflightPending,cautiousPreflight;
+     private int[] fastBatchLives;
++    private boolean verificationDisabledBatch;
+     private int firstRow=-1,firstColumn=-1;
+     private FirstCatRecovery firstRecovery;
+     private long firstCatStarted=-1;
+@@ -751,7 +752,7 @@ public class CatOverlayService extends Service {
+         finishFirstCat(VerificationStatistics.Outcome.INTERRUPTED,"Verification stopped or replaced");
+         verifyingPlacement=false; retryBackoff=false; verificationToken++; resetAdState();
+         verificationBoard=null; recovery=null; changedBoard=null; placementSummary=null; puzzleTiming=null;
+-        preflightPending=false; cautiousPreflight=false; fastBatchLives=null; firstRow=-1; firstColumn=-1; firstRecovery=null; firstCatStarted=-1; firstCatMissing=false;
++        preflightPending=false; cautiousPreflight=false; fastBatchLives=null; verificationDisabledBatch=false; firstRow=-1; firstColumn=-1; firstRecovery=null; firstCatStarted=-1; firstCatMissing=false;
+         ScreenCaptureService.cancelFirstCatFrame();
+     }
+ 
+@@ -781,7 +782,7 @@ public class CatOverlayService extends Service {
+         phase=5; scanInProgress=true; autoArmed=false; navigationTaps=0;
+         // Do not tap from the first recognition. Confirm against a new frame
+         // using the full locator, not the previous grid geometry.
+-        preflightPending=true; cautiousPreflight=false; fastBatchLives=null; firstRow=-1; firstColumn=-1; firstRecovery=null;
++        preflightPending=true; cautiousPreflight=false; fastBatchLives=null; verificationDisabledBatch=false; firstRow=-1; firstColumn=-1; firstRecovery=null;
+         scheduleVerification(verificationToken,BoardReadyRules.INITIAL_SETTLE_MS);
+     }
+ 
+@@ -905,14 +906,24 @@ public class CatOverlayService extends Service {
+                 boolean fast=BoardReadyRules.fastBatch(cautiousPreflight,geometryStable,
+                     previous.appearance,board.appearance,previous.fixedColumns,board.fixedColumns,
+                     previous.solution,board.solution,previous.lives,board.lives);
++                BoardReadyRules.PlacementMode mode=BoardReadyRules.placementMode(
++                    FirstCatSettings.enabled(this),fast,geometryStable,previous.solution,board.solution,previous.lives,board.lives);
++                if(mode==BoardReadyRules.PlacementMode.WAIT) {
++                    cautiousPreflight=true;verificationBoard=board;
++                    DiagnosticReport.event("First-cat verification off: waiting for stable grid, plan and life counter");
++                    scheduleVerification(token,BoardReadyRules.RETRY_SETTLE_MS);return;
++                }
+                 preflightPending=false;
+                 verificationBoard=board;
+                 recovery=new PlacementRecovery(board.size,board.regions,board.solution,board.fixedColumns);
+                 firstRow=HelpRecoveryRules.firstMissing(board.solution);
+                 if(firstRow<0) {verifiedComplete();return;}
+-                if(fast) {
++                if(mode!=BoardReadyRules.PlacementMode.FIRST_CAT) {
+                     fastBatchLives=board.lives.clone();
+-                    DiagnosticReport.event("Stable preflight: placing all missing cats without first-cat pause");
++                    verificationDisabledBatch=mode==BoardReadyRules.PlacementMode.VERIFICATION_DISABLED_BATCH;
++                    DiagnosticReport.event(verificationDisabledBatch?
++                        "First-cat verification off: placing all missing cats after stable preflight":
++                        "Stable preflight: placing all missing cats without first-cat pause");
+                     firstRow=-1;
+                     placeBatch(board,board.solution,token);
+                     return;
+@@ -1002,7 +1013,7 @@ public class CatOverlayService extends Service {
+             finishFirstCat(VerificationStatistics.Outcome.ACCEPTED,"Verified completion");
+         }
+         if(puzzleTiming!=null) {
+-            statistics.puzzle(puzzleTiming.elapsed(now),fastBatchLives!=null);
++            statistics.puzzle(puzzleTiming.elapsed(now),fastBatchLives!=null && !verificationDisabledBatch,verificationDisabledBatch);
+             DiagnosticReport.puzzleTiming(puzzleTiming.completed(now));
+         }
+         invalidateVerification();
+@@ -1398,6 +1409,14 @@ public class CatOverlayService extends Service {
+         persistent.setText("Persistent solving (until stopped)");
+         persistent.setChecked(getSharedPreferences("detective",0).getBoolean("persistent",false));
+         menu.addView(persistent);
++        android.widget.Switch firstCatVerification=new android.widget.Switch(this);
++        firstCatVerification.setText("First-cat verification");
++        firstCatVerification.setChecked(FirstCatSettings.enabled(this));
++        menu.addView(firstCatVerification);
++        firstCatVerification.setOnCheckedChangeListener((button,enabled)->{
++            FirstCatSettings.setEnabled(this,enabled);
++            DiagnosticReport.event("First-cat verification setting "+(enabled?"ON":"OFF")+" (next placement preflight)");
++        });
+         persistent.setOnCheckedChangeListener((button,enabled)->{
+             getSharedPreferences("detective",0).edit().putBoolean("persistent",enabled).apply();
+             if(enabled) advance.setChecked(true);
+diff --git a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+index 4975cd9..f6550d4 100644
+--- a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
++++ b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+@@ -177,7 +177,8 @@ final class DiagnosticReport {
+         body.append(captureState).append('\n').append(accessState).append('\n').append(source).append('\n');
+         body.append("Last recognition age: ").append(lastRecognitionAt<0?"none":(now-lastRecognitionAt)+" ms").append("\n");
+         body.append("Last board plan age: ").append(lastPlanAt<0?"none":(now-lastPlanAt)+" ms").append("\n");
+-        body.append("\n").append(VerificationStatistics.get(app).report()).append("\n");
++        body.append("\nFirst-cat verification setting: ").append(FirstCatSettings.enabled(app)?"ON":"OFF").append('\n');
++        body.append(VerificationStatistics.get(app).report()).append("\n");
+         body.append(boardPlan).append("\n").append(recognition).append("\nLast 10 completed puzzle timings:\n").append(timings.report()).append("\nRecent decisions:\n");
+         for(String e:events)body.append(e).append('\n');
+         if(owner!=null)owner.queued();
+diff --git a/app/src/main/java/com/meowdoku/helper/FirstCatSettings.java b/app/src/main/java/com/meowdoku/helper/FirstCatSettings.java
+new file mode 100644
+index 0000000..d51f03b
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/FirstCatSettings.java
+@@ -0,0 +1,14 @@
++package com.meowdoku.helper;
++
++import android.content.Context;
++
++/** Persistent preference, independent of resetting the performance counters. */
++final class FirstCatSettings {
++    private static final String PREFS="detective", KEY="first_cat_verification";
++    static boolean enabled(Context context) {
++        return context.getSharedPreferences(PREFS,Context.MODE_PRIVATE).getBoolean(KEY,false);
++    }
++    static void setEnabled(Context context,boolean enabled) {
++        context.getSharedPreferences(PREFS,Context.MODE_PRIVATE).edit().putBoolean(KEY,enabled).apply();
++    }
++}
+diff --git a/app/src/main/java/com/meowdoku/helper/HomeScreenRules.java b/app/src/main/java/com/meowdoku/helper/HomeScreenRules.java
+index c6f5801..40064dc 100644
+--- a/app/src/main/java/com/meowdoku/helper/HomeScreenRules.java
++++ b/app/src/main/java/com/meowdoku/helper/HomeScreenRules.java
+@@ -9,8 +9,13 @@ final class HomeScreenRules {
+     private static final Pattern LEVEL=Pattern.compile("^level\\s+(\\d{1,7})$");
+     private static final Pattern NUMBER=Pattern.compile("^\\d{1,7}$");
+     private static final String PREFIX="home-level:";
++    private static final String GOLDEN_FISH="golden-fish";
+     static boolean isHome(AdExitRules.Target t) { return t!=null && t.label.startsWith(PREFIX); }
+     static String level(AdExitRules.Target t) { return t.label.substring(PREFIX.length()); }
++    static String displayName(AdExitRules.Target t) {
++        String id=level(t);
++        return GOLDEN_FISH.equals(id)?"Golden Fish":"Level "+id;
++    }
+     private static float x(AdExitRules.Caption c) { return (c.left+c.right)*.5f; }
+     private static float y(AdExitRules.Caption c) { return (c.top+c.bottom)*.5f; }
+     private static boolean sane(AdExitRules.Caption c,int w,int h) {
+@@ -27,7 +32,7 @@ final class HomeScreenRules {
+             if(!sane(c,w,h) || y(c)<h*.54 || y(c)>h*.85) continue;
+             String label=AdExitRules.normalize(c.text);
+             Matcher m=LEVEL.matcher(label);
+-            String n=m.matches()?m.group(1):null;
++            String n=m.matches()?m.group(1):label.equals("golden fish")?GOLDEN_FISH:null;
+             float lx=x(c),ly=y(c);
+             if(n==null && label.equals("level")) {
+                 for(AdExitRules.Caption other:captions) {
+@@ -37,6 +42,13 @@ final class HomeScreenRules {
+                     }
+                 }
+             }
++            if(n==null && label.equals("golden")) {
++                for(AdExitRules.Caption other:captions) {
++                    if(sane(other,w,h) && AdExitRules.normalize(other.text).equals("fish") && adjacent(c,other,w,h)) {
++                        n=GOLDEN_FISH; lx=(c.left+other.right)*.5f; ly=(y(c)+y(other))*.5f; break;
++                    }
++                }
++            }
+             if(n==null || lx<w*.27 || lx>w*.73) continue;
+             for(AdExitRules.Caption daily:captions) {
+                 if(!sane(daily,w,h)) continue;
+diff --git a/app/src/main/java/com/meowdoku/helper/VerificationStatistics.java b/app/src/main/java/com/meowdoku/helper/VerificationStatistics.java
+index 19121f2..9fcc0b1 100644
+--- a/app/src/main/java/com/meowdoku/helper/VerificationStatistics.java
++++ b/app/src/main/java/com/meowdoku/helper/VerificationStatistics.java
+@@ -26,10 +26,12 @@ final class VerificationStatistics {
+     synchronized void retry() {count("retries");}
+     synchronized void uncertain() {count("inconclusive_observations");}
+     synchronized void missingEpisode(){count("missing_episodes");}
+-    synchronized void puzzle(long ms,boolean fast) {
++    synchronized void puzzle(long ms,boolean fast) {puzzle(ms,fast,false);}
++    synchronized void puzzle(long ms,boolean fast,boolean verificationDisabled) {
+         SharedPreferences.Editor e=prefs.edit();
+         increment(e,"puzzles",1);increment(e,"puzzle_ms",ms);
+-        if(fast)increment(e,"fast_completed",1);
++        if(verificationDisabled)increment(e,"verification_disabled_completed",1);
++        else if(fast)increment(e,"fast_completed",1);
+         e.apply();
+     }
+     synchronized void finish(Outcome outcome,long ms,boolean retried,String details) {
+@@ -61,7 +63,8 @@ final class VerificationStatistics {
+         StringBuilder b=new StringBuilder("Persistent first-cat / puzzle statistics (since last reset or v0.69 install)\n");
+         if(n("reset_at")>0)b.append("Reset at: ").append(new Date(n("reset_at"))).append('\n');
+         b.append("Verified puzzles completed: ").append(puzzles)
+-         .append(" (stable-preflight fast batch: ").append(n("fast_completed")).append(")\n")
++         .append(" (stable-preflight fast batch: ").append(n("fast_completed"))
++         .append("; first-cat verification off: ").append(n("verification_disabled_completed")).append(")\n")
+          .append("Average puzzle completion: ").append(average(n("puzzle_ms"),puzzles)).append('\n')
+          .append("First-cat verifications started: ").append(started).append('\n')
+          .append("Accepted: ").append(accepted).append(" (without retry: ").append(Math.max(0,accepted-retried))
+diff --git a/tests/GoldenFish71Test.java b/tests/GoldenFish71Test.java
+new file mode 100644
+index 0000000..fffd991
+--- /dev/null
++++ b/tests/GoldenFish71Test.java
+@@ -0,0 +1,56 @@
++package com.meowdoku.helper;
++
++import java.util.Arrays;
++import java.util.List;
++
++public final class GoldenFish71Test {
++    static void check(boolean ok,String why){if(!ok)throw new AssertionError(why);}
++    static AdExitRules.Caption c(String text,int l,int t,int r,int b) {
++        return new AdExitRules.Caption(text,l,t,r,b,false,false);
++    }
++    public static void main(String[] args) {
++        int w=1440,h=3120;
++        // Actual OCR coordinates in Greg's v0.70 Golden Fish diagnostic.
++        var golden=c("Golden Fish",419,2360,1025,2442);
++        var daily=c("Daily Challenge",392,2665,1048,2744);
++        var captions=List.of(c("MEOW",375,536,1062,756),c("DOKU",371,721,1056,1001),
++            golden,daily,c("09:23:18",72,1648,329,1688),c("00:16",675,2824,828,2863),
++            c("TOP 1%",1073,2573,1279,2612));
++        var home=HomeScreenRules.choose(captions,w,h);
++        check(HomeScreenRules.isHome(home),"Golden Fish is a main progression target");
++        check(HomeScreenRules.displayName(home).equals("Golden Fish"),"Not labeled as numbered level");
++        check(Math.abs(home.x-722)<2 && Math.abs(home.y-2401)<2,"Targets Golden Fish button, not daily challenge");
++        check(!AdExitRules.hasEvidence(captions,w,h),"Actual title OCR does not contain ad evidence");
++        var split=HomeScreenRules.choose(List.of(c("GOLDEN",419,2360,725,2442),
++            c(" FISH ",751,2360,1025,2442),c("Daily",392,2665,624,2744),
++            c("Challenge",660,2665,1048,2744)),w,h);
++        check(home.same(split),"Split OCR supported");
++        check(HomeScreenRules.choose(List.of(golden),w,h)==null,"Golden Fish alone is not a menu");
++        check(HomeScreenRules.choose(List.of(daily),w,h)==null,"Daily challenge never chosen");
++        check(HomeScreenRules.choose(List.of(golden,c("Daily Challenge",392,1240,1048,1320)),w,h)==null,"Reject unrelated Daily text");
++        check(HomeScreenRules.choose(List.of(c("Golden Fish reward",419,2360,1025,2442),daily),w,h)==null,"Reject unrelated reward label");
++        check(HomeScreenRules.choose(List.of(c("Golden Fish",419,800,1025,880),daily),w,h)==null,"Reject in-board header");
++        var numbered=HomeScreenRules.choose(List.of(c("Level 700",419,2360,1025,2442),daily),w,h);
++        check(HomeScreenRules.displayName(numbered).equals("Level 700"),"Numbered levels unchanged");
++        var gate=new AdExitRules.Gate();
++        check(gate.observe(home)==AdExitRules.Gate.WAIT && gate.observe(split)==AdExitRules.Gate.TAP,"Requires two matching fresh frames");
++        gate.reset();
++        check(gate.observe(home)==AdExitRules.Gate.WAIT && gate.observe(numbered)==AdExitRules.Gate.WAIT && gate.observe(numbered)==AdExitRules.Gate.TAP,"Changing level resets candidate");
++
++        int[] plan={2,6,4,0,3,1,7,5}, other=plan.clone(), lives=new int[60], lost=lives.clone();
++        other[0]=1;Arrays.fill(lost,0xFFFFFF);
++        var stable=BoardReadyRules.PlacementMode.STABLE_BATCH;
++        var first=BoardReadyRules.PlacementMode.FIRST_CAT;
++        var off=BoardReadyRules.PlacementMode.VERIFICATION_DISABLED_BATCH;
++        var wait=BoardReadyRules.PlacementMode.WAIT;
++        check(BoardReadyRules.placementMode(true,true,true,plan,plan,lives,lives)==stable,"ON preserves v0.70 stable fast batch");
++        check(BoardReadyRules.placementMode(true,false,true,plan,plan,lives,lives)==first,"ON preserves first-cat recovery for cautious scans");
++        check(BoardReadyRules.placementMode(false,true,true,plan,plan,lives,lives)==off,"OFF selects full batch");
++        check(BoardReadyRules.placementMode(false,false,true,plan,plan,lives,lives)==off,"OFF bypasses cautious first-cat pause");
++        check(BoardReadyRules.placementMode(false,false,false,plan,plan,lives,lives)==wait,"OFF does not trust a shifted board");
++        check(BoardReadyRules.placementMode(false,false,true,plan,other,lives,lives)==wait,"OFF waits for stable solution");
++        check(BoardReadyRules.placementMode(false,false,true,plan,plan,lives,lost)==wait,"OFF waits for stable life strip");
++        check(BoardReadyRules.placementMode(false,false,true,plan,plan,null,null)==wait,"OFF waits for available life strip");
++        System.out.println("GoldenFish71Test passed.");
++    }
++}
+diff --git a/tests/metrics/VerificationStatisticsTest.java b/tests/metrics/VerificationStatisticsTest.java
+index 09332db..525e93e 100644
+--- a/tests/metrics/VerificationStatisticsTest.java
++++ b/tests/metrics/VerificationStatisticsTest.java
+@@ -8,10 +8,12 @@ public final class VerificationStatisticsTest {
+     static void check(boolean result,String reason){if(!result)throw new AssertionError(reason);}
+     static final class MemoryPrefs implements SharedPreferences {
+         final Map<String,Object> v=new HashMap<>();
++        public boolean getBoolean(String k,boolean f){return (Boolean)v.getOrDefault(k,f);}
+         public long getLong(String k,long f){return (Long)v.getOrDefault(k,f);}
+         public String getString(String k,String f){return (String)v.getOrDefault(k,f);}
+         public Editor edit(){return new Editor() {
+             final Map<String,Object> changes=new HashMap<>();boolean clear;
++            public Editor putBoolean(String k,boolean x){changes.put(k,x);return this;}
+             public Editor putLong(String k,long x){changes.put(k,x);return this;}
+             public Editor putString(String k,String x){changes.put(k,x);return this;}
+             public Editor clear(){clear=true;return this;}
+@@ -19,8 +21,15 @@ public final class VerificationStatisticsTest {
+         };}
+     }
+     public static void main(String[] args) throws Exception {
+-        MemoryPrefs prefs=new MemoryPrefs();
+-        Context context=new Context(){public SharedPreferences getSharedPreferences(String n,int m){return prefs;}};
++        Map<String,MemoryPrefs> preferences=new HashMap<>();
++        Context context=new Context(){public SharedPreferences getSharedPreferences(String n,int m){
++            return preferences.computeIfAbsent(n,key->new MemoryPrefs());
++        }};
++        check(!FirstCatSettings.enabled(context),"Default verification off");
++        FirstCatSettings.setEnabled(context,true);
++        check(FirstCatSettings.enabled(context),"Toggle on persists");
++        FirstCatSettings.setEnabled(context,false);
++        check(!FirstCatSettings.enabled(context),"Toggle off persists");
+         VerificationStatistics s=VerificationStatistics.get(context);
+         s.start();s.finish(VerificationStatistics.Outcome.ACCEPTED,2000,false,"clean");
+         s.start();s.uncertain();s.retry();s.missingEpisode();s.finish(VerificationStatistics.Outcome.ACCEPTED,4000,true,"retried");
+@@ -41,7 +50,13 @@ public final class VerificationStatisticsTest {
+         check(report.contains("Average verification time (all finished outcomes): 2.20 s"),"duration calculation");
+         check(report.contains("Average puzzle completion: 10.00 s"),"puzzle duration");
+         check(report.contains("wrong row") && report.contains("no frame"),"persistent exceptional details");
++        s.puzzle(6000,false,true);
++        report=s.report();
++        check(report.contains("Verified puzzles completed: 3 (stable-preflight fast batch: 1; first-cat verification off: 1)"),"Disabled-mode completions tracked separately");
++        check(report.contains("First-cat verifications started: 6"),"No first-cat episode added for disabled-mode puzzle");
++        FirstCatSettings.setEnabled(context,true);
+         s.reset();
++        check(FirstCatSettings.enabled(context),"Statistics reset does not reset verification preference");
+         report=s.report();
+         check(report.contains("First-cat verifications started: 0") && report.contains("Average verification time (all finished outcomes): n/a") && !report.contains("wrong row"),"reset");
+         System.out.println("VerificationStatisticsTest passed");
+diff --git a/tests/metrics/android/content/SharedPreferences.java b/tests/metrics/android/content/SharedPreferences.java
+index 56c6810..89359ca 100644
+--- a/tests/metrics/android/content/SharedPreferences.java
++++ b/tests/metrics/android/content/SharedPreferences.java
+@@ -1,10 +1,12 @@
+ package android.content;
+ // Host-side substitute for the narrow API used by the persistent metrics.
+ public interface SharedPreferences {
++    boolean getBoolean(String key,boolean fallback);
+     long getLong(String key,long fallback);
+     String getString(String key,String fallback);
+     Editor edit();
+     interface Editor {
++        Editor putBoolean(String key,boolean value);
+         Editor putLong(String key,long value);
+         Editor putString(String key,String value);
+         Editor clear();

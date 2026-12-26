@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper 0.70
+name: Build Meowdoku Helper 0.71
 
 on:
   workflow_dispatch:
@@ -2974,6 +2974,19 @@ jobs:
           for test in tests/*Test.java; do
             java -cp /tmp/meow-v70-tests com.meowdoku.helper."$(basename "$test" .java)"
           done
+
+      - name: Golden Fish and optional first-cat verification (0.71)
+        run: |
+          set -euo pipefail
+          patch --batch --forward --fuzz=0 -p1 < patches/golden-fish-71.patch
+          mkdir -p /tmp/meow-v71-tests /tmp/meow-v71-metrics
+          root=app/src/main/java/com/meowdoku/helper
+          javac -d /tmp/meow-v71-tests "$root"/{AdExitRules,AdBackRecovery,PlacementRecovery,PlayableAdFlow,StoreExitRules,HomeScreenRules,SkipNextRules,FastPlayableRules,CaptureFrameRules,CompactAdRules,RapidNextRules,StallWatchdog,CircleSkipRules,ReportNoticeRules,HelpRecoveryRules,FooterCloseRules,PlayablePuzzleExitRules,BoardReadyRules,FirstCatRecovery,FrameRecoveryRules,ExploreNextRules,InMobiRules,KnownPlanRules,AccessibleSkipRules,PuzzleTiming,InfoBadgeRules,StalledAdReveal,PlayoutRevealRules}.java tests/*.java
+          for test in tests/*Test.java; do
+            java -cp /tmp/meow-v71-tests com.meowdoku.helper."$(basename "$test" .java)"
+          done
+          javac -d /tmp/meow-v71-metrics tests/metrics/android/content/*.java "$root"/{VerificationStatistics,FirstCatSettings}.java tests/metrics/VerificationStatisticsTest.java
+          java -cp /tmp/meow-v71-metrics com.meowdoku.helper.VerificationStatisticsTest
 
       - name: Build APK
         run: |
