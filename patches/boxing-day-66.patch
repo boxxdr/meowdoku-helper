@@ -1,0 +1,674 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 16de1a3..0a4a3b2 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@ android {
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 65
+-        versionName '0.65'
++        versionCode 66
++        versionName '0.66'
+     }
+ }
+ 
+diff --git a/app/src/main/java/com/meowdoku/helper/AdExitDetector.java b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+index 6f6acd0..3baf75a 100644
+--- a/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+@@ -198,7 +198,7 @@ final class AdExitDetector {
+             recognizer=TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
+             read(recognizer,bitmap,scan);
+             if(scan.homeAllowed && scan.labeledNext==null && !scan.rapidWrapper &&
+-                !ExploreNextRules.evidence(scan.captions,scan.width,scan.height) && !AdExitRules.hasEvidence(scan.captions,scan.width,scan.height) &&
++                !ExploreNextRules.evidence(scan.captions,scan.width,scan.height) && !InMobiRules.evidence(scan.captions,scan.width,scan.height) && !AdExitRules.hasEvidence(scan.captions,scan.width,scan.height) &&
+                 HomeScreenRules.choose(scan.captions,scan.width,scan.height)!=null) return scan;
+             if(AdExitRules.choose(scan.captions,scan.width,scan.height,null)==null) {
+                 // Small corner text is easier to recognize in the cropped header.
+@@ -255,25 +255,28 @@ final class AdExitDetector {
+         AdExitRules.Target candidate=null;
+         try {
+             int[] rgb=new int[w*h];small.getPixels(rgb,0,w,0,0,w,h);
+-            if(!RapidNextRules.wrapper(rgb,w,h)||!SkipNextRules.videoHeader(rgb,w,h))return null;
+-            candidate=CircleSkipRules.find(rgb,w,h,bitmap.getWidth(),bitmap.getHeight(),true,true);
+-            if(candidate==null)candidate=highResolutionCircle(bitmap,w);
++            if(!RapidNextRules.wrapper(rgb,w,h))return null;
++            boolean letterbox=SkipNextRules.videoHeader(rgb,w,h);
++            candidate=CircleSkipRules.find(rgb,w,h,bitmap.getWidth(),bitmap.getHeight(),true,letterbox);
++            if(candidate==null)candidate=CircleSkipRules.findLightCard(rgb,w,h,bitmap.getWidth(),bitmap.getHeight(),true);
++            if(candidate==null)candidate=highResolutionCircle(bitmap,w,letterbox);
+         } finally {if(small!=bitmap)small.recycle();}
+         if(candidate==null)return null;
+         Scan scan=inspect(bitmap);
+         // Even if OCR found another candidate before the visual pass, keep
+         // the corroborated circle available to the guarded chooser.
+-        scan.circleSkip=candidate;scan.rapidWrapper=true;scan.videoHeader=true;
++        scan.circleSkip=candidate;scan.rapidWrapper=true;
+         return scan;
+     }
+-    private static AdExitRules.Target highResolutionCircle(Bitmap bitmap,int w) {
++    private static AdExitRules.Target highResolutionCircle(Bitmap bitmap,int w,boolean letterbox) {
+         if(bitmap.getWidth()<=w)return null;
+         int hiW=Math.min(720,bitmap.getWidth()),hiH=Math.round(bitmap.getHeight()*hiW/(float)bitmap.getWidth());
+         Bitmap hi=Bitmap.createScaledBitmap(bitmap,hiW,hiH,true);
+         try {
+             int[] hiPixels=new int[hiW*hiH];
+             hi.getPixels(hiPixels,0,hiW,0,0,hiW,hiH);
+-            return CircleSkipRules.find(hiPixels,hiW,hiH,bitmap.getWidth(),bitmap.getHeight(),true,true);
++            AdExitRules.Target target=CircleSkipRules.find(hiPixels,hiW,hiH,bitmap.getWidth(),bitmap.getHeight(),true,letterbox);
++            return target!=null?target:CircleSkipRules.findLightCard(hiPixels,hiW,hiH,bitmap.getWidth(),bitmap.getHeight(),true);
+         } finally { if(hi!=bitmap)hi.recycle(); }
+     }
+     private static void inspectVisual(Bitmap bitmap,Scan scan) {
+@@ -291,8 +294,10 @@ final class AdExitDetector {
+             scan.videoCTA=scan.videoHeader && SkipNextRules.videoCTA(pixels,w,h);
+             scan.rapidWrapper=RapidNextRules.wrapper(pixels,w,h);
+             scan.circleSkip=CircleSkipRules.find(pixels,w,h,scan.width,scan.height,scan.rapidWrapper,scan.videoHeader);
+-            if(scan.circleSkip==null && scan.rapidWrapper && scan.videoHeader)
+-                scan.circleSkip=highResolutionCircle(bitmap,w);
++            if(scan.circleSkip==null)
++                scan.circleSkip=CircleSkipRules.findLightCard(pixels,w,h,scan.width,scan.height,scan.rapidWrapper);
++            if(scan.circleSkip==null && scan.rapidWrapper)
++                scan.circleSkip=highResolutionCircle(bitmap,w,scan.videoHeader);
+             scan.rapidReveal=RapidNextRules.playableReveal(pixels,w,h,scan.rapidWrapper);
+             int[] b=CompactAdRules.endCardButton(pixels,w,h);
+             if(b!=null) {
+diff --git a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+index 9e97b60..f8dcb5f 100644
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -386,6 +386,12 @@ public class AutoPlaceService extends AccessibilityService {
+             return new AdExitRules.Detection(true,explore,
+                 AdExitRules.hasCountdown(scan.captions,scan.height),false);
+         }
++        if(InMobiRules.evidence(scan.captions,scan.width,scan.height)) {
++            AdExitRules.Target close=InMobiRules.choose(scan.captions,scan.width,scan.height,scan.cross);
++            DiagnosticReport.recognition("Game ad",scan,close,close!=null?
++                "Verified InMobi Ask AI close":"InMobi Ask AI; waiting for verified close");
++            return new AdExitRules.Detection(true,close,AdExitRules.hasCountdown(scan.captions,scan.height),false);
++        }
+         boolean compactEvidence=CompactAdRules.endCardEvidence(scan.captions,scan.width,scan.height,scan.cross,scan.compactEndCard);
+         AdExitRules.Target cornerCross=AdExitRules.cornerAdCross(scan.captions,scan.width,scan.height,scan.cross);
+         AdExitRules.Target footerClose=FooterCloseRules.choose(scan.captions,scan.width,scan.height,
+@@ -492,16 +498,17 @@ public class AutoPlaceService extends AccessibilityService {
+             return StoreExitRules.GAME.equals(packageOf(node));
+         } finally { node.recycle(); }
+     }
+-    public static boolean start(float[] xs,float[] ys,java.util.function.IntConsumer placed,Runnable callback) {
++    public static boolean start(float[] xs,float[] ys,boolean firstCat,java.util.function.IntConsumer placed,Runnable callback) {
+         AutoPlaceService a=active;
+         if(a==null || a.running || !a.inGame() || !ScreenCaptureService.uiActionsAllowed() || xs.length==0 || xs.length!=ys.length) return false;
+         a.running=true; a.done=callback; a.placed=placed; int token=++a.generation;
+-        a.h.postDelayed(()->a.next(xs,ys,0,token),250);
++        a.h.postDelayed(()->a.next(xs,ys,0,token,firstCat),250);
+         return true;
+     }
+-    private void next(float[] xs,float[] ys,int i,int token) {
++    private void next(float[] xs,float[] ys,int i,int token,boolean firstCat) {
+         if(token!=generation || !running) return;
+         if(i>=xs.length || !inGame() || !ScreenCaptureService.uiActionsAllowed()) { stopRun(); return; }
++        if(firstCat && i==0)ScreenCaptureService.reserveFirstCatFrame();
+         Path p=new Path(); p.moveTo(xs[i],ys[i]);
+         GestureDescription g=new GestureDescription.Builder()
+             .addStroke(new GestureDescription.StrokeDescription(p,0,45))
+@@ -511,7 +518,7 @@ public class AutoPlaceService extends AccessibilityService {
+                 if(token!=generation || !running) return;
+                 if(placed!=null) placed.accept(i+1);
+                 if(i+1==xs.length) stopRun();
+-                else h.postDelayed(()->next(xs,ys,i+1,token),speedDelay(350));
++                else h.postDelayed(()->next(xs,ys,i+1,token,false),speedDelay(350));
+             }
+             @Override public void onCancelled(GestureDescription d) { if(token==generation) stopRun(); }
+         },h);
+diff --git a/app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java b/app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java
+index 3040d82..15ece0a 100644
+--- a/app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java
++++ b/app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java
+@@ -66,7 +66,7 @@ public class BoardAnalyzer {
+             Result candidate = testPosition(bitmap, previous.size,
+                 previous.leftFraction * bitmap.getWidth(),
+                 previous.topFraction * bitmap.getHeight(),
+-                previous.sideFraction * bitmap.getWidth());
++                previous.sideFraction * bitmap.getWidth(),previous);
+             if (candidate != null && java.util.Arrays.equals(candidate.regions, previous.regions))
+                 return describe(bitmap, candidate);
+         }
+@@ -264,6 +264,10 @@ public class BoardAnalyzer {
+     }
+     private static Result testPosition(Bitmap bitmap, int n,
+                                         double left, double top, double side) {
++        return testPosition(bitmap,n,left,top,side,null);
++    }
++    private static Result testPosition(Bitmap bitmap, int n,
++                                        double left, double top, double side,Result previous) {
+         if (left < 0 || top < 0 || left + side > bitmap.getWidth() ||
+             top + side > bitmap.getHeight()) return null;
+ 
+@@ -333,7 +337,10 @@ public class BoardAnalyzer {
+         }
+ 
+         long mathStart = System.nanoTime();
+-        int[] solution = solve(n, regions, fixed);
++        int[] canonical=PlacementRecovery.canonicalRegions(regions,n);
++        int[] solution = previous==null?null:KnownPlanRules.suggestions(
++            previous.regions,canonical,previous.solution,previous.fixedColumns,fixed,n);
++        if(solution==null)solution=solve(n,regions,fixed);
+         solveNanos.get()[0] += System.nanoTime() - mathStart;
+         if (solution == null) return null;
+ 
+@@ -341,7 +348,7 @@ public class BoardAnalyzer {
+         result.size = n;
+         result.mathNanos = solveNanos.get()[0];
+         result.solution = solution;
+-        result.regions = PlacementRecovery.canonicalRegions(regions, n);
++        result.regions = canonical;
+         result.fixedColumns = new int[n];
+         java.util.Arrays.fill(result.fixedColumns, -1);
+         for (int row = 0; row < n; row++) {
+diff --git a/app/src/main/java/com/meowdoku/helper/BoardReadyRules.java b/app/src/main/java/com/meowdoku/helper/BoardReadyRules.java
+index 9278354..c4bf931 100644
+--- a/app/src/main/java/com/meowdoku/helper/BoardReadyRules.java
++++ b/app/src/main/java/com/meowdoku/helper/BoardReadyRules.java
+@@ -5,7 +5,7 @@ import java.util.Arrays;
+ /** Fresh-frame stability, independent of Android and the mathematical solver. */
+ final class BoardReadyRules {
+     static final int TRAY_SAMPLES=60;
+-    static final long INITIAL_SETTLE_MS=650, RETRY_SETTLE_MS=500;
++    static final long INITIAL_SETTLE_MS=650, RETRY_SETTLE_MS=500, FIRST_CAT_SETTLE_MS=250;
+     private static double change(int[] a,int[] b,int start,int end) {
+         if(a==null || b==null || a.length!=b.length || end>a.length || end<=start)
+             return Double.POSITIVE_INFINITY;
+diff --git a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+index 19ba544..b85fdc9 100644
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -608,6 +608,7 @@ public class CatOverlayService extends Service {
+     private boolean preflightPending;
+     private int firstRow=-1,firstColumn=-1;
+     private FirstCatRecovery firstRecovery;
++    private long firstCatStarted=-1;
+     private int[] completedRegions;
+     private BoardAnalyzer.Result verificationBoard, changedBoard;
+     private PlacementRecovery recovery;
+@@ -616,7 +617,8 @@ public class CatOverlayService extends Service {
+     private void invalidateVerification() {
+         verifyingPlacement=false; retryBackoff=false; verificationToken++; resetAdState();
+         verificationBoard=null; recovery=null; changedBoard=null; placementSummary=null;
+-        preflightPending=false; firstRow=-1; firstColumn=-1; firstRecovery=null;
++        preflightPending=false; firstRow=-1; firstColumn=-1; firstRecovery=null; firstCatStarted=-1;
++        ScreenCaptureService.cancelFirstCatFrame();
+     }
+ 
+     private void stopVerification(String reason) {
+@@ -672,7 +674,7 @@ public class CatOverlayService extends Service {
+             else stopVerification("Game not in foreground");
+             return;
+         }
+-        if(!ScreenCaptureService.requestVerification(preflightPending?null:verificationBoard,(screen,board,ad)->{
++        if(!ScreenCaptureService.requestVerification(preflightPending?null:verificationBoard,firstRecovery!=null,(screen,board,ad)->{
+             if(!verifyingPlacement || token!=verificationToken) return;
+             if(screen==FrameRecoveryRules.FRAME_UNAVAILABLE) {
+                 forgetFrameEvidence();
+@@ -769,7 +771,8 @@ public class CatOverlayService extends Service {
+                     int[] first=new int[board.size];java.util.Arrays.fill(first,-1);first[firstRow]=firstColumn;
+                     placeBatch(board,first,token);return;
+                 }
+-                DiagnosticReport.event("First cat confirmed");
++                DiagnosticReport.event("First cat confirmed after "+(android.os.SystemClock.elapsedRealtime()-firstCatStarted)+" ms");
++                firstCatStarted=-1;
+                 firstRow=-1; firstColumn=-1; firstRecovery=null;
+                 verificationChecks=0;
+             }
+@@ -841,7 +844,12 @@ public class CatOverlayService extends Service {
+             j++;
+         }
+         if(bubble!=null) bubble.setVisibility(View.INVISIBLE);
+-        if(AutoPlaceService.start(xs,ys,placed->{
++        final boolean first=firstRecovery!=null;
++        if(first) {
++            if(firstCatStarted<0)firstCatStarted=android.os.SystemClock.elapsedRealtime();
++            DiagnosticReport.event("First cat gesture queued; verifying before remaining cats");
++        }
++        if(AutoPlaceService.start(xs,ys,first,placed->{
+             if(!verifyingPlacement || token!=verificationToken) return;
+             setCatState(R.drawable.cat_solved);
+             sadReset=()->{sadReset=null;setCatState(R.drawable.cat_happy);};
+@@ -849,7 +857,7 @@ public class CatOverlayService extends Service {
+         },()->{
+             // Gesture completion (or interruption) is not proof of placement.
+             // An explicit stop invalidates the token before cancelling gestures.
+-            scheduleVerification(token,firstRecovery!=null?BoardReadyRules.RETRY_SETTLE_MS:350);
++            scheduleVerification(token,firstRecovery!=null?BoardReadyRules.FIRST_CAT_SETTLE_MS:350);
+         })) setCatState(R.drawable.cat_happy);
+         else scheduleVerification(token,1000);
+     }
+diff --git a/app/src/main/java/com/meowdoku/helper/CircleSkipRules.java b/app/src/main/java/com/meowdoku/helper/CircleSkipRules.java
+index ee35133..d7d45d4 100644
+--- a/app/src/main/java/com/meowdoku/helper/CircleSkipRules.java
++++ b/app/src/main/java/com/meowdoku/helper/CircleSkipRules.java
+@@ -32,14 +32,17 @@ final class CircleSkipRules {
+         }
+         boolean bar() {return w()<=h()*.40&&area>=w()*h()*.75;}
+     }
+-    private static List<Shape> shapes(int[] a,int w,int h,int l,int r,int t,int b) {
++    private static boolean icon(int p,boolean lightCard) {
++        return lightCard?Math.min(p>>16&255,Math.min(p>>8&255,p&255))>=225:bright(p);
++    }
++    private static List<Shape> shapes(int[] a,int w,int h,int l,int r,int t,int b,boolean lightCard) {
+         int stride=r-l,n=stride*(b-t);
+         boolean[] seen=new boolean[n];
+         int[] queue=new int[n];
+         List<Shape> out=new ArrayList<>();
+         for(int y=t;y<b;y++)for(int x=l;x<r;x++) {
+             int start=(y-t)*stride+x-l;
+-            if(seen[start]||!bright(a[y*w+x]))continue;
++            if(seen[start]||!icon(a[y*w+x],lightCard))continue;
+             Shape s=new Shape(x,y);int head=0,tail=1;queue[0]=start;seen[start]=true;
+             while(head<tail){
+                 int i=queue[head++],px=l+i%stride,py=t+i/stride;
+@@ -49,7 +52,7 @@ final class CircleSkipRules {
+                     int xx=px+dx,yy=py+dy;
+                     if(xx<l||xx>=r||yy<t||yy>=b)continue;
+                     int j=(yy-t)*stride+xx-l;
+-                    if(!seen[j]&&bright(a[yy*w+xx])){seen[j]=true;queue[tail++]=j;}
++                    if(!seen[j]&&icon(a[yy*w+xx],lightCard)){seen[j]=true;queue[tail++]=j;}
+                 }
+             }
+             if(s.h()<Math.max(5,w*.010)||s.h()>w*.033||
+@@ -60,8 +63,8 @@ final class CircleSkipRules {
+             // edge and a tip on the right. A left-pointing icon doesn't.
+             int leftRows=0,rightRows=0;
+             for(int py=s.top;py<=s.bottom;py++) {
+-                if(bright(a[py*w+s.left])||bright(a[py*w+Math.min(s.right,s.left+1)]))leftRows++;
+-                if(bright(a[py*w+s.right]))rightRows++;
++                if(icon(a[py*w+s.left],lightCard)||icon(a[py*w+Math.min(s.right,s.left+1)],lightCard))leftRows++;
++                if(icon(a[py*w+s.right],lightCard))rightRows++;
+             }
+             if(s.bar() || (s.triangle()&&leftRows>=s.h()*.66&&rightRows<=s.h()*.48))out.add(s);
+         }
+@@ -91,7 +94,7 @@ final class CircleSkipRules {
+         AdExitRules.Target result=null;int best=10;
+         int band=(int)(w*.18),t=(int)(h*.033),b=(int)(h*.18);
+         for(int l:new int[]{0,w-band}){
+-            List<Shape> components=shapes(rgb,w,h,l,l+band,t,b);
++            List<Shape> components=shapes(rgb,w,h,l,l+band,t,b,false);
+             for(Shape tri:components)if(tri.triangle())for(Shape bar:components)if(bar.bar()){
+                 int gap=bar.left-tri.right-1;
+                 if(gap<1||gap>tri.h()*.65||bar.h()<tri.h()*.83||bar.h()>tri.h()*1.55||
+@@ -110,6 +113,44 @@ final class CircleSkipRules {
+         }
+         return result;
+     }
++    // White page SDK end cards use a solid grey circle rather than a dark
++    // outlined control. Require the established SDK wrapper, a white triangle
++    // AND separated white bar, and a nearly complete grey disk on white.
++    private static int lightDisk(int[] a,int w,int h,int x,int y,double radius) {
++        int count=0;
++        for(int i=0;i<16;i++) {
++            double angle=i*Math.PI/8,dx=Math.cos(angle),dy=Math.sin(angle);
++            int inside=at(a,w,h,x+dx*radius*.76,y+dy*radius*.76);
++            int outside=at(a,w,h,x+dx*(radius+2.5),y+dy*(radius+2.5));
++            if(inside>=105 && inside<=212 && outside>=230 && outside-inside>=28)count++;
++        }
++        return count;
++    }
++    static AdExitRules.Target findLightCard(int[] rgb,int w,int h,int fullW,int fullH,boolean wrapper) {
++        if(!wrapper || w<300 || h<=w || rgb.length!=w*h)return null;
++        int best=11;AdExitRules.Target result=null;
++        int band=(int)(w*.18),t=(int)(h*.033),b=(int)(h*.14);
++        for(int l:new int[]{0,w-band}) {
++            List<Shape> components=shapes(rgb,w,h,l,l+band,t,b,true);
++            for(Shape tri:components)if(tri.triangle())for(Shape bar:components)if(bar.bar()) {
++                int gap=bar.left-tri.right-1;
++                if(gap<1||gap>tri.h()*.85||bar.h()<tri.h()*.83||bar.h()>tri.h()*1.65||
++                    Math.abs(tri.cy()-bar.cy())>bar.h()*.25)continue;
++                int cx=Math.round((tri.left+bar.right)*.5f),cy=(int)Math.round((tri.cy()+bar.cy())*.5);
++                int shift=Math.max(1,Math.round(w*.005f));
++                for(int y=cy-shift;y<=cy+shift;y++)for(int x=cx-shift;x<=cx+shift;x++)
++                    for(double radius=Math.max(w*.025,bar.h()*1.35);
++                        radius<=Math.min(w*.055,bar.h()*2.5);radius+=.5) {
++                        int score=lightDisk(rgb,w,h,x,y,radius);
++                        if(score>best) {
++                            best=score;
++                            result=new AdExitRules.Target(SkipNextRules.NEXT,x*fullW/(float)w,y*fullH/(float)h,fullW,fullH,45);
++                        }
++                    }
++            }
++        }
++        return result;
++    }
+     static AdExitRules.Target choose(List<AdExitRules.Caption> captions,int h,AdExitRules.Target visual) {
+         return visual==null||AdExitRules.hasCountdown(captions,h)?null:visual;
+     }
+diff --git a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+index 6cc2e7f..af51c3c 100644
+--- a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
++++ b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+@@ -162,7 +162,7 @@ final class DiagnosticReport {
+         try {if(boardFrame!=null)before=boardFrame.copy(Bitmap.Config.ARGB_8888,false);}
+         catch(RuntimeException | OutOfMemoryError ignored){}
+         final Bitmap planImage=before;
+-        final StringBuilder body=new StringBuilder("Meowdoku Helper v0.65 diagnostic\n");
++        final StringBuilder body=new StringBuilder("Meowdoku Helper v0.66 diagnostic\n");
+         body.append("Captured at: ").append(new java.util.Date()).append('\n');
+         body.append("Reason: ").append(reason).append('\n');
+         body.append("Completed puzzles: ").append(completed).append("\nLast helper status: ").append(status).append('\n');
+diff --git a/app/src/main/java/com/meowdoku/helper/FrameRecoveryRules.java b/app/src/main/java/com/meowdoku/helper/FrameRecoveryRules.java
+index a8617e9..47c812a 100644
+--- a/app/src/main/java/com/meowdoku/helper/FrameRecoveryRules.java
++++ b/app/src/main/java/com/meowdoku/helper/FrameRecoveryRules.java
+@@ -5,15 +5,22 @@ package com.meowdoku.helper;
+ final class FrameRecoveryRules {
+     static final int FRAME_UNAVAILABLE=-1;
+     static final int MAX_READS=12, REFRESH_AFTER=4;
+-    static final long REFRESH_COOLDOWN_MS=4000L;
++    static final long REFRESH_COOLDOWN_MS=4000L, AD_REFRESH_COOLDOWN_MS=9000L, FIRST_CAT_RESERVE_MS=2000L;
++    static boolean reserveValid(long now,long until,boolean sameScope) {
++        return sameScope && until>=0 && now<until;
++    }
+     static final String NO_FRAME="No fresh screen image received";
+     static final String HIDDEN="Selected capture is not visible";
+     enum Action { POLL, REPLACE_READER, UNAVAILABLE }
+ 
+     static Action decide(int misses,boolean tried,long now,long lastRefresh,boolean canRefresh) {
++        return decide(misses,tried,now,lastRefresh,canRefresh,false);
++    }
++    static Action decide(int misses,boolean tried,long now,long lastRefresh,boolean canRefresh,boolean knownAd) {
+         if(misses>=MAX_READS)return Action.UNAVAILABLE;
++        long cooldown=knownAd?AD_REFRESH_COOLDOWN_MS:REFRESH_COOLDOWN_MS;
+         if(canRefresh && !tried && misses>=REFRESH_AFTER &&
+-            (lastRefresh<0 || now-lastRefresh>=REFRESH_COOLDOWN_MS))
++            (lastRefresh<0 || now-lastRefresh>=cooldown))
+             return Action.REPLACE_READER;
+         return Action.POLL;
+     }
+diff --git a/app/src/main/java/com/meowdoku/helper/InMobiRules.java b/app/src/main/java/com/meowdoku/helper/InMobiRules.java
+new file mode 100644
+index 0000000..d840709
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/InMobiRules.java
+@@ -0,0 +1,30 @@
++package com.meowdoku.helper;
++import java.util.List;
++final class InMobiRules {
++    static final String CLOSE="inmobi-ask-ai-close";
++    private static float x(AdExitRules.Caption c){return (c.left+c.right)*.5f;}
++    private static float y(AdExitRules.Caption c){return (c.top+c.bottom)*.5f;}
++    static boolean evidence(List<AdExitRules.Caption> captions,int w,int h) {
++        if(w<=0 || h<=w)return false;
++        boolean powered=false,ask=false;
++        for(AdExitRules.Caption c:captions) {
++            String s=AdExitRules.normalize(c.text);
++            if(x(c)<w*.30f || x(c)>w*.82f || y(c)<h*.06f || y(c)>h*.19f)continue;
++            if(s.equals("powered by inmobi ads"))powered=true;
++            if(s.equals("ask ai") || s.equals("ask al"))ask=true;
++        }
++        return powered && ask;
++    }
++    static AdExitRules.Target choose(List<AdExitRules.Caption> captions,int w,int h,AdExitRules.Target cross) {
++        if(!evidence(captions,w,h) || AdExitRules.hasCountdown(captions,h) || cross==null ||
++           cross.width!=w || cross.height!=h || cross.x<w*.85f || cross.x>w*.98f ||
++           cross.y<h*.03f || cross.y>h*.13f)return null;
++        for(AdExitRules.Caption c:captions) {
++            String s=AdExitRules.normalize(c.text);
++            if((s.equals("x") || s.equals("×")) && c.right-c.left<w*.09f &&
++                c.bottom-c.top<h*.05f && Math.abs(x(c)-cross.x)<w*.025f &&
++                Math.abs(y(c)-cross.y)<h*.017f) return new AdExitRules.Target(CLOSE,cross.x,cross.y,w,h,110);
++        }
++        return null;
++    }
++}
+diff --git a/app/src/main/java/com/meowdoku/helper/KnownPlanRules.java b/app/src/main/java/com/meowdoku/helper/KnownPlanRules.java
+new file mode 100644
+index 0000000..4d009a3
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/KnownPlanRules.java
+@@ -0,0 +1,21 @@
++package com.meowdoku.helper;
++import java.util.Arrays;
++/** Reuse a previously verified solution only on the identical partition.
++ * Suggestions use -1 for a previously placed cat, so reconstruct the full
++ * plan using previous fixedColumns and return only still-missing suggestions. */
++final class KnownPlanRules {
++    static int[] suggestions(int[] oldRegions,int[] newRegions,int[] oldSuggestions,
++                            int[] oldFixed,boolean[] fixed,int n) {
++        if(n<7 || n>12 || oldRegions==null || newRegions==null || oldSuggestions==null ||
++            oldFixed==null || fixed==null || oldRegions.length!=n*n || fixed.length!=n*n ||
++            oldSuggestions.length!=n || oldFixed.length!=n || !Arrays.equals(oldRegions,newRegions))return null;
++        int[] missing=new int[n];
++        for(int r=0;r<n;r++) {
++            int col=oldFixed[r]>=0?oldFixed[r]:oldSuggestions[r];
++            if(col<0 || col>=n || (oldFixed[r]>=0 && !fixed[r*n+col]))return null;
++            for(int c=0;c<n;c++)if(fixed[r*n+c] && col!=c)return null;
++            missing[r]=fixed[r*n+col]?-1:col;
++        }
++        return missing;
++    }
++}
+diff --git a/app/src/main/java/com/meowdoku/helper/MainActivity.java b/app/src/main/java/com/meowdoku/helper/MainActivity.java
+index 6c79945..4979fc4 100644
+--- a/app/src/main/java/com/meowdoku/helper/MainActivity.java
++++ b/app/src/main/java/com/meowdoku/helper/MainActivity.java
+@@ -42,6 +42,18 @@ public class MainActivity extends Activity {
+         title.setTextSize(26);
+         layout.addView(title);
+ 
++        TextView version = new TextView(this);
++        version.setTextSize(15);
++        version.setTextColor(0xFF777777);
++        try {
++            String installed = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
++            version.setText("Version " + installed);
++        } catch (android.content.pm.PackageManager.NameNotFoundException e) {
++            version.setText("Version unavailable");
++        }
++        version.setPadding(0, 0, 0, 18);
++        layout.addView(version);
++
+         TextView info = new TextView(this);
+         info.setTextSize(17);
+         info.setText("Enable the floating cat, open Meowdoku, and tap the cat to scan.");
+diff --git a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+index 3783816..40098be 100644
+--- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
++++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+@@ -45,21 +45,55 @@ public class ScreenCaptureService extends Service {
+     private android.graphics.Rect mappedBounds;
+     private ScreenCheck verificationCallback;
+     private BoardAnalyzer.Result verificationBoard;
++    private long firstCatReserveUntil=-1;
++    private ImageReader firstCatReader;
++    private android.graphics.Rect firstCatBounds;
++    static void reserveFirstCatFrame() {
++        ScreenCaptureService a=active;
++        if(a==null || a.finished || a.busy || !a.captureVisible || !AutoPlaceService.gameVisible())return;
++        a.drainForDiagnostics(); // discard every frame already buffered before the actual gesture
++        a.firstCatReader=a.reader;
++        a.firstCatBounds=AutoPlaceService.gameBounds();
++        a.firstCatReserveUntil=a.now()+FrameRecoveryRules.FIRST_CAT_RESERVE_MS;
++        final long expiry=a.firstCatReserveUntil;
++        a.handler.postDelayed(()->{
++            if(a.firstCatReserveUntil==expiry) {
++                a.clearFirstCatReserve();
++                if(!a.awaitingFrame && !a.finished)a.drainForDiagnostics();
++            }
++        },FrameRecoveryRules.FIRST_CAT_RESERVE_MS);
++    }
++    private void clearFirstCatReserve() {
++        firstCatReserveUntil=-1;firstCatReader=null;firstCatBounds=null;
++    }
++    static void cancelFirstCatFrame() {
++        ScreenCaptureService a=active;
++        if(a!=null)a.clearFirstCatReserve();
++    }
++    private boolean firstCatReserved() {
++        return FrameRecoveryRules.reserveValid(now(),firstCatReserveUntil,firstCatReader!=null &&
++            firstCatReader==reader && captureVisible && firstCatBounds!=null &&
++            firstCatBounds.equals(AutoPlaceService.gameBounds()) && AutoPlaceService.gameVisible());
++    }
+ 
+     public static boolean verificationInFlight() {
+         return active!=null && !active.finished && active.verificationCallback!=null;
+     }
+ 
+-    public static boolean requestVerification(BoardAnalyzer.Result previous,
++    public static boolean requestVerification(BoardAnalyzer.Result previous, boolean firstCat,
+             ScreenCheck cb) {
+         ScreenCaptureService a=active;
+         if(a==null || a.finished || a.busy || a.reader==null || !AutoPlaceService.gameVisible()) return false;
+         a.verificationBoard=previous;
+-        // Drain a buffered old frame before any new verification.
+-        a.drainForDiagnostics();
++        // A reserved frame was produced after we emptied the queue immediately
++        // before the first gesture. Ordinary retries still require a fresh queue.
++        boolean reserved=firstCat && a.firstCatReserved();
++        a.clearFirstCatReserve();
++        if(!reserved)a.drainForDiagnostics();
++        if(firstCat)DiagnosticReport.event("First cat capture: "+(reserved?"preserved post-gesture reader queue":"fresh frame requested"));
+         a.verificationCallback=cb;
+         a.busy=true; a.awaitingFrame=true; a.resetFrameAttempts();
+-        a.handler.postDelayed(a::readImage,150);
++        a.handler.postDelayed(a::readImage,reserved?0:150);
+         return true;
+     }
+ 
+@@ -180,7 +214,7 @@ public class ScreenCaptureService extends Service {
+ 
+     private void listen(ImageReader r) {
+         r.setOnImageAvailableListener(source -> {
+-            if(!awaitingFrame && !finished && reader==source) drainForDiagnostics();
++            if(!awaitingFrame && !finished && reader==source && !firstCatReserved()) drainForDiagnostics();
+         },handler);
+     }
+ 
+@@ -215,7 +249,8 @@ public class ScreenCaptureService extends Service {
+         attempts++;
+         mappingReady=false;
+         FrameRecoveryRules.Action action=FrameRecoveryRules.decide(attempts,readerRefreshTried,
+-            now(),lastReaderRefreshAt,captureVisible && display!=null && projection!=null && reader!=null);
++            now(),lastReaderRefreshAt,captureVisible && display!=null && projection!=null && reader!=null,
++            lightweightAdProbe && !fastBadgeProbe);
+         if(action==FrameRecoveryRules.Action.UNAVAILABLE) {
+             DiagnosticReport.event(cause+" after "+attempts+" attempts; no actionable image");
+             updateDiagnosticCaptureState();
+@@ -292,12 +327,12 @@ public class ScreenCaptureService extends Service {
+                 }
+                 @Override public void onCapturedContentResize(int width,int height) {
+                     if(capturedW!=width || capturedH!=height) {
+-                        capturedW=width;capturedH=height;mappingReady=false;
++                        capturedW=width;capturedH=height;mappingReady=false;clearFirstCatReserve();
+                     }
+                 }
+                 @Override public void onCapturedContentVisibilityChanged(boolean visible) {
+                     captureVisible=visible;
+-                    if(!visible) mappingReady=false;
++                    if(!visible) { mappingReady=false;clearFirstCatReserve(); }
+                 }
+             }, handler);
+ 
+@@ -379,7 +414,7 @@ public class ScreenCaptureService extends Service {
+             state=a.captureSnapshot();
+             if(!AutoPlaceService.diagnosticFrameAllowed())source="Foreground is not a verified game/ad window; new capture withheld";
+             else if(!a.captureVisible)source="Android reports selected capture hidden; fresh capture withheld";
+-            else if(a.busy&&a.awaitingFrame)source="Capture request in flight; no competing image read";
++            else if((a.busy&&a.awaitingFrame)||a.firstCatReserved())source="Capture request or first-cat buffer in flight; no competing image read";
+             else {
+                 try(Image img=a.reader.acquireLatestImage()) {
+                     if(img!=null) {
+@@ -495,12 +530,14 @@ public class ScreenCaptureService extends Service {
+                 new Thread(() -> {
+                     try {
+                         int screen=CompletionDetector.detect(screenshot);
++                        long recognitionStart=now();
+                         BoardAnalyzer.Result board=screen==CompletionDetector.NONE &&
+                             !CompletionDetector.dim(screenshot) ?
+                             (previous==null?BoardAnalyzer.analyze(screenshot):BoardAnalyzer.recheck(screenshot,previous)) : null;
+                         AdExitDetector.Scan ad=screen==CompletionDetector.NONE && board==null ?
+                             AdExitDetector.inspect(screenshot):null;
+                         if(diagnosticAllowed) {
++                            if(previous!=null)DiagnosticReport.event("Known-board verification: "+(now()-recognitionStart)+" ms; "+(board==null?"no verified board":"board identified"));
+                             if(previous==null && board!=null)DiagnosticReport.plan(screenshot,board);
+                         }
+                         handler.post(() -> deliverVerification(screen,board,ad));
+@@ -534,6 +571,7 @@ public class ScreenCaptureService extends Service {
+                             AdExitRules.cornerAdCross(ad.captions,ad.width,ad.height,ad.cross)!=null ||
+                             SkipNextRules.evidence(ad.captions,ad.width,ad.height,ad.adChoices,ad.videoHeader,ad.videoCTA,ad.next) ||
+                             ExploreNextRules.evidence(ad.captions,ad.width,ad.height) ||
++                            InMobiRules.evidence(ad.captions,ad.width,ad.height) ||
+                             (ad.homeAllowed && HomeScreenRules.choose(ad.captions,ad.width,ad.height)!=null));
+                         BoardAnalyzer.Result board=screen==CompletionDetector.NONE && !stillAd &&
+                             !CompletionDetector.dim(screenshot) ? BoardAnalyzer.analyze(screenshot):null;
+diff --git a/tests/BoxingDay66Test.java b/tests/BoxingDay66Test.java
+new file mode 100644
+index 0000000..1bdd055
+--- /dev/null
++++ b/tests/BoxingDay66Test.java
+@@ -0,0 +1,67 @@
++package com.meowdoku.helper;
++import java.util.*;
++public final class BoxingDay66Test {
++    static void check(boolean ok,String message){if(!ok)throw new AssertionError(message);}
++    static AdExitRules.Caption cap(String s,int x,int y,int r,int b) {
++        return new AdExitRules.Caption(s,x,y,r,b,false,false);
++    }
++    static int[] lightCircle(int w,int h,boolean circle,boolean arrow,boolean bar) {
++        int[] rgb=new int[w*h];Arrays.fill(rgb,0xffffff);
++        int cx=Math.round(w*.92f),cy=Math.round(h*.066f),radius=Math.round(w*.039f);
++        for(int y=cy-radius-2;y<=cy+radius+2;y++)for(int x=cx-radius-2;x<=cx+radius+2;x++) {
++            if(circle && Math.hypot(x-cx,y-cy)<=radius)rgb[y*w+x]=0xa5a5a5;
++            int bx=cx-Math.round(w*.012f),tx=cx+Math.round(w*.0035f),dy=y-cy;
++            int hh=Math.round(w*.0083f);
++            if(arrow && x>=bx && x<=tx && Math.abs(dy)<=hh*(tx-x+1)/(double)(tx-bx+1))rgb[y*w+x]=0xffffff;
++            int bl=cx+Math.round(w*.0085f),br=bl+Math.max(0,(int)(w*.002f));
++            if(bar && x>=bl&&x<=br&&Math.abs(dy)<=hh)rgb[y*w+x]=0xffffff;
++        }
++        return rgb;
++    }
++    public static void main(String[] args) {
++        int w=1440,h=3120;
++        var close=new AdExitRules.Target("close",1338,204,w,h,20);
++        var captions=new ArrayList<>(List.of(cap("Ask Al",745,300,896,339),
++            cap("Powered by InMobi Ads",565,373,1079,418),cap("X",1314,183,1361,228)));
++        var ad=InMobiRules.choose(captions,w,h,close);
++        check(ad!=null && InMobiRules.CLOSE.equals(ad.label),"Branded header and matching upper-right X");
++        check(InMobiRules.choose(captions,w,h,null)==null,"OCR X alone is insufficient");
++        check(InMobiRules.choose(captions,w,h,new AdExitRules.Target("close",100,204,w,h,20))==null,"Unrelated X rejected");
++        check(InMobiRules.choose(captions.subList(1,3),w,h,close)==null,"Generic branding without Ask AI rejected");
++        captions.add(cap("Skip in 5",80,180,250,215));
++        check(InMobiRules.choose(captions,w,h,close)==null,"Countdown prevents close");
++        var gate=new AdExitRules.Gate();
++        check(gate.observe(ad)==AdExitRules.Gate.WAIT && gate.observe(ad)==AdExitRules.Gate.TAP,"Two matching confirmations");
++        int sw=480,sh=1040;
++        var circle=CircleSkipRules.findLightCard(lightCircle(sw,sh,true,true,true),sw,sh,w,h,true);
++        check(circle!=null && Math.abs(circle.x-w*.92)<18 && Math.abs(circle.y-h*.066)<18,"Grey disk skip on white SDK end card");
++        check(CircleSkipRules.findLightCard(lightCircle(sw,sh,true,true,true),sw,sh,w,h,false)==null,"No SDK wrapper, no skip");
++        check(CircleSkipRules.findLightCard(lightCircle(sw,sh,true,true,false),sw,sh,w,h,true)==null,"Triangle alone does not authorize skip");
++        check(CircleSkipRules.findLightCard(lightCircle(sw,sh,false,true,true),sw,sh,w,h,true)==null,"No grey disk, no skip");
++        check(CircleSkipRules.choose(captions,h,circle)==null,"Skip blocked during countdown");
++        check(FrameRecoveryRules.reserveValid(1000,2000,true),"Short same-scope reservation");
++        check(!FrameRecoveryRules.reserveValid(2000,2000,true),"Reservation bounded");
++        check(!FrameRecoveryRules.reserveValid(1000,2000,false),"Scope changes revoke reservation");
++        check(FrameRecoveryRules.decide(4,false,5000,1000,true,true)==FrameRecoveryRules.Action.POLL,"Static ad cooldown");
++        check(FrameRecoveryRules.decide(4,false,10000,1000,true,true)==FrameRecoveryRules.Action.REPLACE_READER,"Ad recovery still possible");
++        check(FrameRecoveryRules.decide(4,false,5000,1000,true)==FrameRecoveryRules.Action.REPLACE_READER,"Puzzle recovery unchanged");
++        int[] regions=new int[64],plan={3,1,7,5,0,4,2,6};
++        for(int i=0;i<64;i++)regions[i]=i/8;
++        boolean[] fixed=new boolean[64];fixed[3]=true;
++        int[] oldFixed=new int[8];Arrays.fill(oldFixed,-1);
++        check(KnownPlanRules.suggestions(regions,regions.clone(),plan,oldFixed,fixed,8)!=null,"Known plan remains valid after matching cat");
++        int[] missing=KnownPlanRules.suggestions(regions,regions.clone(),plan,oldFixed,fixed,8);
++        check(missing[0]==-1 && missing[1]==1,"Confirmed first cat is excluded from returned suggestions");
++        oldFixed[0]=3;plan[0]=-1;
++        check(KnownPlanRules.suggestions(regions,regions.clone(),plan,oldFixed,fixed,8)!=null,"Reuse a partial board's known solution");
++        fixed[3]=false;
++        check(KnownPlanRules.suggestions(regions,regions.clone(),plan,oldFixed,fixed,8)==null,"Lost already-confirmed cat requires full check");
++        fixed[3]=true;
++        fixed[2]=true;
++        check(KnownPlanRules.suggestions(regions,regions.clone(),plan,oldFixed,fixed,8)==null,"Unexpected cats force full solver");
++        fixed[2]=false;
++        int[] changed=regions.clone();changed[0]=1;
++        check(KnownPlanRules.suggestions(regions,changed,plan,oldFixed,fixed,8)==null,"Changed board invalidates plan");
++        System.out.println("BoxingDay66Test passed.");
++    }
++}
