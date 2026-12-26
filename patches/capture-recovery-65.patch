@@ -1,0 +1,588 @@
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 64
+-        versionName '0.64'
++        versionCode 65
++        versionName '0.65'
+     }
+ }
+ 
+--- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
++++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+@@ -58,7 +58,7 @@
+         // Drain a buffered old frame before any new verification.
+         a.drainForDiagnostics();
+         a.verificationCallback=cb;
+-        a.busy=true; a.awaitingFrame=true; a.attempts=0;
++        a.busy=true; a.awaitingFrame=true; a.resetFrameAttempts();
+         a.handler.postDelayed(a::readImage,150);
+         return true;
+     }
+@@ -91,7 +91,7 @@
+         ScreenCaptureService a=active;
+         if(a==null || a.finished || a.busy || !AutoPlaceService.gameVisible()) return false;
+         a.transitionCallback=cb; a.lightweightAdProbe=light; a.fastBadgeProbe=fast;
+-        a.busy=true; a.awaitingFrame=true; a.attempts=0;
++        a.busy=true; a.awaitingFrame=true; a.resetFrameAttempts();
+         a.drainForDiagnostics();
+         a.handler.postDelayed(a::readImage,fast?85:150);
+         return true;
+@@ -114,7 +114,7 @@
+         int window=AutoPlaceService.storeWindow();
+         if(window<0) return false;
+         a.storeCallback=cb; a.storeWindowId=window;
+-        a.busy=true; a.awaitingFrame=true; a.attempts=0;
++        a.busy=true; a.awaitingFrame=true; a.resetFrameAttempts();
+         a.drainForDiagnostics();
+         a.handler.postDelayed(a::readImage,180);
+         return true;
+@@ -152,11 +152,83 @@
+         busy = true;
+         retryCount = 0;
+         awaitingFrame = true;
+-        attempts = 0;
++        resetFrameAttempts();
+         progress("Finding cats...");
+         handler.postDelayed(this::readImage, 350);
+     }
+-    private int attempts = 0;
++    private int attempts;
++    private boolean readerRefreshTried;
++    private long lastReaderRefreshAt=-1,lastFreshImageAt=-1;
++    private int readerRefreshes;
++    private void resetFrameAttempts() {
++        attempts=0;readerRefreshTried=false;
++    }
++    private long now() {return android.os.SystemClock.elapsedRealtime();}
++
++    private String captureSnapshot() {
++        ImageReader r=reader;
++        return "Capture visible="+captureVisible+"; content="+capturedW+"x"+capturedH+
++            "; reader="+(r==null?"unavailable":r.getWidth()+"x"+r.getHeight())+
++            "; mapped="+mappingReady+"; busy="+busy+"; awaiting="+awaitingFrame+
++            "; empty attempts="+attempts+"; reader refreshes="+readerRefreshes+
++            "; last fresh image age="+(lastFreshImageAt<0?"none":(now()-lastFreshImageAt)+" ms");
++    }
++    private void updateDiagnosticCaptureState() {
++        try {DiagnosticReport.captureState(captureSnapshot(),AutoPlaceService.diagnosticState());}
++        catch(RuntimeException ignored){}
++    }
++
++    private void listen(ImageReader r) {
++        r.setOnImageAvailableListener(source -> {
++            if(!awaitingFrame && !finished && reader==source) drainForDiagnostics();
++        },handler);
++    }
++
++    // Android permits swapping the backing Surface of the existing virtual
++    // display. Never call createVirtualDisplay again, stop the projection, or
++    // widen its user-selected app-only scope. A new surface requests a new
++    // composition even when the selected app has not redrawn its static ad.
++    private boolean refreshReader() {
++        ImageReader previous=reader,next=null;
++        readerRefreshTried=true;lastReaderRefreshAt=now();mappingReady=false;
++        if(finished || !captureVisible || display==null || projection==null || previous==null)return false;
++        try {
++            next=ImageReader.newInstance(previous.getWidth(),previous.getHeight(),PixelFormat.RGBA_8888,2);
++            listen(next);
++            display.setSurface(next.getSurface());
++            reader=next;next=null;readerRefreshes++;
++            try {previous.close();}catch(RuntimeException ignored){}
++            DiagnosticReport.event("Capture recovery: replaced ImageReader surface #"+readerRefreshes+
++                " in existing projection; awaiting new image");
++            progress("Refreshing game capture...");
++            updateDiagnosticCaptureState();
++            return true;
++        } catch(RuntimeException | OutOfMemoryError e) {
++            DiagnosticReport.event("Capture recovery: surface replacement failed: "+e.getClass().getSimpleName());
++            return false;
++        } finally {
++            if(next!=null)try {next.close();} catch(RuntimeException ignored){}
++        }
++    }
++
++    private void missingFrame(String cause) {
++        attempts++;
++        mappingReady=false;
++        FrameRecoveryRules.Action action=FrameRecoveryRules.decide(attempts,readerRefreshTried,
++            now(),lastReaderRefreshAt,captureVisible && display!=null && projection!=null && reader!=null);
++        if(action==FrameRecoveryRules.Action.UNAVAILABLE) {
++            DiagnosticReport.event(cause+" after "+attempts+" attempts; no actionable image");
++            updateDiagnosticCaptureState();
++            if(prepareOnly)finish("Screen capture test failed. Please enable capture again.");
++            else report(FrameRecoveryRules.NO_FRAME+". Retrying or waiting for help.");
++            return;
++        }
++        if(action==FrameRecoveryRules.Action.REPLACE_READER) {
++            DiagnosticReport.event("Capture recovery: "+cause+"; trying a fresh reader");
++            refreshReader();
++        }
++        handler.postDelayed(this::readImage,250);
++    }
+ 
+     @Override
+     public void onCreate() {
+@@ -259,11 +331,9 @@
+                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                 reader.getSurface(), null, handler);
+ 
+-            reader.setOnImageAvailableListener(r -> {
+-                if (!awaitingFrame && !finished && reader==r) drainForDiagnostics();
+-            }, handler);
++            listen(reader);
+             active = this;
+-            if (prepareOnly) { busy = true; awaitingFrame = true; attempts = 0; handler.postDelayed(this::readImage, 350); } else scan();
++            if (prepareOnly) { busy = true; awaitingFrame = true; resetFrameAttempts(); handler.postDelayed(this::readImage, 350); } else scan();
+         } catch (Exception e) {
+             finish("Could not start screen scan: " + e.getMessage());
+         }
+@@ -272,6 +342,7 @@
+     private void drainForDiagnostics() {
+         if(reader==null)return;
+         try(Image img=reader.acquireLatestImage()) {
++            if(img!=null)lastFreshImageAt=now();
+             if(img!=null && captureVisible && DiagnosticReport.wantsFrame() &&
+                 AutoPlaceService.diagnosticFrameAllowed()) {
+                 Bitmap raw=copyImage(img);
+@@ -305,9 +376,7 @@
+         try {
+         access=AutoPlaceService.diagnosticState();
+         if(a!=null&&!a.finished&&a.reader!=null) {
+-            state="Capture visible="+a.captureVisible+"; content="+a.capturedW+"x"+a.capturedH+
+-                "; reader="+a.reader.getWidth()+"x"+a.reader.getHeight()+"; mapped="+a.mappingReady+
+-                "; busy="+a.busy+"; awaiting="+a.awaitingFrame;
++            state=a.captureSnapshot();
+             if(!AutoPlaceService.diagnosticFrameAllowed())source="Foreground is not a verified game/ad window; new capture withheld";
+             else if(!a.captureVisible)source="Android reports selected capture hidden; fresh capture withheld";
+             else if(a.busy&&a.awaitingFrame)source="Capture request in flight; no competing image read";
+@@ -345,13 +414,20 @@
+         return normalized;
+     }
+     private void readImage() {
+-        if (finished || reader == null) return;
++        if(finished)return;
++        if(reader==null) {
++            if(prepareOnly)finish("Screen capture test failed. Please enable capture again.");
++            else report(FrameRecoveryRules.NO_FRAME+". Reader unavailable.");
++            return;
++        }
++        if(!busy || !awaitingFrame)return;
+         if(!captureVisible) {
+             mappingReady=false;
+             DiagnosticReport.event("Android reports selected capture not visible");
+             if(storeCallback!=null) { deliverStore(null,storeWindowId); return; }
+-            if(++attempts<12) { handler.postDelayed(this::readImage,250); return; }
+-            report("Selected capture is not visible. Return to Meowdoku."); return;
++            if(++attempts<FrameRecoveryRules.MAX_READS) {handler.postDelayed(this::readImage,250);return;}
++            updateDiagnosticCaptureState();
++            report(FrameRecoveryRules.HIDDEN+". Return to Meowdoku.");return;
+         }
+         if(storeCallback!=null && AutoPlaceService.storeWindow()!=storeWindowId) {
+             deliverStore(null,storeWindowId); return;
+@@ -359,18 +435,12 @@
+         Image image = null;
+ 
+         try {
+-            image = reader.acquireLatestImage();
+-
+-            if (image == null) {
+-                if (++attempts < 12) {
+-                    handler.postDelayed(this::readImage, 250);
+-                } else {
+-                    DiagnosticReport.event("ImageReader supplied no fresh image after "+attempts+" attempts");
+-                    if (prepareOnly) finish("Screen capture test failed. Please try again."); else report("No screen image received. Please try again.");
+-                }
+-                return;
+-            }
+-
++            try {image=reader.acquireLatestImage();}
++            catch(RuntimeException e) {missingFrame("ImageReader read error: "+e.getClass().getSimpleName());return;}
++            if(image==null) {missingFrame("ImageReader supplied no fresh image");return;}
++
++            lastFreshImageAt=now();
++            if(readerRefreshTried)DiagnosticReport.event("Capture recovery: new image received");
+             frameVerified = true;
+             if (prepareOnly) {
+                 prepareOnly = false;
+@@ -382,10 +452,14 @@
+             if(diagnosticAllowed) {
+                 String access="Game/ad window verified";
+                 try {access=AutoPlaceService.diagnosticState();}catch(RuntimeException ignored){}
+-                DiagnosticReport.captureState("Capture visible="+captureVisible+"; content="+capturedW+"x"+capturedH+
+-                    "; mapped="+mappingReady+"; reader="+reader.getWidth()+"x"+reader.getHeight(),access);
+-            }
+-            Bitmap raw=copyImage(image);
++                DiagnosticReport.captureState(captureSnapshot(),access);
++            }
++            Bitmap raw;
++            try {raw=copyImage(image);}
++            catch(RuntimeException | OutOfMemoryError e) {
++                image.close();image=null;
++                missingFrame("ImageReader frame copy error: "+e.getClass().getSimpleName());return;
++            }
+             final Bitmap screenshot=storeCallback!=null?raw:normalizeCapture(raw);
+             // Cache permitted capture on the reader handler, BEFORE any OCR
+             // or solver worker that might stall or finish out of order.
+@@ -459,6 +533,7 @@
+                             CompactAdRules.endCardEvidence(ad.captions,ad.width,ad.height,ad.cross,ad.compactEndCard) || AdExitRules.hasEvidence(ad.captions,ad.width,ad.height) ||
+                             AdExitRules.cornerAdCross(ad.captions,ad.width,ad.height,ad.cross)!=null ||
+                             SkipNextRules.evidence(ad.captions,ad.width,ad.height,ad.adChoices,ad.videoHeader,ad.videoCTA,ad.next) ||
++                            ExploreNextRules.evidence(ad.captions,ad.width,ad.height) ||
+                             (ad.homeAllowed && HomeScreenRules.choose(ad.captions,ad.width,ad.height)!=null));
+                         BoardAnalyzer.Result board=screen==CompletionDetector.NONE && !stillAd &&
+                             !CompletionDetector.dim(screenshot) ? BoardAnalyzer.analyze(screenshot):null;
+@@ -513,7 +588,7 @@
+                             handler.postDelayed(() -> {
+                                 if (finished || !busy || reader == null) return;
+                                 drainForDiagnostics();
+-                                attempts = 0;
++                                resetFrameAttempts();
+                                 awaitingFrame = true;
+                                 handler.postDelayed(this::readImage, 50);
+                             }, 1000);
+@@ -559,8 +634,9 @@
+     }
+     private void report(String message) {
+         if (storeCallback != null) { deliverStore(null,storeWindowId); return; }
+-        if (verificationCallback != null) { deliverVerification(CompletionDetector.NONE,null,null); return; }
+-        if (transitionCallback != null) { deliverTransition(CompletionDetector.NONE,null,null); return; }
++        int result=FrameRecoveryRules.temporary(message)?FrameRecoveryRules.FRAME_UNAVAILABLE:CompletionDetector.NONE;
++        if (verificationCallback != null) { deliverVerification(result,null,null); return; }
++        if (transitionCallback != null) { deliverTransition(result,null,null); return; }
+         continuousBoard=false;
+         if (finished) return;
+         awaitingFrame = false;
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -95,6 +95,29 @@
+ } else if ("com.meowdoku.helper.CAPTURE_STATUS".equals(action)) {
+         if(discardScan) { discardScan=false; scanInProgress=false; return; }
+         String captureMessage=intent.getStringExtra("message");
++        if(FrameRecoveryRules.temporary(captureMessage)) {
++            // A static ad or stalled ImageReader is NOT a completed run.
++            // Preserve the watchdog deadline and require fresh evidence.
++            forgetFrameEvidence();
++            if(verifyingPlacement) {
++                verificationChecks=0;
++                scheduleVerification(verificationToken,1500);return;
++            }
++            if(continuousRunning) {beginFrameRecovery();return;}
++            if(singleAdRecovery || (autoPlace && autoArmed)) {
++                scanInProgress=false;
++                singleAdRecovery=true;
++                int token=singleAdToken;
++                showBubble("Waiting for fresh game capture...");
++                handler.postDelayed(()->resumeSingleAd(token),1500);return;
++            }
++        }
++        if(FrameRecoveryRules.terminal(captureMessage) &&
++            (continuousRunning || verifyingPlacement || singleAdRecovery || autoArmed)) {
++            scanInProgress=false;
++            askForHelp((captureMessage==null?"Screen capture stopped":captureMessage)+
++                " Re-enable Meowdoku capture if needed.",false);return;
++        }
+         if("Last chance warning".equals(captureMessage)) {
+             scanInProgress=false;
+             if(continuousRunning || autoArmed || verifyingPlacement)askForHelp("Last chance warning — please clear it",false);
+@@ -145,10 +168,7 @@
+                 reassessUnfamiliar(captureMessage);
+                 return;
+             }
+-            stopContinuous(captureMessage==null?"Capture stopped":captureMessage);
+-            setCatState(R.drawable.cat_sad);
+-            sadReset=()->{sadReset=null;setCatState(R.drawable.cat_ready);};
+-            handler.postDelayed(sadReset,3000);
++            askForHelp(captureMessage==null?"Capture stopped":captureMessage,false);
+             return;
+         }
+                 scanInProgress = false;
+@@ -362,8 +382,14 @@
+     private void resumeSingleAd(int token) {
+         if(!singleAdRecovery || token!=singleAdToken) return;
+         autoArmed=true;
+-        if(!AutoPlaceService.gameVisible() || !ScreenCaptureService.requestScan(true)) {
+-            stopSingleAd("Game or capture unavailable"); return;
++        if(!AutoPlaceService.gameVisible()) {
++            stopSingleAd("Game not in foreground");return;
++        }
++        if(ScreenCaptureService.captureState()!=2) {
++            askForHelp("Screen capture unavailable — re-enable Meowdoku capture",false);return;
++        }
++        if(!ScreenCaptureService.requestScan(true)) {
++            handler.postDelayed(()->resumeSingleAd(token),1500);return;
+         }
+         scanInProgress=true;
+     }
+@@ -386,6 +412,11 @@
+                 adBack.due(android.os.SystemClock.elapsedRealtime());
+             ScreenCaptureService.ScreenCheck result=(screen,board,ad)->{
+                 if(!active.getAsBoolean()) return;
++                if(screen==FrameRecoveryRules.FRAME_UNAVAILABLE) {
++                    forgetFrameEvidence();
++                    showBubble("Waiting for fresh game capture...");
++                    scheduleAdProbe(active,recheck,stop,1500,true);return;
++                }
+                 if(!ad.visible && ad.target==null) {
+                     adBack.interrupt(); adGate.forgetPending(); homeGate.forgetPending();
+                     if(board!=null || screen!=CompletionDetector.NONE)
+@@ -458,6 +489,10 @@
+             if(bubble!=null) bubble.setVisibility(View.INVISIBLE);
+             if(!ScreenCaptureService.requestFastBadgeProbe((screen,board,ad)->{
+                 if(!active.getAsBoolean()) return;
++                if(screen==FrameRecoveryRules.FRAME_UNAVAILABLE) {
++                    forgetFrameEvidence();
++                    scheduleAdProbe(active,recheck,stop,1500,true);return;
++                }
+                 if(FastPlayableRules.fast(ad.target) || RapidNextRules.rapid(ad.target)) handleAd(ad,active,recheck,stop);
+                 else {
+                     adGate.forgetPending();
+@@ -548,7 +583,7 @@
+         }
+         final boolean reveal=FastPlayableRules.reveal(ad);
+         if(home) { tastyPlayable=false; showBubble("Opening Level "+HomeScreenRules.level(ad)+"..."); }
+-        else if(SkipNextRules.NEXT.equals(ad.label) || fast || rapid) { tastyPlayable=false; showBubble("Skipping advertisement..."); }
++        else if(SkipNextRules.NEXT.equals(ad.label) || ExploreNextRules.NEXT.equals(ad.label) || fast || rapid) { tastyPlayable=false; showBubble("Skipping advertisement..."); }
+         else if(reveal) {
+             tastyPlayable=PlayableAdFlow.REVEAL.equals(ad.label);
+             showBubble("Revealing playable ad controls...");
+@@ -622,7 +657,7 @@
+     private void verifyPlacement(int token) {
+         if(!verifyingPlacement || token!=verificationToken) return;
+         if(!AutoPlaceService.available() || ScreenCaptureService.captureState()!=2) {
+-            stopVerification("Capture or accessibility permission unavailable"); return;
++            askForHelp("Capture or accessibility permission unavailable — re-enable Meowdoku capture",false); return;
+         }
+         if(!persistentRunning && ++verificationChecks>24) {
+             askForHelp("Could not verify all cats — please check the board",true); return;
+@@ -639,6 +674,11 @@
+         }
+         if(!ScreenCaptureService.requestVerification(preflightPending?null:verificationBoard,(screen,board,ad)->{
+             if(!verifyingPlacement || token!=verificationToken) return;
++            if(screen==FrameRecoveryRules.FRAME_UNAVAILABLE) {
++                forgetFrameEvidence();
++                verificationChecks=0;
++                scheduleVerification(token,1500);return;
++            }
+             if(screen==CompletionDetector.LAST_CHANCE) {
+                 askForHelp("Last chance warning — please clear it",false);return;
+             }
+@@ -858,6 +898,10 @@
+         boolean requested=ScreenCaptureService.requestAdProbe((screen,board,ad)->{
+             helpProbeInFlight=false;
+             if(!helpWaiting || token!=helpToken)return;
++            if(screen==FrameRecoveryRules.FRAME_UNAVAILABLE) {
++                helpBoard=null;
++                handler.postDelayed(()->pollHelp(token),2500);return;
++            }
+             if(screen==CompletionDetector.NONE && !ad.visible && ad.target==null &&
+                     board!=null && board.solution!=null && board.regions!=null) {
+                 if(helpBoard!=null && HelpRecoveryRules.sameBoard(helpBoard.size,helpBoard.regions,board.size,board.regions)) {
+@@ -906,18 +950,30 @@
+         if(!persistentRunning && !AutoPlaceService.storeRecoveryPending()) { stopContinuous(reason); return; }
+         beginScreenRecovery();
+     }
++    private void forgetFrameEvidence() {
++        adGate.forgetPending();homeGate.forgetPending();adBack.interrupt();
++        if(firstRecovery!=null)firstRecovery.interrupt();
++        changedBoard=null;
++    }
++    private void beginFrameRecovery() {
++        forgetFrameEvidence();
++        beginScreenRecovery("Waiting for fresh game capture...");
++    }
+     private void beginScreenRecovery() {
++        beginScreenRecovery("Analyzing unfamiliar screen...");
++    }
++    private void beginScreenRecovery(String message) {
+         final int token=continuousToken;
+         phase=4; scanInProgress=false; autoArmed=false;
+         transitionTries=0;
+         setCatState(R.drawable.cat_scanning);
+-        showBubble("Analyzing unfamiliar screen...");
++        showBubble(message);
+         handler.postDelayed(()->recoverScreen(token),2000);
+     }
+     private void recoverScreen(int token) {
+         if(!continuousRunning || token!=continuousToken) return;
+         if(!AutoPlaceService.available() || ScreenCaptureService.captureState()!=2) {
+-            stopContinuous("Capture or accessibility permission unavailable"); return;
++            askForHelp("Capture or accessibility permission unavailable — re-enable Meowdoku capture",false);return;
+         }
+         if(!AutoPlaceService.gameVisible()) {
+             if(AutoPlaceService.storeRecoveryPending()) {
+@@ -934,6 +990,11 @@
+         }
+         if(!ScreenCaptureService.requestAdProbe((screen,board,ad)->{
+             if(!continuousRunning || token!=continuousToken) return;
++            if(screen==FrameRecoveryRules.FRAME_UNAVAILABLE) {
++                forgetFrameEvidence();
++                showBubble("Waiting for fresh game capture...");
++                handler.postDelayed(()->recoverScreen(token),1500);return;
++            }
+             if(ad.visible || ad.target!=null) {
+                 // Reassessment is ad-first and non-actionable. Confirm with
+                 // a full scan before entering the actionable recovery loop.
+@@ -1022,6 +1083,11 @@
+         if(++transitionTries>3) { reassessUnfamiliar("Completion screen not recognized"); return; }
+         if(!ScreenCaptureService.requestTransition((screen,board,ad)->{
+             if(!continuousRunning || token!=continuousToken) return;
++            if(screen==FrameRecoveryRules.FRAME_UNAVAILABLE) {
++                forgetFrameEvidence();transitionTries=0;
++                showBubble("Waiting for fresh game capture...");
++                handler.postDelayed(()->checkCompletion(token),1500);return;
++            }
+             if(screen==CompletionDetector.LAST_CHANCE) {askForHelp("Last chance warning — please clear it",false);return;}
+             if(ad.visible || ad.target!=null) {
+                 handleAd(ad,()->continuousRunning && token==continuousToken,
+@@ -1070,7 +1136,8 @@
+         setCatState(R.drawable.cat_scanning);
+         if(!ScreenCaptureService.requestNextBoard()) {
+             scanInProgress=false;
+-            stopContinuous("Screen capture unavailable");
++            if(ScreenCaptureService.captureState()==2)beginFrameRecovery();
++            else askForHelp("Screen capture unavailable — re-enable Meowdoku capture",false);
+         }
+     }
+     // User explicitly requests this only when an ad panel is already open.
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -374,6 +374,16 @@
+                 "Verified drag-piece ad: accessible Ad closed + visible double-chevron":
+                 "Drag-piece ad: waiting for verified skip");
+             return new AdExitRules.Detection(true,playable,
++                AdExitRules.hasCountdown(scan.captions,scan.height),false);
++        }
++        // A central commercial destination, Visit Now CTA and independent
++        // upper-right Next glyph/label corroborate this reported end card.
++        // Never use a generic X, the URL or the CTA as its target.
++        if(ExploreNextRules.evidence(scan.captions,scan.width,scan.height)) {
++            AdExitRules.Target explore=ExploreNextRules.choose(scan.captions,scan.width,scan.height,scan.next);
++            DiagnosticReport.recognition("Game ad",scan,explore,explore!=null?
++                "Verified Ready to Explore end-card Next": "Explore end card; waiting for verified Next");
++            return new AdExitRules.Detection(true,explore,
+                 AdExitRules.hasCountdown(scan.captions,scan.height),false);
+         }
+         boolean compactEvidence=CompactAdRules.endCardEvidence(scan.captions,scan.width,scan.height,scan.cross,scan.compactEndCard);
+--- a/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+@@ -197,7 +197,8 @@
+         try {
+             recognizer=TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
+             read(recognizer,bitmap,scan);
+-            if(scan.homeAllowed && scan.labeledNext==null && !scan.rapidWrapper && !AdExitRules.hasEvidence(scan.captions,scan.width,scan.height) &&
++            if(scan.homeAllowed && scan.labeledNext==null && !scan.rapidWrapper &&
++                !ExploreNextRules.evidence(scan.captions,scan.width,scan.height) && !AdExitRules.hasEvidence(scan.captions,scan.width,scan.height) &&
+                 HomeScreenRules.choose(scan.captions,scan.width,scan.height)!=null) return scan;
+             if(AdExitRules.choose(scan.captions,scan.width,scan.height,null)==null) {
+                 // Small corner text is easier to recognize in the cropped header.
+--- a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
++++ b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+@@ -162,7 +162,7 @@
+         try {if(boardFrame!=null)before=boardFrame.copy(Bitmap.Config.ARGB_8888,false);}
+         catch(RuntimeException | OutOfMemoryError ignored){}
+         final Bitmap planImage=before;
+-        final StringBuilder body=new StringBuilder("Meowdoku Helper v0.64 diagnostic\n");
++        final StringBuilder body=new StringBuilder("Meowdoku Helper v0.65 diagnostic\n");
+         body.append("Captured at: ").append(new java.util.Date()).append('\n');
+         body.append("Reason: ").append(reason).append('\n');
+         body.append("Completed puzzles: ").append(completed).append("\nLast helper status: ").append(status).append('\n');
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/FrameRecoveryRules.java
+@@ -0,0 +1,30 @@
++package com.meowdoku.helper;
++
++/** Bounded recovery of the reader attached to the existing projection.
++ * No cached screenshot is actionable, and no display is recreated. */
++final class FrameRecoveryRules {
++    static final int FRAME_UNAVAILABLE=-1;
++    static final int MAX_READS=12, REFRESH_AFTER=4;
++    static final long REFRESH_COOLDOWN_MS=4000L;
++    static final String NO_FRAME="No fresh screen image received";
++    static final String HIDDEN="Selected capture is not visible";
++    enum Action { POLL, REPLACE_READER, UNAVAILABLE }
++
++    static Action decide(int misses,boolean tried,long now,long lastRefresh,boolean canRefresh) {
++        if(misses>=MAX_READS)return Action.UNAVAILABLE;
++        if(canRefresh && !tried && misses>=REFRESH_AFTER &&
++            (lastRefresh<0 || now-lastRefresh>=REFRESH_COOLDOWN_MS))
++            return Action.REPLACE_READER;
++        return Action.POLL;
++    }
++    static boolean temporary(String status) {
++        return status!=null && (status.startsWith(NO_FRAME) || status.startsWith(HIDDEN) ||
++            status.startsWith("No screen image received"));
++    }
++    static boolean terminal(String status) {
++        return status==null || status.startsWith("Screen capture stopped") ||
++            status.startsWith("Capture could not start") || status.startsWith("Could not start screen scan") ||
++            status.startsWith("Screen capture permission") || status.startsWith("No capture request") ||
++            status.startsWith("Screen capture test failed") || status.startsWith("Capture geometry");
++    }
++}
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/ExploreNextRules.java
+@@ -0,0 +1,60 @@
++package com.meowdoku.helper;
++
++import java.util.List;
++import java.util.regex.Pattern;
++
++/** The commercial "Ready to Explore?" end card from the v0.64 report.
++ * A central destination and CTA are evidence only, never tap targets. */
++final class ExploreNextRules {
++    static final String NEXT="explore-end-card-next";
++    private static final Pattern DOMAIN=Pattern.compile(
++        "^(?:https?://)?(?:[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\\.)+[a-z]{2,12}/?$");
++    private static float x(AdExitRules.Caption c){return (c.left+c.right)*.5f;}
++    private static float y(AdExitRules.Caption c){return (c.top+c.bottom)*.5f;}
++    private static boolean valid(AdExitRules.Caption c,int w,int h) {
++        return c.left>=0 && c.top>=0 && c.right<=w && c.bottom<=h &&
++            c.right>c.left && c.bottom>c.top;
++    }
++    private static boolean center(AdExitRules.Caption c,int w,int h) {
++        return valid(c,w,h) && x(c)>=w*.35f && x(c)<=w*.65f &&
++            c.right-c.left>=w*.09f && c.right-c.left<=w*.72f &&
++            c.bottom-c.top>=h*.007f && c.bottom-c.top<=h*.065f;
++    }
++    static boolean evidence(List<AdExitRules.Caption> captions,int w,int h) {
++        if(w<=0 || h<=w)return false;
++        for(AdExitRules.Caption p:captions) {
++            String prompt=AdExitRules.normalize(p.text);
++            if(!center(p,w,h) || y(p)<h*.38f || y(p)>h*.57f ||
++                !(prompt.equals("ready to explore?") || prompt.equals("ready to explore")))continue;
++            for(AdExitRules.Caption d:captions) {
++                if(!center(d,w,h) || !DOMAIN.matcher(AdExitRules.normalize(d.text)).matches() ||
++                    y(d)-y(p)<h*.008f || y(d)-y(p)>h*.075f)continue;
++                for(AdExitRules.Caption c:captions) {
++                    if(center(c,w,h) && AdExitRules.normalize(c.text).equals("visit now") &&
++                        y(c)-y(d)>=h*.018f && y(c)-y(d)<=h*.13f && y(c)<h*.75f)
++                        return true;
++                }
++            }
++        }
++        return false;
++    }
++    static AdExitRules.Target choose(List<AdExitRules.Caption> captions,int w,int h,AdExitRules.Target visual) {
++        if(!evidence(captions,w,h) || AdExitRules.hasCountdown(captions,h) ||
++            visual==null || !SkipNextRules.NEXT.equals(visual.label) ||
++            visual.width!=w || visual.height!=h ||
++            visual.x<w*.79f || visual.x>=w || visual.y<h*.03f || visual.y>h*.14f)return null;
++        for(AdExitRules.Caption c:captions) {
++            String s=AdExitRules.normalize(c.text);
++            if(!valid(c,w,h) || (c.accessible && !c.clickable) ||
++                !(s.equals("next") || s.equals("next →") || s.equals("next→") ||
++                  s.equals("next >") || s.equals("next > >") || s.equals("next ->")) ||
++                x(c)<w*.81f || x(c)>w*.97f || y(c)<h*.03f || y(c)>h*.14f ||
++                c.right-c.left<w*.045f || c.right-c.left>w*.22f ||
++                c.bottom-c.top<h*.004f || c.bottom-c.top>h*.045f)continue;
++            if(visual.x<c.left-w*.025f || visual.x>c.right+w*.025f ||
++                Math.abs(visual.y-y(c))>h*.018f)continue;
++            return new AdExitRules.Target(NEXT,x(c),y(c),w,h,105);
++        }
++        return null;
++    }
++}

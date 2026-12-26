@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper 0.64
+name: Build Meowdoku Helper 0.65
 
 on:
   workflow_dispatch:
@@ -2033,11 +2033,12 @@ jobs:
           patch --batch --forward --fuzz=0 -p1 < patches/multilingual-reports-62.patch
           patch --batch --forward --fuzz=0 -p1 < patches/drag-piece-ad-63.patch
           patch --batch --forward --fuzz=0 -p1 < patches/first-cat-diagnostics-64.patch
-          mkdir -p /tmp/meow-v64-tests
+          patch --batch --forward --fuzz=0 -p1 < patches/capture-recovery-65.patch
+          mkdir -p /tmp/meow-v65-tests
           root=app/src/main/java/com/meowdoku/helper
-          javac -d /tmp/meow-v64-tests "$root"/{AdExitRules,AdBackRecovery,PlacementRecovery,PlayableAdFlow,StoreExitRules,HomeScreenRules,SkipNextRules,FastPlayableRules,CaptureFrameRules,CompactAdRules,RapidNextRules,StallWatchdog,CircleSkipRules,ReportNoticeRules,HelpRecoveryRules,FooterCloseRules,PlayablePuzzleExitRules,BoardReadyRules,FirstCatRecovery}.java tests/*.java
+          javac -d /tmp/meow-v65-tests "$root"/{AdExitRules,AdBackRecovery,PlacementRecovery,PlayableAdFlow,StoreExitRules,HomeScreenRules,SkipNextRules,FastPlayableRules,CaptureFrameRules,CompactAdRules,RapidNextRules,StallWatchdog,CircleSkipRules,ReportNoticeRules,HelpRecoveryRules,FooterCloseRules,PlayablePuzzleExitRules,BoardReadyRules,FirstCatRecovery,FrameRecoveryRules,ExploreNextRules}.java tests/*.java
           for test in tests/*Test.java; do
-            java -cp /tmp/meow-v64-tests com.meowdoku.helper."$(basename "$test" .java)"
+            java -cp /tmp/meow-v65-tests com.meowdoku.helper."$(basename "$test" .java)"
           done
 
       - name: Build APK
