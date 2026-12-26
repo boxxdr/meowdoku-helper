@@ -1,0 +1,612 @@
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 63
+-        versionName '0.63'
++        versionCode 64
++        versionName '0.64'
+     }
+ }
+ 
+--- a/app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java
++++ b/app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java
+@@ -15,6 +15,7 @@
+         public float leftFraction, topFraction, sideFraction;
+         public int screenWidth, screenHeight;
+         public double quality;
++        int[] appearance, lives;
+     }
+ 
+     private static class Sample {
+@@ -42,16 +43,16 @@
+         solveNanos.get()[0] = 0;
+         progress.accept("Counting puzzle squares...");
+         Result seven = detectSeven(bitmap, progress);
+-        if (seven != null) return seven;
++        if (seven != null) return describe(bitmap, seven);
+         int detected = detectSize(bitmap);
+         if (detected >= 8) {
+             Result direct = detectDirect(detected, bitmap, progress);
+-            if (direct != null) return direct;
++            if (direct != null) return describe(bitmap, direct);
+         }
+         for (int size=8; size<=12; size++) {
+             if (size == detected) continue;
+             Result direct = detectDirect(size, bitmap, progress);
+-            if (direct != null) return direct;
++            if (direct != null) return describe(bitmap, direct);
+         }
+         return null;
+     }
+@@ -67,9 +68,35 @@
+                 previous.topFraction * bitmap.getHeight(),
+                 previous.sideFraction * bitmap.getWidth());
+             if (candidate != null && java.util.Arrays.equals(candidate.regions, previous.regions))
+-                return candidate;
++                return describe(bitmap, candidate);
+         }
+         return analyze(bitmap);
++    }
++
++    // Small visual fingerprints of the grid, the cat-indicator strip just
++    // above it, and the life-counter area. Ignore the changing banner ad.
++    // The solver itself is unchanged.
++    private static Result describe(Bitmap b, Result result) {
++        int w=b.getWidth(),h=b.getHeight(),n=result.size;
++        double side=result.sideFraction*w, left=result.leftFraction*w;
++        double top=result.topFraction*h,cell=side/n;
++        int[] signature=new int[BoardReadyRules.TRAY_SAMPLES+n*n];
++        int i=0;
++        for(int row=0;row<3;row++)for(int col=0;col<20;col++)
++            signature[i++]=pixel(b,left+side*(.16+.68*(col+.5)/20),
++                top-cell*(.22+.16*row));
++        for(int row=0;row<n;row++)for(int col=0;col<n;col++)
++            signature[i++]=pixel(b,left+(col+.5)*cell,top+(row+.5)*cell);
++        int[] lives=new int[60];
++        i=0;
++        for(int row=0;row<5;row++)for(int col=0;col<12;col++)
++            lives[i++]=pixel(b,w*(.36+.28*(col+.5)/12),h*(.122+.042*(row+.5)/5));
++        result.appearance=signature;result.lives=lives;
++        return result;
++    }
++    private static int pixel(Bitmap b,double x,double y) {
++        return b.getPixel(Math.max(0,Math.min(b.getWidth()-1,(int)x)),
++            Math.max(0,Math.min(b.getHeight()-1,(int)y)));
+     }
+ 
+     // Count regular coloured tile runs, separated by near-white gutters.
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -178,6 +178,8 @@
+                     board.size=n; board.solution=columns;
+                     board.regions=intent.getIntArrayExtra("regions");
+                     board.fixedColumns=intent.getIntArrayExtra("fixedColumns");
++                    board.appearance=intent.getIntArrayExtra("appearance");
++                    board.lives=intent.getIntArrayExtra("lives");
+                     board.leftFraction=left; board.topFraction=top; board.sideFraction=side;
+                     board.screenWidth=screenWidth; board.screenHeight=screenHeight;
+                     singleAdRecovery=false; singleAdToken++;
+@@ -569,7 +571,8 @@
+     private boolean retryBackoff;
+     private int verificationToken, verificationChecks;
+     private boolean preflightPending;
+-    private int firstRow=-1,firstColumn=-1,firstMisses;
++    private int firstRow=-1,firstColumn=-1;
++    private FirstCatRecovery firstRecovery;
+     private int[] completedRegions;
+     private BoardAnalyzer.Result verificationBoard, changedBoard;
+     private PlacementRecovery recovery;
+@@ -578,7 +581,7 @@
+     private void invalidateVerification() {
+         verifyingPlacement=false; retryBackoff=false; verificationToken++; resetAdState();
+         verificationBoard=null; recovery=null; changedBoard=null; placementSummary=null;
+-        preflightPending=false; firstRow=-1; firstColumn=-1; firstMisses=0;
++        preflightPending=false; firstRow=-1; firstColumn=-1; firstRecovery=null;
+     }
+ 
+     private void stopVerification(String reason) {
+@@ -605,8 +608,8 @@
+         phase=5; scanInProgress=true; autoArmed=false; navigationTaps=0;
+         // Do not tap from the first recognition. Confirm against a new frame
+         // using the full locator, not the previous grid geometry.
+-        preflightPending=true; firstRow=-1; firstColumn=-1; firstMisses=0;
+-        scheduleVerification(verificationToken,150);
++        preflightPending=true; firstRow=-1; firstColumn=-1; firstRecovery=null;
++        scheduleVerification(verificationToken,BoardReadyRules.INITIAL_SETTLE_MS);
+     }
+ 
+     private void scheduleVerification(int token,long delay) {
+@@ -621,7 +624,7 @@
+         if(!AutoPlaceService.available() || ScreenCaptureService.captureState()!=2) {
+             stopVerification("Capture or accessibility permission unavailable"); return;
+         }
+-        if(!persistentRunning && ++verificationChecks>12) {
++        if(!persistentRunning && ++verificationChecks>24) {
+             askForHelp("Could not verify all cats — please check the board",true); return;
+         }
+         if(!AutoPlaceService.gameVisible()) {
+@@ -640,6 +643,7 @@
+                 askForHelp("Last chance warning — please clear it",false);return;
+             }
+             if(ad.visible || ad.target!=null) {
++                if(firstRecovery!=null)firstRecovery.interrupt();
+                 handleAd(ad,()->verifyingPlacement && token==verificationToken,
+                     ()->scheduleVerification(token,0),()->askForHelp("Ad close could not be verified",false));
+                 return;
+@@ -651,6 +655,7 @@
+                 return;
+             }
+             if(screen!=CompletionDetector.NONE) {
++                if(firstRecovery!=null)firstRecovery.interrupt();
+                 changedBoard=null; retryBackoff=false;
+                 if(continuousRunning) navigateInterstitial(continuousToken,screen);
+                 else scheduleVerification(token,1000);
+@@ -658,13 +663,17 @@
+             }
+             if(board==null) {
+                 changedBoard=null; retryBackoff=false;
+-                if(firstRow>=0 && ++firstMisses>=2) {
+-                    askForHelp("First cat could not be verified — please check the screen",true);return;
++                if(firstRecovery!=null) {
++                    DiagnosticReport.event("First cat verification: no clear fresh board; checking again");
++                    if(firstRecovery.noFrame()==FirstCatRecovery.Decision.STOP) {
++                        askForHelp("First cat could not be verified — no clear fresh board",true);return;
++                    }
+                 }
+                 scheduleVerification(token,1000);
+                 return;
+             }
+             if(!recovery.sameBoard(board.size,board.regions)) {
++                if(firstRecovery!=null)firstRecovery.interrupt();
+                 // Never retry positions from the old board on a different layout.
+                 // Require a second clear, independently captured board before
+                 // handing a changed puzzle back to continuous mode.
+@@ -685,25 +694,44 @@
+                 if(board.fixedColumns==null || board.solution==null) {
+                     scheduleVerification(token,750);return;
+                 }
++                if(!BoardReadyRules.stable(verificationBoard.appearance,board.appearance) ||
++                    !BoardReadyRules.samePositions(verificationBoard.fixedColumns,board.fixedColumns)) {
++                    DiagnosticReport.event("Board appearance still changing; waiting for animation");
++                    verificationBoard=board;
++                    scheduleVerification(token,BoardReadyRules.RETRY_SETTLE_MS);return;
++                }
+                 preflightPending=false;
+                 verificationBoard=board;
+                 recovery=new PlacementRecovery(board.size,board.regions,board.solution,board.fixedColumns);
+                 firstRow=HelpRecoveryRules.firstMissing(board.solution);
+                 if(firstRow<0) {verifiedComplete();return;}
+-                firstColumn=board.solution[firstRow];firstMisses=0;
++                firstColumn=board.solution[firstRow];
++                firstRecovery=new FirstCatRecovery(firstRow,firstColumn,board.fixedColumns,board.lives);
+                 int[] first=new int[board.size];java.util.Arrays.fill(first,-1);
+                 first[firstRow]=firstColumn;
+                 placeBatch(board,first,token);
+                 return;
+             }
+-            if(firstRow>=0) {
+-                if(!HelpRecoveryRules.accepted(firstRow,firstColumn,board.fixedColumns)) {
+-                    DiagnosticReport.event("First cat not confirmed at row "+firstRow+", column "+firstColumn);
+-                    if(++firstMisses>=2) {askForHelp("First cat was not accepted — please check the board",true);return;}
+-                    scheduleVerification(token,750);return;
++            if(firstRecovery!=null) {
++                FirstCatRecovery.Decision decision=firstRecovery.observe(board.fixedColumns,
++                    board.solution,board.appearance,board.lives);
++                if(decision==FirstCatRecovery.Decision.STOP) {
++                    askForHelp("First cat not accepted or board/lives changed — please check the board",true);return;
++                }
++                if(decision==FirstCatRecovery.Decision.WAIT) {
++                    DiagnosticReport.event("First cat not confirmed at row "+firstRow+", column "+firstColumn+"; checking again");
++                    scheduleVerification(token,BoardReadyRules.RETRY_SETTLE_MS);return;
++                }
++                if(decision==FirstCatRecovery.Decision.RETRY) {
++                    DiagnosticReport.event("First cat retry "+firstRecovery.retries()+"/"+FirstCatRecovery.MAX_RETRIES+
++                        " on two matching clear frames");
++                    verificationBoard=board;
++                    int[] first=new int[board.size];java.util.Arrays.fill(first,-1);first[firstRow]=firstColumn;
++                    placeBatch(board,first,token);return;
+                 }
+                 DiagnosticReport.event("First cat confirmed");
+-                firstRow=-1; firstColumn=-1;
++                firstRow=-1; firstColumn=-1; firstRecovery=null;
++                verificationChecks=0;
+             }
+             int before=recovery.confirmedCount();
+             int[] missing=recovery.missing(board.fixedColumns);
+@@ -781,7 +809,7 @@
+         },()->{
+             // Gesture completion (or interruption) is not proof of placement.
+             // An explicit stop invalidates the token before cancelling gestures.
+-            scheduleVerification(token,350);
++            scheduleVerification(token,firstRecovery!=null?BoardReadyRules.RETRY_SETTLE_MS:350);
+         })) setCatState(R.drawable.cat_happy);
+         else scheduleVerification(token,1000);
+     }
+@@ -1529,7 +1557,7 @@
+     public void onDestroy() {
+         destroyed=true; watchdogClock.shutdownNow();
+         cancelHelp();
+-        DiagnosticReport.monitor(false);
++        DiagnosticReport.endSession();
+         AutoPlaceService.cancelStoreRecovery();
+         continuousRunning=false; continuousToken++;
+         singleAdRecovery=false; singleAdToken++;
+--- a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
++++ b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+@@ -21,13 +21,15 @@
+     private static final String DIR="detective-diagnostics";
+     private static final String PREFIX="meowdoku-diagnostic-";
+     private static final ArrayDeque<String> events=new ArrayDeque<>();
+-    private static boolean monitoring;
++    private static boolean monitoring,sessionOpen;
+     private static long reportSerial;
+     private static final java.util.concurrent.ExecutorService writer=java.util.concurrent.Executors.newSingleThreadExecutor();
+     private static ReportNoticeRules.Session session;
+     private static String sessionId;
+     private static final java.util.Map<String,Integer> reportNotices=new java.util.HashMap<>();
+     static synchronized void beginSession() {
++        clearCache();
++        monitoring=false;sessionOpen=true;
+         session=new ReportNoticeRules.Session();
+         reportNotices.clear();
+         sessionId=java.util.UUID.randomUUID().toString();
+@@ -42,7 +44,8 @@
+     static synchronized void acknowledge(String id,int through) {
+         if(id!=null && id.equals(sessionId))acknowledge(through);
+     }
+-    private static long lastFrameAt=-1;
++    private static long lastFrameAt=-1,lastPlanAt=-1;
++    private static String lastFrameSource="No permitted frame";
+     private static String cachedCapture="Capture state not observed",cachedAccess="Accessibility state not observed";
+     static synchronized void captureState(String capture,String access) {
+         if(monitoring){cachedCapture=capture;cachedAccess=access;}
+@@ -66,23 +69,32 @@
+             "\nRegions: "+Arrays.toString(result.regions)+
+             "\nExisting cats: "+Arrays.toString(result.fixedColumns)+
+             "\nProposed columns (zero-based): "+Arrays.toString(result.solution);
++        lastPlanAt=SystemClock.elapsedRealtime();
+         event("Saved board and solution plan");
+     }
+     private static String recognition="No recognition yet";
+     private static long lastRecognitionAt=-1;
++    // Pause capture, but do NOT erase the evidence when the user stops or
++    // the watchdog pauses for help. Clear only when the overlay session ends
++    // or a new overlay session explicitly begins.
+     static synchronized void monitor(boolean active) {
+-        if(monitoring==active)return;
+-        monitoring=active;
++        monitoring=sessionOpen && active;
++    }
++    static synchronized void endSession() {
++        monitoring=false;sessionOpen=false;clearCache();
++    }
++    private static void clearCache() {
+         if(lastFrame!=null){lastFrame.recycle();lastFrame=null;}
+         if(boardFrame!=null){boardFrame.recycle();boardFrame=null;}
+         boardPlan="No verified placement plan";
+-        lastFrameAt=-1;lastRecognitionAt=-1;recognition="No recognition yet";
++        lastFrameAt=-1;lastPlanAt=-1;lastRecognitionAt=-1;recognition="No recognition yet";
++        lastFrameSource="No permitted frame";
+         cachedCapture="Capture state not observed";cachedAccess="Accessibility state not observed";
+         events.clear();
+     }
+     static synchronized void event(String s) {
+-        if(!monitoring || s==null)return;
+-        if(events.size()>=45)events.removeFirst();
++        if(!sessionOpen || s==null)return;
++        if(events.size()>=80)events.removeFirst();
+         events.addLast(SystemClock.elapsedRealtime()+" ms: "+s.replace('\n',' '));
+     }
+     static synchronized void recognition(String source,AdExitDetector.Scan scan,
+@@ -109,19 +121,24 @@
+         recognition=b.toString();lastRecognitionAt=SystemClock.elapsedRealtime();
+         event(source+": "+reason);
+     }
+-    // Remember only failed-board/ad analysis, not every successful puzzle.
+-    // A single copy in RAM, rate limited, is freed when the helper stops.
+-    static synchronized void remember(Bitmap b) { remember(b,false); }
+-    static synchronized void remember(Bitmap b,boolean force) {
+-        long now=SystemClock.elapsedRealtime();
+-        if(!monitoring || b==null || b.isRecycled() ||
+-            (!force && lastFrameAt>=0 && now-lastFrameAt<2000))return;
+-        try {
+-            Bitmap copy=b.copy(Bitmap.Config.ARGB_8888,false);
+-            if(copy==null)return;
+-            if(lastFrame!=null)lastFrame.recycle();
+-            lastFrame=copy;lastFrameAt=now;
+-        } catch(RuntimeException | OutOfMemoryError ignored){}
++    // One rate-limited permitted frame in RAM. Never used for automatic
++    // taps or verification. Retained across stop/help for manual reports.
++    static synchronized boolean wantsFrame() {
++        return monitoring && (lastFrameAt<0 || SystemClock.elapsedRealtime()-lastFrameAt>=500);
++    }
++    static synchronized void remember(Bitmap b,String source) {
++        if(!wantsFrame() || b==null || b.isRecycled())return;
++        try {cacheOwned(b.copy(Bitmap.Config.ARGB_8888,false),source);}
++        catch(RuntimeException | OutOfMemoryError ignored){}
++    }
++    static synchronized void cacheOwned(Bitmap b,String source) {
++        if(b==null)return;
++        if(!monitoring || b.isRecycled()) {
++            if(!b.isRecycled())b.recycle();
++            return;
++        }
++        if(lastFrame!=null)lastFrame.recycle();
++        lastFrame=b;lastFrameAt=SystemClock.elapsedRealtime();lastFrameSource=source;
+     }
+     static synchronized void save(Context context,Bitmap fresh,String frameState,String status,int completed,
+             String captureState,String accessState,String reason) {
+@@ -135,7 +152,8 @@
+         if(selected==null && lastFrame!=null) {
+             try {
+                 selected=lastFrame.copy(Bitmap.Config.ARGB_8888,false);
+-                if(selected!=null)source+="\nLast analyzed frame saved instead; age="+(now-lastFrameAt)+" ms (not a live screenshot).";
++                if(selected!=null)source+="\nLast permitted captured frame saved instead ("+lastFrameSource+
++                    "); age="+(now-lastFrameAt)+" ms (cached, not a live screenshot).";
+             } catch(RuntimeException | OutOfMemoryError ignored){}
+         }
+         if(selected==null)source+="\nNo image available. This report contains only metadata.";
+@@ -144,12 +162,13 @@
+         try {if(boardFrame!=null)before=boardFrame.copy(Bitmap.Config.ARGB_8888,false);}
+         catch(RuntimeException | OutOfMemoryError ignored){}
+         final Bitmap planImage=before;
+-        final StringBuilder body=new StringBuilder("Meowdoku Helper v0.63 diagnostic\n");
++        final StringBuilder body=new StringBuilder("Meowdoku Helper v0.64 diagnostic\n");
+         body.append("Captured at: ").append(new java.util.Date()).append('\n');
+         body.append("Reason: ").append(reason).append('\n');
+         body.append("Completed puzzles: ").append(completed).append("\nLast helper status: ").append(status).append('\n');
+         body.append(captureState).append('\n').append(accessState).append('\n').append(source).append('\n');
+         body.append("Last recognition age: ").append(lastRecognitionAt<0?"none":(now-lastRecognitionAt)+" ms").append("\n");
++        body.append("Last board plan age: ").append(lastPlanAt<0?"none":(now-lastPlanAt)+" ms").append("\n");
+         body.append(boardPlan).append("\n").append(recognition).append("\nRecent decisions:\n");
+         for(String e:events)body.append(e).append('\n');
+         if(owner!=null)owner.queued();
+--- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
++++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+@@ -56,7 +56,7 @@
+         if(a==null || a.finished || a.busy || a.reader==null || !AutoPlaceService.gameVisible()) return false;
+         a.verificationBoard=previous;
+         // Drain a buffered old frame before any new verification.
+-        try (Image stale=a.reader.acquireLatestImage()) { } catch(Exception ignored) { }
++        a.drainForDiagnostics();
+         a.verificationCallback=cb;
+         a.busy=true; a.awaitingFrame=true; a.attempts=0;
+         a.handler.postDelayed(a::readImage,150);
+@@ -92,7 +92,7 @@
+         if(a==null || a.finished || a.busy || !AutoPlaceService.gameVisible()) return false;
+         a.transitionCallback=cb; a.lightweightAdProbe=light; a.fastBadgeProbe=fast;
+         a.busy=true; a.awaitingFrame=true; a.attempts=0;
+-        try (Image stale=a.reader.acquireLatestImage()) { } catch(Exception ignored) { }
++        a.drainForDiagnostics();
+         a.handler.postDelayed(a::readImage,fast?85:150);
+         return true;
+     }
+@@ -115,7 +115,7 @@
+         if(window<0) return false;
+         a.storeCallback=cb; a.storeWindowId=window;
+         a.busy=true; a.awaitingFrame=true; a.attempts=0;
+-        try(Image stale=a.reader.acquireLatestImage()) {} catch(Exception ignored) {}
++        a.drainForDiagnostics();
+         a.handler.postDelayed(a::readImage,180);
+         return true;
+     }
+@@ -260,16 +260,25 @@
+                 reader.getSurface(), null, handler);
+ 
+             reader.setOnImageAvailableListener(r -> {
+-                if (!awaitingFrame) {
+-                    try (Image unused = r.acquireLatestImage()) { }
+-                    catch (Exception ignored) { }
+-                }
++                if (!awaitingFrame && !finished && reader==r) drainForDiagnostics();
+             }, handler);
+             active = this;
+             if (prepareOnly) { busy = true; awaitingFrame = true; attempts = 0; handler.postDelayed(this::readImage, 350); } else scan();
+         } catch (Exception e) {
+             finish("Could not start screen scan: " + e.getMessage());
+         }
++    }
++
++    private void drainForDiagnostics() {
++        if(reader==null)return;
++        try(Image img=reader.acquireLatestImage()) {
++            if(img!=null && captureVisible && DiagnosticReport.wantsFrame() &&
++                AutoPlaceService.diagnosticFrameAllowed()) {
++                Bitmap raw=copyImage(img);
++                // Ownership is transferred (or recycled on rejection).
++                DiagnosticReport.cacheOwned(raw,"Idle ImageReader frame");
++            }
++        } catch(RuntimeException | OutOfMemoryError ignored) {}
+     }
+ 
+     private static Bitmap copyImage(Image image) {
+@@ -300,13 +309,13 @@
+                 "; reader="+a.reader.getWidth()+"x"+a.reader.getHeight()+"; mapped="+a.mappingReady+
+                 "; busy="+a.busy+"; awaiting="+a.awaitingFrame;
+             if(!AutoPlaceService.diagnosticFrameAllowed())source="Foreground is not a verified game/ad window; new capture withheld";
++            else if(!a.captureVisible)source="Android reports selected capture hidden; fresh capture withheld";
+             else if(a.busy&&a.awaitingFrame)source="Capture request in flight; no competing image read";
+             else {
+                 try(Image img=a.reader.acquireLatestImage()) {
+                     if(img!=null) {
+                         fresh=copyImage(img);
+-                        source=a.captureVisible?"Raw ImageReader buffer at diagnostic time":
+-                            "Raw ImageReader buffer while Android reports capture hidden (may be stale)";
++                        source="Freshly acquired raw ImageReader buffer at diagnostic time";
+                     } else source="ImageReader returned no image";
+                 } catch(Exception e) {source="ImageReader unavailable: "+e.getClass().getSimpleName();}
+                 catch(OutOfMemoryError e){source="Image copy unavailable: insufficient memory";}
+@@ -356,6 +365,7 @@
+                 if (++attempts < 12) {
+                     handler.postDelayed(this::readImage, 250);
+                 } else {
++                    DiagnosticReport.event("ImageReader supplied no fresh image after "+attempts+" attempts");
+                     if (prepareOnly) finish("Screen capture test failed. Please try again."); else report("No screen image received. Please try again.");
+                 }
+                 return;
+@@ -377,6 +387,9 @@
+             }
+             Bitmap raw=copyImage(image);
+             final Bitmap screenshot=storeCallback!=null?raw:normalizeCapture(raw);
++            // Cache permitted capture on the reader handler, BEFORE any OCR
++            // or solver worker that might stall or finish out of order.
++            if(diagnosticAllowed) DiagnosticReport.remember(screenshot==null?raw:screenshot,"Analysis frame");
+             if(screenshot==null) {
+                 raw.recycle(); mappingReady=false;
+                 image.close();image=null;
+@@ -391,7 +404,6 @@
+                 }
+                 new Thread(()->{
+                     try {
+-                        if(diagnosticAllowed) DiagnosticReport.remember(screenshot);
+                         AdExitDetector.Scan ad=AdExitDetector.inspectStore(screenshot);
+                         handler.post(()->deliverStore(ad,window));
+                     } catch(Throwable e) {
+@@ -408,7 +420,6 @@
+                 final BoardAnalyzer.Result previous=verificationBoard;
+                 new Thread(() -> {
+                     try {
+-                        if(diagnosticAllowed) DiagnosticReport.remember(screenshot);
+                         int screen=CompletionDetector.detect(screenshot);
+                         BoardAnalyzer.Result board=screen==CompletionDetector.NONE &&
+                             !CompletionDetector.dim(screenshot) ?
+@@ -416,7 +427,6 @@
+                         AdExitDetector.Scan ad=screen==CompletionDetector.NONE && board==null ?
+                             AdExitDetector.inspect(screenshot):null;
+                         if(diagnosticAllowed) {
+-                            DiagnosticReport.remember(screenshot,true);
+                             if(previous==null && board!=null)DiagnosticReport.plan(screenshot,board);
+                         }
+                         handler.post(() -> deliverVerification(screen,board,ad));
+@@ -434,11 +444,9 @@
+                 final boolean light=lightweightAdProbe,fast=fastBadgeProbe;
+                 new Thread(() -> {
+                     try {
+-                        if(diagnosticAllowed) DiagnosticReport.remember(screenshot);
+                         if(fast) {
+                             AdExitDetector.Scan ad=AdExitDetector.inspectFastBadge(screenshot);
+-                            if(diagnosticAllowed) DiagnosticReport.remember(screenshot);
+-                            handler.post(()->deliverTransition(CompletionDetector.NONE,null,ad));
++                                handler.post(()->deliverTransition(CompletionDetector.NONE,null,ad));
+                             return;
+                         }
+                         int screen=CompletionDetector.detect(screenshot);
+@@ -457,7 +465,6 @@
+                         if(screen==CompletionDetector.NONE && board==null && ad==null)
+                             ad=AdExitDetector.inspect(screenshot);
+                         final AdExitDetector.Scan resultAd=board==null?ad:null;
+-                        if(resultAd!=null && diagnosticAllowed) DiagnosticReport.remember(screenshot);
+                         handler.post(() -> deliverTransition(screen,board,resultAd));
+                     } catch(Throwable e) {
+                         android.util.Log.w("MeowdokuHelper","Transition scan failed",e);
+@@ -484,9 +491,6 @@
+             image = null;
+             new Thread(() -> {
+                 try {
+-                    // Capture the last permitted frame BEFORE recognition so
+-                    // even an OCR or board-analysis stall leaves evidence.
+-                    if(diagnosticAllowed)DiagnosticReport.remember(screenshot);
+                     AdExitDetector.Scan circular=lookForAd?AdExitDetector.inspectCircularVideo(screenshot):null;
+                     BoardAnalyzer.Result result = circular!=null || requireNewBoard &&
+                         (CompletionDetector.dim(screenshot) ||
+@@ -494,7 +498,6 @@
+                         BoardAnalyzer.analyze(screenshot, message -> handler.post(() -> { if (!finished && busy) progress(message); }));
+                     if (result == null || result.solution == null) {
+                         AdExitDetector.Scan ad=circular!=null?circular:lookForAd ? AdExitDetector.inspect(screenshot):null;
+-                        if(diagnosticAllowed) DiagnosticReport.remember(screenshot);
+                         handler.post(() -> {
+                             if (finished || !busy) return;
+                             AdExitRules.Detection detection=AutoPlaceService.adDetection(ad);
+@@ -509,8 +512,7 @@
+                             progress("Looking for puzzle ("+(retryCount+1)+"/3)...");
+                             handler.postDelayed(() -> {
+                                 if (finished || !busy || reader == null) return;
+-                                try (Image stale = reader.acquireLatestImage()) { }
+-                                catch (Exception ignored) { }
++                                drainForDiagnostics();
+                                 attempts = 0;
+                                 awaitingFrame = true;
+                                 handler.postDelayed(this::readImage, 50);
+@@ -585,6 +587,8 @@
+                 solution.putExtra("columns", result.solution);
+                 solution.putExtra("regions", result.regions);
+                 solution.putExtra("fixedColumns", result.fixedColumns);
++                solution.putExtra("appearance",result.appearance);
++                solution.putExtra("lives",result.lives);
+                 solution.putExtra("left", result.leftFraction);
+                 solution.putExtra("top", result.topFraction);
+                 solution.putExtra("side", result.sideFraction);
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/BoardReadyRules.java
+@@ -0,0 +1,28 @@
++package com.meowdoku.helper;
++
++import java.util.Arrays;
++
++/** Fresh-frame stability, independent of Android and the mathematical solver. */
++final class BoardReadyRules {
++    static final int TRAY_SAMPLES=60;
++    static final long INITIAL_SETTLE_MS=650, RETRY_SETTLE_MS=500;
++    private static double change(int[] a,int[] b,int start,int end) {
++        if(a==null || b==null || a.length!=b.length || end>a.length || end<=start)
++            return Double.POSITIVE_INFINITY;
++        long difference=0;
++        for(int i=start;i<end;i++)for(int shift=0;shift<=16;shift+=8)
++            difference+=Math.abs(((a[i]>>shift)&255)-((b[i]>>shift)&255));
++        return difference/(3.0*(end-start));
++    }
++    static boolean stable(int[] a,int[] b) {
++        return a!=null && a.length>TRAY_SAMPLES &&
++            change(a,b,0,TRAY_SAMPLES)<=7 &&
++            change(a,b,TRAY_SAMPLES,a.length)<=5;
++    }
++    static boolean livesUnchanged(int[] a,int[] b) {
++        return a!=null && change(a,b,0,a.length)<=5;
++    }
++    static boolean samePositions(int[] a,int[] b) {
++        return a!=null && b!=null && Arrays.equals(a,b);
++    }
++}
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/FirstCatRecovery.java
+@@ -0,0 +1,37 @@
++package com.meowdoku.helper;
++
++/** Never resend a first-cat gesture on an unseen, changed, or ambiguous board. */
++final class FirstCatRecovery {
++    static final int MAX_RETRIES=3, MAX_UNCERTAIN=3;
++    enum Decision { WAIT, RETRY, ACCEPTED, STOP }
++    private final int row,col;
++    private final int[] before,lives;
++    private int retries,uncertain;
++    private int[] previousMissing;
++    FirstCatRecovery(int row,int col,int[] before,int[] lives) {
++        this.row=row;this.col=col;this.before=before.clone();
++        this.lives=lives==null?null:lives.clone();
++    }
++    void interrupt() {previousMissing=null;uncertain=0;}
++    Decision noFrame() {
++        previousMissing=null;
++        return ++uncertain>=MAX_UNCERTAIN?Decision.STOP:Decision.WAIT;
++    }
++    Decision observe(int[] fixed,int[] solution,int[] appearance,int[] currentLives) {
++        if(fixed==null || fixed.length!=before.length || solution==null ||
++            solution.length!=before.length || appearance==null)return noFrame();
++        if(fixed[row]==col) return Decision.ACCEPTED;
++        if(!BoardReadyRules.samePositions(before,fixed) || solution[row]!=col ||
++                !BoardReadyRules.livesUnchanged(lives,currentLives))return Decision.STOP;
++        uncertain=0;
++        // Require TWO clear matching empty-cell frames since the most recent
++        // attempt. Never retry merely because no image arrived.
++        boolean stable=BoardReadyRules.stable(previousMissing,appearance);
++        previousMissing=appearance.clone();
++        if(!stable)return Decision.WAIT;
++        if(retries>=MAX_RETRIES)return Decision.STOP;
++        retries++;previousMissing=null;
++        return Decision.RETRY;
++    }
++    int retries() {return retries;}
++}
