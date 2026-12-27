@@ -1,0 +1,375 @@
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 87
+-        versionName '0.87'
++        versionCode 88
++        versionName '0.88'
+     }
+ }
+ 
+--- a/app/src/main/java/com/meowdoku/helper/AdExitRules.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+@@ -19,7 +19,7 @@
+         final float x,y;
+         final int width,height;
+         final int priority;
+-        final boolean visualSkip;
++        final boolean visualSkip,visualClose;
+         Target(String label,float x,float y,int width,int height,int priority) {
+             this(label,x,y,width,height,priority,null);
+         }
+@@ -27,8 +27,13 @@
+             this(label,x,y,width,height,priority,identity,false);
+         }
+         Target(String label,float x,float y,int width,int height,int priority,String identity,boolean visualSkip) {
++            this(label,x,y,width,height,priority,identity,visualSkip,false);
++        }
++        Target(String label,float x,float y,int width,int height,int priority,String identity,boolean visualSkip,boolean visualClose) {
+             this.label=label; this.x=x; this.y=y; this.width=width; this.height=height;
+-            this.priority=priority;this.identity=identity;this.visualSkip=visualSkip;
++            this.priority=priority;this.identity=identity;this.visualSkip=visualSkip;this.visualClose=visualClose;
++        }
++        boolean visualWebsiteExit(){return visualSkip||visualClose;
+         }
+         boolean same(Target other) {
+             return other!=null && label.equals(other.label) && java.util.Objects.equals(identity,other.identity) &&
+@@ -440,14 +445,18 @@
+         private int websiteAxAttempts;
+         private boolean websiteTouchUsed,websiteTouchAuthorized;
+         boolean websiteTouchAuthorized(){return websiteTouchAuthorized;}
+-        void noteWebsiteSkipAxAttempt(){if(websiteSkipLast!=null&&!websiteTouchAuthorized)websiteAxAttempts++;}
++        void noteWebsiteExitAxAttempt(){if(websiteSkipLast!=null&&!websiteTouchAuthorized)websiteAxAttempts++;}
++        void noteWebsiteSkipAxAttempt(){noteWebsiteExitAxAttempt();}
+         // AX acknowledgement is not evidence that the screen advanced. Keep
+         // the first semantic action, then permit one touch only if the same
+-        // enabled Skip and visible glyph survive two post-action fresh frames.
++        // enabled Skip or Close and its matching glyph survive two fresh post-action frames.
+         // A second AX attempt remains available if the glyph cannot be verified.
+         int observeWebsiteSkip(Target target,Evidence evidence,long now) {
++            return observeWebsiteExit(target,evidence,now);
++        }
++        int observeWebsiteExit(Target target,Evidence evidence,long now) {
+             websiteTouchAuthorized=false;
+-            if(!WebsiteAdRules.skip(target)||evidence==null||evidence.scope==null||
++            if(!WebsiteAdRules.accessibleTarget(target)||evidence==null||evidence.scope==null||
+                 evidence.scope.window<0||evidence.timestamp<0||now<evidence.at||
+                 now-evidence.at>RECOVERY_EVIDENCE_MS){forgetPending();return WAIT;}
+             if(websiteSkipLast!=null&&(!websiteSkipLast.same(target)||
+@@ -463,13 +472,13 @@
+                 if(!pending.same(target))forgetPending();return WAIT;
+             }
+             if(pending==null||!pending.same(target)) {
+-                if(websiteAxAttempts>=2&&!target.visualSkip){forgetPending();return BLOCKED;}
++                if(websiteAxAttempts>=2&&!target.visualWebsiteExit()){forgetPending();return BLOCKED;}
+                 pending=target;pendingEvidence=evidence;return WAIT;
+             }
+-            boolean touch=websiteAxAttempts>0&&pending.visualSkip&&target.visualSkip;
++            boolean touch=websiteAxAttempts>0&&pending.visualWebsiteExit()&&target.visualWebsiteExit();
+             if(!touch&&websiteAxAttempts>=2) {
+                 forgetPending();
+-                if(target.visualSkip){pending=target;pendingEvidence=evidence;return WAIT;}
++                if(target.visualWebsiteExit()){pending=target;pendingEvidence=evidence;return WAIT;}
+                 return BLOCKED;
+             }
+             forgetPending();
+--- a/app/src/main/java/com/meowdoku/helper/WebsiteAdRules.java
++++ b/app/src/main/java/com/meowdoku/helper/WebsiteAdRules.java
+@@ -13,7 +13,9 @@
+         return target(t)&&(AX_CLOSE.equals(t.label)||AX_SKIP.equals(t.label));
+     }
+     static boolean skip(AdExitRules.Target t){return accessibleTarget(t)&&AX_SKIP.equals(t.label);}
+-    static final String TOUCH_SKIP="website-touch-skip";
++    static final String TOUCH_SKIP="website-touch-skip", TOUCH_CLOSE="website-touch-close";
++    static boolean close(AdExitRules.Target t){return accessibleTarget(t)&&AX_CLOSE.equals(t.label);}
++    static String touchLabel(AdExitRules.Target t){return close(t)?TOUCH_CLOSE:TOUCH_SKIP;}
+     private static boolean valid(AdExitRules.Caption c,int w,int h) {
+         return c.left>=0&&c.top>=0&&c.right<=w&&c.bottom<=h&&c.right>c.left&&c.bottom>c.top;
+     }
+@@ -115,14 +117,27 @@
+             accessibleClose(c,t.width,t.height);
+     }
+     // Never tap artwork, an overlapping destination, or a nonmatching
+-    // clickable node. The exact compact Skip must still contain the point.
++    // clickable node. The exact compact exit must still contain the point.
+     static boolean safeLiveSkip(List<AdExitRules.Caption> captions,AdExitRules.Target t) {
+-        if(!skip(t)||!t.visualSkip||countdown(captions,t.width,t.height)||
++        return skip(t)&&safeLiveExit(captions,t);
++    }
++    private static boolean explicitCompactClose(AdExitRules.Caption c,int w,int h) {
++        return accessibleClose(c,w,h)&&!AdExitRules.crossLabel(AdExitRules.normalize(c.text))&&
++            c.right-c.left<=w*.15&&c.bottom-c.top<=h*.075&&
++            (x(c)<=w*.15||x(c)>=w*.85)&&y(c)<=h*.16;
++    }
++    static boolean safeLiveExit(List<AdExitRules.Caption> captions,AdExitRules.Target t) {
++        if(!accessibleTarget(t)||!(skip(t)?t.visualSkip:t.visualClose)||countdown(captions,t.width,t.height)||
+             destinationAt(captions,t.width,t.height,t))return false;
+         boolean match=false;
+         for(AdExitRules.Caption c:captions) {
+             if(!valid(c,t.width,t.height)||!contains(c,t.x,t.y))continue;
+-            if(matchesAccessibleTarget(t,c)){match=true;continue;}
++            if(matchesAccessibleTarget(t,c)){
++                // An AX label of X alone is too ambiguous for a physical
++                // action; the same compact control must explicitly say Close.
++                if(skip(t)||explicitCompactClose(c,t.width,t.height))match=true;
++                continue;
++            }
+             if(c.accessible&&c.clickable)return false;
+         }
+         return match;
+@@ -141,6 +156,33 @@
+             if(safeLiveSkip(captions,verified))return verified;
+         }
+         return t;
++    }
++    // The second-stage information sheet uses the identical corner
++    // position but changes the triangle-and-bar to an X and its AX label
++    // to Close. A new action needs two fresh observations of THIS control.
++    static AdExitRules.Target corroborateClose(AdExitRules.Target t,List<AdExitRules.Caption> captions,
++            boolean adChoices,AdExitRules.Target cross) {
++        if(!close(t)||!adChoices||cross==null||!AdExitRules.crossLabel(cross.label)||
++            cross.width!=t.width||cross.height!=t.height||!Float.isFinite(cross.x)||!Float.isFinite(cross.y))return t;
++        for(AdExitRules.Caption c:captions) {
++            if(!explicitCompactClose(c,t.width,t.height)||!matchesAccessibleTarget(t,c)||
++                !contains(c,cross.x,cross.y)||Math.abs(cross.x-t.x)>(c.right-c.left)*.30f||
++                Math.abs(cross.y-t.y)>(c.bottom-c.top)*.30f)continue;
++            AdExitRules.Target verified=new AdExitRules.Target(t.label,t.x,t.y,t.width,t.height,t.priority,t.identity,false,true);
++            if(safeLiveExit(captions,verified))return verified;
++        }
++        return t;
++    }
++    // A reused AX Skip can lag after the visible glyph becomes an X.
++    // Don't retry an obsolete semantic action on the new stage.
++    static boolean staleSkipAgainstClose(AdExitRules.Target t,List<AdExitRules.Caption> captions,
++            boolean adChoices,AdExitRules.Target cross) {
++        if(!skip(t)||t.visualSkip||!adChoices||cross==null||!AdExitRules.crossLabel(cross.label)||
++            cross.width!=t.width||cross.height!=t.height)return false;
++        for(AdExitRules.Caption c:captions)
++            if(matchesAccessibleTarget(t,c)&&contains(c,cross.x,cross.y)&&
++                Math.abs(cross.x-t.x)<=(c.right-c.left)*.30f&&Math.abs(cross.y-t.y)<=(c.bottom-c.top)*.30f)return true;
++        return false;
+     }
+     private static boolean knownImage(List<AdExitRules.Caption> captions,int w,int h) {
+         for(AdExitRules.Caption c:captions)if(imageLink(c,w,h))return true;
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -225,22 +225,22 @@
+         }
+         return false;
+     }
+-    static boolean tapVerifiedWebsiteSkip(AdExitRules.Target target,java.util.function.Consumer<Boolean> callback) {
++    static boolean tapVerifiedWebsiteExit(AdExitRules.Target target,java.util.function.Consumer<Boolean> callback) {
+         AutoPlaceService a=active;
+         AdExitRules.Evidence frame=ScreenCaptureService.freshAdEvidence();
+-        if(a==null||a.running||frame==null||!WebsiteAdRules.skip(target)||!target.visualSkip||!a.inGame())return false;
++        if(a==null||a.running||frame==null||!WebsiteAdRules.accessibleTarget(target)||!target.visualWebsiteExit()||!a.inGame())return false;
+         AccessibilityNodeInfo root=a.getRootInActiveWindow();
+         if(root==null)return false;
+         try {
+             if(!StoreExitRules.GAME.equals(packageOf(root))||root.getWindowId()!=frame.scope.window)return false;
+             AdExitDetector.Scan live=new AdExitDetector.Scan(target.width,target.height);
+             collectAdCaptions(root,live,new int[]{0},0);
+-            if(!WebsiteAdRules.safeLiveSkip(live.captions,target)||
++            if(!WebsiteAdRules.safeLiveExit(live.captions,target)||
+                 !a.clickGameCloseNode(root,target,root.getWindowId(),new int[]{0},false)||
+                 ScreenCaptureService.freshAdEvidence()!=frame)return false;
+             return tapOnce(target.x,target.y,callback); // no Play lease or generic tap
+         } catch(RuntimeException e) {
+-            DiagnosticReport.event("Website Skip touch withheld: "+e.getClass().getSimpleName());
++            DiagnosticReport.event("Website exit touch withheld: "+e.getClass().getSimpleName());
+             return false;
+         } finally {root.recycle();}
+     }
+@@ -495,9 +495,14 @@
+             boolean countdown=WebsiteAdRules.countdown(scan.captions,scan.width,scan.height);
+             AdExitRules.Target close=WebsiteAdRules.choose(scan.captions,scan.width,scan.height,scan.adChoices,scan.cross);
+             close=WebsiteAdRules.corroborateSkip(close,scan.captions,scan.adChoices,scan.next);
++            close=WebsiteAdRules.corroborateClose(close,scan.captions,scan.adChoices,scan.cross);
++            if(WebsiteAdRules.staleSkipAgainstClose(close,scan.captions,scan.adChoices,scan.cross)) {
++                DiagnosticReport.recognition("Game ad",scan,null,"Website ad: visible X replaced Skip; waiting for current Close label");
++                return new AdExitRules.Detection(true,null,false,false);
++            }
+             DiagnosticReport.recognition("Game ad",scan,close,countdown?
+                 "Website ad: countdown active; suppress artwork/CTA candidates":close!=null?
+-                close.visualSkip?"Website ad: verified Skip plus matching visible glyph":"Website ad: independently verified close control":
++                close.visualSkip?"Website ad: verified Skip plus matching visible glyph":close.visualClose?"Website ad: verified Close plus matching visible X":"Website ad: independently verified close control":
+                 "Website ad: no safe close/skip; suppress logo/image/commercial CTA taps and Back");
+             return new AdExitRules.Detection(true,close,countdown,false);
+         }
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -638,8 +638,8 @@
+         boolean scoped=AdExitRules.scopedExit(ad);
+         boolean retained=scoped && adGate.scopedPending();
+         boolean delayedClose=!home && AdExitRules.Gate.delayedClose(ad);
+-        int decision=WebsiteAdRules.skip(ad)?
+-            adGate.observeWebsiteSkip(ad,ScreenCaptureService.freshAdEvidence(),android.os.SystemClock.elapsedRealtime()):
++        int decision=WebsiteAdRules.accessibleTarget(ad)?
++            adGate.observeWebsiteExit(ad,ScreenCaptureService.freshAdEvidence(),android.os.SystemClock.elapsedRealtime()):
+             VideoPillRules.target(ad)?
+             adGate.observePill(ad,ScreenCaptureService.freshAdEvidence(),android.os.SystemClock.elapsedRealtime()):scoped?
+             adGate.observeExplore(ad,ScreenCaptureService.freshAdEvidence(),android.os.SystemClock.elapsedRealtime()):
+@@ -698,8 +698,8 @@
+         else tastyPlayable=false;
+         // Verified ad-exit gestures can also trigger a Play panel. Grant only
+         // the strict short-lived panel lease; never for home or gameplay reveal.
+-        final boolean websiteTouch=WebsiteAdRules.skip(ad)&&adGate.websiteTouchAuthorized();
+-        final String actionLabel=websiteTouch?WebsiteAdRules.TOUCH_SKIP:ad.label;
++        final boolean websiteTouch=WebsiteAdRules.accessibleTarget(ad)&&adGate.websiteTouchAuthorized();
++        final String actionLabel=websiteTouch?WebsiteAdRules.touchLabel(ad):ad.label;
+         java.util.function.Consumer<Boolean> afterTap=ok->{
+             if(!active.getAsBoolean()) return;
+             if(!home)DiagnosticReport.adResult(actionLabel,ok);
+@@ -715,18 +715,19 @@
+         if(!home)DiagnosticReport.adAttempt(actionLabel);
+         if(WebsiteAdRules.accessibleTarget(ad)) {
+             if(websiteTouch) {
+-                DiagnosticReport.event("Website Skip persisted after AX action; two fresh matching visual observations authorize one touch");
+-                showBubble("Verified Skip still visible. Trying touchscreen...");
++                String control=WebsiteAdRules.close(ad)?"Close":"Skip";
++                DiagnosticReport.event("Website "+control+" persisted after AX action; two fresh matching visual observations authorize one touch");
++                showBubble("Verified "+control+" still visible. Trying touchscreen...");
+                 if(bubble!=null)bubble.setVisibility(View.INVISIBLE);
+-                boolean sent=AutoPlaceService.tapVerifiedWebsiteSkip(ad,afterTap);
++                boolean sent=AutoPlaceService.tapVerifiedWebsiteExit(ad,afterTap);
+                 if(!sent) {
+-                    DiagnosticReport.event("Website Skip touch withheld: live node, destination or scope changed");
++                    DiagnosticReport.event("Website "+control+" touch withheld: live node, destination or scope changed");
+                     afterTap.accept(false);
+                 }
+                 return;
+             }
+             boolean clicked=AutoPlaceService.clickVerifiedGameClose(ad);
+-            if(WebsiteAdRules.skip(ad))adGate.noteWebsiteSkipAxAttempt();
++            adGate.noteWebsiteExitAxAttempt();
+             DiagnosticReport.event("Website "+ad.label+" AX action submitted="+clicked+
+                 "; checking actual response on fresh frame");
+             afterTap.accept(clicked);return;
+--- /dev/null
++++ b/tests/WebsiteCloseTouch88Test.java
+@@ -0,0 +1,122 @@
++package com.meowdoku.helper;
++
++import java.util.ArrayList;
++import java.util.List;
++import javax.imageio.ImageIO;
++import java.awt.image.BufferedImage;
++import java.awt.Graphics2D;
++import java.awt.RenderingHints;
++import java.io.File;
++
++public final class WebsiteCloseTouch88Test {
++    static final int W=1440,H=3120;
++    static final AdExitRules.Scope GAME=new AdExitRules.Scope(18116,1,1);
++    static void check(boolean ok,String msg){if(!ok)throw new AssertionError(msg);}
++    static AdExitRules.Caption c(String s,int l,int t,int r,int b,boolean ax,boolean click){
++        return new AdExitRules.Caption(s,l,t,r,b,ax,click);
++    }
++    static ArrayList<AdExitRules.Caption> sheet(){
++        return new ArrayList<>(List.of(
++            c("Oxio",648,828,785,882,false,false),
++            c("Unlimited Internet",227,1876,1212,1967,false,false),
++            c("from $25/mo",359,2000,1076,2113,false,false),
++            c("Sign Up",592,2751,848,2822,false,false),
++            c("oxio",131,375,360,607,true,true),
++            c("Unlimited Internet from $25/mo",131,689,1293,1399,true,true),
++            c("Reliable internet at a price that isn't going anywhere. 60-day money-back- guarantee.",131,1484,1240,1773,true,true),
++            c("oxio.ca",131,1856,356,1957,true,true),
++            c("Visit Site",600,2647,1271,2835,true,true),
++            c("Visit Site",708,2700,956,2781,true,true),
++            c("oxio",644,809,795,903,true,true),
++            c("Unlimited Internet from $25/mo",217,1860,1221,2129,true,true),
++            c("Sign Up",333,2677,1105,2891,true,true),
++            c("Sign Up",584,2737,855,2831,true,false),
++            c("Close",1300,172,1399,269,true,true)));
++    }
++    static AdExitRules.Target cross(float x,float y){return new AdExitRules.Target("x",x,y,W,H,20);}
++    static AdExitRules.Target choose(List<AdExitRules.Caption> a,AdExitRules.Target x,boolean mark){
++        return WebsiteAdRules.corroborateClose(WebsiteAdRules.choose(a,W,H,mark,x),a,mark,x);
++    }
++    static int observe(AdExitRules.Gate g,AdExitRules.Target t,AdExitRules.Scope scope,long ms){
++        return g.observeWebsiteExit(t,new AdExitRules.Evidence(scope,ms*1000000L,ms),ms+100);
++    }
++    public static void main(String[] args)throws Exception{
++        var a=sheet();
++        var x=cross(1350,219);
++        var ready=choose(a,x,true);
++        var ax=choose(a,null,true);
++        check(ready!=null&&ready.visualClose&&!ready.visualSkip&&ready.x==1349.5f&&ready.y==220.5f,
++            "Exact v0.87 second-stage report: matching Close X");
++        check(ax!=null&&!ax.visualWebsiteExit()&&ready.same(ax),"AX alone cannot authorize a Close touch");
++        check(WebsiteAdRules.safeLiveExit(a,ready),"Same enabled compact Close, clear of links");
++        check(!choose(a,cross(1230,219),true).visualClose,"Wrong corner glyph");
++        check(!choose(a,cross(1350,325),true).visualClose,"Wrong vertical position");
++        check(choose(a,x,false)==null||!choose(a,x,false).visualClose,"Missing independent AdChoices");
++        a.add(c("3",1300,172,1399,269,true,false));
++        check(choose(a,x,true)==null&&!WebsiteAdRules.safeLiveExit(a,ready),"Positive countdown veto");
++        a.remove(a.size()-1);
++        a.add(c("https://oxio.ca",37,168,1401,1533,true,true));
++        check(!choose(a,x,true).visualClose&&!WebsiteAdRules.safeLiveExit(a,ready),"Overlapping CTA or website veto");
++        a.remove(a.size()-1);a.add(c("Sign Up",1300,172,1399,269,true,true));
++        check(!choose(a,x,true).visualClose&&!WebsiteAdRules.safeLiveExit(a,ready),"Compact overlapping destination veto");
++        a.remove(a.size()-1);
++        a.set(a.size()-1,c("X",1300,172,1399,269,true,true));
++        check(choose(a,x,true)==null||!choose(a,x,true).visualClose,"Ambiguous AX X not enough for touchscreen");
++        check(!WebsiteAdRules.safeLiveExit(a,ready),"Explicit live Close required");
++        a.set(a.size()-1,c("Close",1300,172,1399,269,true,false));
++        check(!WebsiteAdRules.safeLiveExit(a,ready),"Disabled Close veto");
++        a.set(a.size()-1,c("Skip",1300,172,1399,269,true,true));
++        var stale=WebsiteAdRules.choose(a,W,H,true,x);
++        check(stale!=null&&WebsiteAdRules.staleSkipAgainstClose(stale,a,true,x),"AX Skip stale while X shown");
++        check(!WebsiteAdRules.safeLiveExit(a,ready),"Skip cannot authorize Close");
++        a=sheet();
++
++        var first=WebsiteSkipTouch87Test.report();
++        var skip=WebsiteSkipTouch87Test.choose(first,WebsiteSkipTouch87Test.next(1347,216),true);
++        check(skip!=null&&!skip.same(ready),"Identical coordinates but distinct exit stages");
++        var g=new AdExitRules.Gate();
++        check(observe(g,skip,GAME,1000)==AdExitRules.Gate.WAIT,"Skip first confirmation");
++        check(observe(g,skip,GAME,2000)==AdExitRules.Gate.TAP&&!g.websiteTouchAuthorized(),"Skip starts AX");
++        g.noteWebsiteExitAxAttempt();
++        check(observe(g,skip,GAME,3000)==AdExitRules.Gate.WAIT,"Skip persists");
++        check(observe(g,skip,GAME,4000)==AdExitRules.Gate.TAP&&g.websiteTouchAuthorized(),"First-stage touch");
++        check(observe(g,skip,GAME,5000)==AdExitRules.Gate.BLOCKED,"First stage exhausted");
++        check(observe(g,ready,GAME,6000)==AdExitRules.Gate.WAIT,"New Close stage resets local budget");
++        check(observe(g,ready,GAME,6000)==AdExitRules.Gate.WAIT,"Still require distinct image");
++        check(observe(g,ready,GAME,7000)==AdExitRules.Gate.TAP&&!g.websiteTouchAuthorized(),"Start Close with its own AX attempt");
++        g.noteWebsiteExitAxAttempt();
++        check(observe(g,ready,GAME,8000)==AdExitRules.Gate.WAIT,"Close persists");
++        check(observe(g,ready,GAME,9000)==AdExitRules.Gate.TAP&&g.websiteTouchAuthorized(),"Second-stage touch independently authorized");
++        check(WebsiteAdRules.TOUCH_CLOSE.equals(WebsiteAdRules.touchLabel(ready)),"Separate Close metric");
++        check(observe(g,ready,GAME,10000)==AdExitRules.Gate.BLOCKED,"Bound repeated Close taps");
++
++        g.reset();observe(g,ready,GAME,1000);observe(g,ready,GAME,2000);g.noteWebsiteExitAxAttempt();
++        observe(g,ax,GAME,3000);
++        check(observe(g,ready,GAME,4000)==AdExitRules.Gate.TAP&&!g.websiteTouchAuthorized(),"Mixed evidence can't authorize physical Close");
++        g.noteWebsiteExitAxAttempt();
++        check(observe(g,ready,GAME,5000)==AdExitRules.Gate.WAIT,"Fresh visual pair may still follow failed AX retry");
++        check(observe(g,ready,GAME,6000)==AdExitRules.Gate.TAP&&g.websiteTouchAuthorized(),"Close fallback after two ineffective AX attempts");
++        g.reset();observe(g,ready,GAME,1000);observe(g,ready,GAME,2000);g.noteWebsiteExitAxAttempt();
++        var other=new AdExitRules.Scope(18117,2,1);
++        check(observe(g,ready,other,3000)==AdExitRules.Gate.WAIT,"New window cannot inherit approval");
++        check(observe(g,ready,other,4000)==AdExitRules.Gate.TAP&&!g.websiteTouchAuthorized(),"Window starts AX");
++
++        // Optional local replay of the supplied screenshot, not required by CI.
++        if(args.length>0){
++            BufferedImage original=ImageIO.read(new File(args[0]));int w=480,h=1040;
++            BufferedImage small=new BufferedImage(w,h,BufferedImage.TYPE_INT_RGB);
++            Graphics2D graphics=small.createGraphics();
++            graphics.setRenderingHint(RenderingHints.KEY_INTERPOLATION,RenderingHints.VALUE_INTERPOLATION_BILINEAR);
++            graphics.drawImage(original,0,0,w,h,null);graphics.dispose();
++            int[] pixels=small.getRGB(0,0,w,h,null,0,w);
++            boolean mark=SkipNextRules.adChoices(pixels,w,h);
++            for(int i=0;i<pixels.length;i++){int p=pixels[i];pixels[i]=((p>>16&255)*77+(p>>8&255)*150+(p&255)*29)>>8;}
++            var visible=AdExitRules.findCross(pixels,w,h,W,H);
++            check(mark&&visible!=null,"Actual diagnostic screenshot contains AdChoices and X");
++            var result=choose(sheet(),visible,mark);
++            check(result!=null&&result.visualClose,"Actual screenshot and AX bounds independently corroborate Close");
++            System.out.println("Actual screenshot verified at "+visible.x+","+visible.y);
++        }
++        System.out.println("v0.88 two-stage Oxio Skip/Close, stale label, verified X and scope safety tests passed.");
++    }
++}
