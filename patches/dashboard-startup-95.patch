@@ -1,0 +1,381 @@
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 94
+-        versionName '0.94'
++        versionCode 95
++        versionName '0.95'
+     }
+ }
+ 
+--- a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
++++ b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+@@ -314,6 +314,7 @@
+         body.append("Last recognition age: ").append(lastRecognitionAt<0?"none":(now-lastRecognitionAt)+" ms").append("\n");
+         body.append("Last board plan age: ").append(lastPlanAt<0?"none":(now-lastPlanAt)+" ms").append("\n");
+         body.append("\nFirst-cat verification setting: ").append(FirstCatSettings.enabled(app)?"ON":"OFF").append('\n');
++        body.append("Dashboard startup diagnostics: ").append(StartupRecovery.detail(app)).append("\n");
+         body.append(VerificationStatistics.get(app).report()).append("\n");
+         body.append(StreakStatistics.get(app).report(now)).append("\n");
+         body.append(screenTimings.report(now)).append("\n");
+--- a/app/src/main/java/com/meowdoku/helper/MainActivity.java
++++ b/app/src/main/java/com/meowdoku/helper/MainActivity.java
+@@ -22,9 +22,13 @@
+     private ProgressBar goalBar;
+     private ImageView mascot;
+     private long displayedBest=-1;
++    private boolean safeMode,recoveryScheduled,firstFrame;
++    private final Runnable markReady=()->{if(!safeMode&&firstFrame)StartupRecovery.ready();};
+     private final android.os.Handler captureUi=new android.os.Handler(android.os.Looper.getMainLooper());
+     private final Runnable refreshCapture=new Runnable(){
+         public void run(){
++            if(safeMode)return;
++            try {
+             StreakStatistics streak=StreakStatistics.get(MainActivity.this);
+             long record=streak.bestCount(),running=streak.currentCount();
+             if(displayedBest>=0&&record>displayedBest){
+@@ -32,39 +36,59 @@
+                     ()->best.animate().scaleX(1f).scaleY(1f).setDuration(180).start()).start();
+             }
+             displayedBest=record;
+-            best.setText(String.valueOf(record));
+-            goalBar.setProgress((int)Math.min(100,record));
+-            goalBar.setContentDescription("Record "+record+" of 100 puzzles");
+-            recordDetail.setText(record>=100?"★  100-puzzle goal achieved  ★":record+" of 100 • "+Math.max(0,100-record)+" to go");
+-            current.setText(String.valueOf(running));
+-            lifetime.setText(String.valueOf(VerificationStatistics.get(MainActivity.this).lifetimePuzzles()));
++            updateText(best,String.valueOf(record));
++            if(goalBar.getProgress()!=(int)Math.min(100,record))goalBar.setProgress((int)Math.min(100,record));
++            if(!android.text.TextUtils.equals(goalBar.getContentDescription(),"Record "+record+" of 100 puzzles"))goalBar.setContentDescription("Record "+record+" of 100 puzzles");
++            updateText(recordDetail,record>=100?"★  100-puzzle goal achieved  ★":record+" of 100 • "+Math.max(0,100-record)+" to go");
++            updateText(current,String.valueOf(running));
++            updateText(lifetime,String.valueOf(VerificationStatistics.get(MainActivity.this).lifetimePuzzles()));
+             boolean cat=CatOverlayService.overlayActive();
+-            catLabel.setText(cat?"Floating cat":"Enable floating cat");
+-            catStatus.setText(cat?"ACTIVE · Tap to manage":Settings.canDrawOverlays(MainActivity.this)?"OFF · Tap to enable":"Permission required");
+-            catStatus.setTextColor(cat?GOOD:MUTED);
++            updateText(catLabel,cat?"Floating cat":"Enable floating cat");
++            updateText(catStatus,cat?"ACTIVE · Tap to manage":Settings.canDrawOverlays(MainActivity.this)?"OFF · Tap to enable":"Permission required");
++            if(catStatus.getCurrentTextColor()!=(cat?GOOD:MUTED))catStatus.setTextColor(cat?GOOD:MUTED);
+             int state=ScreenCaptureService.captureState();
+-            readingLabel.setText(state==2?"Screen reading":"Enable screen reading");
+-            readingStatus.setText(state==2?"READY":state==1?"Testing capture…":"OFF · Tap to enable");
+-            readingStatus.setTextColor(state==2?GOOD:MUTED);
++            updateText(readingLabel,state==2?"Screen reading":"Enable screen reading");
++            updateText(readingStatus,state==2?"READY":state==1?"Testing capture…":"OFF · Tap to enable");
++            if(readingStatus.getCurrentTextColor()!=(state==2?GOOD:MUTED))readingStatus.setTextColor(state==2?GOOD:MUTED);
+             int count=DiagnosticReport.reports(MainActivity.this).length;
+             int unread=DiagnosticReport.unreadNotices();
+-            reportCount.setText(count+" saved"+(unread>0?" · "+unread+" new":"")+(DiagnosticReport.pendingNotices()>0?" · Saving…":""));
++            updateText(reportCount,count+" saved"+(unread>0?" · "+unread+" new":"")+(DiagnosticReport.pendingNotices()>0?" · Saving…":""));
+             captureUi.postDelayed(this,500);
++            }catch(RuntimeException|LinkageError e){recover("Refreshing dashboard",e);}
+         }
+     };
+     @Override protected void onResume(){
+-        super.onResume();CatOverlayService.setDashboardVisible(true);
+-        if(mascot!=null&&mascot.getDrawable() instanceof Animatable)((Animatable)mascot.getDrawable()).start();
+-        captureUi.removeCallbacks(refreshCapture);captureUi.post(refreshCapture);
++        super.onResume();
++        try {CatOverlayService.setDashboardVisible(true);}
++        catch(RuntimeException|LinkageError e){if(!safeMode)recover("Revealing dashboard",e);}
++        captureUi.removeCallbacks(refreshCapture);
++        if(!safeMode&&!recoveryScheduled)captureUi.post(refreshCapture);
+     }
+     @Override protected void onPause(){
+-        captureUi.removeCallbacks(refreshCapture);CatOverlayService.setDashboardVisible(false);
+-        if(mascot!=null&&mascot.getDrawable() instanceof Animatable)((Animatable)mascot.getDrawable()).stop();
++        captureUi.removeCallbacks(refreshCapture);captureUi.removeCallbacks(markReady);
++        try {CatOverlayService.setDashboardVisible(false);}
++        catch(RuntimeException|LinkageError e){android.util.Log.e("MeowdokuStartup","Overlay visibility",e);}
++        if(!recoveryScheduled)StartupRecovery.ready();
+         super.onPause();
+     }
+     private int dp(float value){return Math.round(value*getResources().getDisplayMetrics().density);}
+     @Override public void onCreate(Bundle saved){
+         super.onCreate(saved);
++        StartupRecovery.install(this);
++        safeMode=StartupRecovery.begin();
++        try{
++            // This is Greg's personal build; restore only the documented
++            // historical lower bound, never a live streak or a higher record.
++            StreakStatistics.get(this).restoreKnownRecord(48,8,"0.93");
++            VerificationStatistics.get(this).ensureMinimumLifetime(48);
++        }catch(RuntimeException|LinkageError e){
++            StartupRecovery.failure("Restoring historical record",e);safeMode=true;
++        }
++        if(safeMode){showSafeControls();return;}
++        try {buildDashboard();}
++        catch(RuntimeException|LinkageError|OutOfMemoryError e){recover("Constructing dashboard",e);}
++    }
++    private void buildDashboard(){
+         Window window=getWindow();
+         window.setStatusBarColor(Color.TRANSPARENT);window.setNavigationBarColor(Color.TRANSPARENT);
+         if(android.os.Build.VERSION.SDK_INT>=29)window.setNavigationBarContrastEnforced(false);
+@@ -73,7 +97,7 @@
+             if(window.getInsetsController()!=null)window.getInsetsController().setSystemBarsAppearance(0,
+                 WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS|WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+         }else window.getDecorView().setSystemUiVisibility(0);
+-        FrameLayout frame=new FrameLayout(this);frame.setBackground(new PawBackground());
++        DashboardRoot frame=new DashboardRoot();frame.setBackground(new PawBackground());
+         LinearLayout dashboard=new LinearLayout(this);dashboard.setOrientation(LinearLayout.VERTICAL);
+         frame.addView(dashboard,new FrameLayout.LayoutParams(-1,-1));
+         dashboard.setPadding(dp(16),dp(12),dp(16),dp(12));
+@@ -85,11 +109,20 @@
+         // Header with the very same mascot used in the floating overlay.
+         LinearLayout header=row();header.setGravity(Gravity.CENTER_VERTICAL);
+         mascot=new ImageView(this);
++        // A tiny static image; never allocate or start a full-size animated
++        // WebP decoder just to display the dashboard header.
++        mascot.setImageResource(R.drawable.cat_ready);
+         try{
+-            if(android.os.Build.VERSION.SDK_INT>=28)
+-                mascot.setImageDrawable(ImageDecoder.decodeDrawable(ImageDecoder.createSource(getAssets(),"detective/cat_ready.webp")));
+-            else mascot.setImageResource(R.drawable.cat_ready);
+-        }catch(Exception e){mascot.setImageResource(R.drawable.cat_ready);}
++            BitmapFactory.Options bounds=new BitmapFactory.Options();bounds.inJustDecodeBounds=true;
++            try(java.io.InputStream in=getAssets().open("detective/cat_ready.webp")){BitmapFactory.decodeStream(in,null,bounds);}
++            if(bounds.outWidth>0&&bounds.outHeight>0){
++                BitmapFactory.Options small=new BitmapFactory.Options();small.inSampleSize=1;
++                while(Math.max(bounds.outWidth,bounds.outHeight)/small.inSampleSize>256)small.inSampleSize*=2;
++                try(java.io.InputStream in=getAssets().open("detective/cat_ready.webp")){
++                    Bitmap art=BitmapFactory.decodeStream(in,null,small);if(art!=null)mascot.setImageBitmap(art);
++                }
++            }
++        }catch(Exception|OutOfMemoryError e){android.util.Log.w("MeowdokuStartup","Using static mascot",e);}
+         mascot.setScaleType(ImageView.ScaleType.FIT_CENTER);mascot.setContentDescription("Detective cat");
+         header.addView(mascot,new LinearLayout.LayoutParams(dp(58),-1));
+         LinearLayout brand=column();brand.setGravity(Gravity.CENTER_VERTICAL);brand.setPadding(dp(9),0,0,0);
+@@ -140,6 +173,69 @@
+         put(dashboard,lower,1.28f);
+         setContentView(frame);frame.requestApplyInsets();
+     }
++    private static void updateText(TextView view,String text){if(!android.text.TextUtils.equals(view.getText(),text))view.setText(text);}
++    private void recover(String stage,Throwable error){
++        if(recoveryScheduled||safeMode)return;
++        recoveryScheduled=true;StartupRecovery.failure(stage,error);
++        captureUi.removeCallbacks(refreshCapture);captureUi.removeCallbacks(markReady);
++        // Do not replace a hierarchy from inside its own measure/draw call.
++        captureUi.post(()->{safeMode=true;showSafeControls();});
++    }
++    private void showSafeControls(){
++        safeMode=true;captureUi.removeCallbacks(refreshCapture);
++        LinearLayout layout=new LinearLayout(this);layout.setOrientation(LinearLayout.VERTICAL);
++        layout.setBackgroundColor(INK);layout.setPadding(dp(16),dp(16),dp(16),dp(16));
++        if(android.os.Build.VERSION.SDK_INT>=30){
++            layout.setOnApplyWindowInsetsListener((v,i)->{
++                Insets safe=i.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());
++                layout.setPadding(safe.left+dp(16),safe.top+dp(16),safe.right+dp(16),safe.bottom+dp(16));return i;
++            });
++        }
++        TextView title=new TextView(this);title.setTextSize(22);title.setTextColor(PALE);title.setText("Meowdoku Helper v0.95 — recovery controls");
++        layout.addView(title,new LinearLayout.LayoutParams(-1,0,1.2f));
++        TextView status=new TextView(this);status.setTextColor(GOLD);
++        try{status.setText("Record: "+StreakStatistics.get(this).bestCount()+" puzzles • Dashboard recovery mode");}
++        catch(RuntimeException e){status.setText("Dashboard recovery mode");}
++        layout.addView(status,new LinearLayout.LayoutParams(-1,0,1f));
++        safeButton(layout,"Enable / manage floating cat",this::manageCat);
++        safeButton(layout,"Enable screen reading",this::enableCapture);
++        safeButton(layout,"Open Meowdoku",this::openGame);
++        safeButton(layout,"Reports",this::showDiagnosticMenu);
++        safeButton(layout,"Statistics",this::showStatistics);
++        safeButton(layout,"Share startup diagnostics",this::shareStartupDiagnostics);
++        safeButton(layout,"Try dashboard again",()->{StartupRecovery.tryDashboard();recreate();});
++        setContentView(layout);layout.requestApplyInsets();
++    }
++    private void safeButton(LinearLayout layout,String text,Runnable action){
++        Button b=new Button(this);b.setText(text);b.setAllCaps(false);
++        b.setOnClickListener(v->{try{action.run();}catch(RuntimeException|LinkageError e){
++            StartupRecovery.failure("Recovery control: "+text,e);toast("Unable to complete that action.");
++        }});
++        layout.addView(b,new LinearLayout.LayoutParams(-1,0,1f));
++    }
++    private void shareStartupDiagnostics(){
++        Intent send=new Intent(Intent.ACTION_SEND);send.setType("text/plain");
++        send.putExtra(Intent.EXTRA_SUBJECT,"Meowdoku Helper startup diagnostics");
++        send.putExtra(Intent.EXTRA_TEXT,"Meowdoku Helper v0.95\nAndroid API "+android.os.Build.VERSION.SDK_INT+"\n"+StartupRecovery.detail());
++        startActivity(Intent.createChooser(send,"Share startup diagnostics"));
++    }
++    private final class DashboardRoot extends FrameLayout {
++        DashboardRoot(){super(MainActivity.this);}
++        @Override protected void onMeasure(int w,int h){
++            try{super.onMeasure(w,h);}
++            catch(RuntimeException|LinkageError|OutOfMemoryError e){setMeasuredDimension(MeasureSpec.getSize(w),MeasureSpec.getSize(h));recover("Measuring dashboard",e);}
++        }
++        @Override protected void onLayout(boolean changed,int l,int t,int r,int b){
++            try{super.onLayout(changed,l,t,r,b);}
++            catch(RuntimeException|LinkageError|OutOfMemoryError e){recover("Laying out dashboard",e);}
++        }
++        @Override public void draw(Canvas canvas){
++            try{
++                super.draw(canvas);
++                if(!firstFrame){firstFrame=true;captureUi.postDelayed(markReady,1800);}
++            }catch(RuntimeException|LinkageError|OutOfMemoryError e){recover("Drawing dashboard",e);}
++        }
++    }
+     private LinearLayout column(){LinearLayout l=new LinearLayout(this);l.setOrientation(LinearLayout.VERTICAL);return l;}
+     private LinearLayout row(){LinearLayout l=new LinearLayout(this);l.setOrientation(LinearLayout.HORIZONTAL);return l;}
+     private void put(LinearLayout host,View child,float weight){
+@@ -149,7 +245,9 @@
+         TextView v=new TextView(this);v.setText(s);v.setTextColor(color);v.setTextSize(size);v.setGravity(gravity);
+         v.setIncludeFontPadding(false);v.setMaxLines(1);v.setEllipsize(android.text.TextUtils.TruncateAt.END);
+         if(bold)v.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
+-        if(android.os.Build.VERSION.SDK_INT>=26)v.setAutoSizeTextTypeUniformWithConfiguration(Math.min(size,10),size,1,android.util.TypedValue.COMPLEX_UNIT_SP);
++        // Fixed, density-aware sizes avoid the device-specific autosizing
++        // measurement path on deeply nested weighted layouts.
++        if(getResources().getConfiguration().screenWidthDp<360)v.setTextSize(Math.max(10,size*.90f));
+         return v;
+     }
+     private GradientDrawable card(int color,int radius,boolean border){
+@@ -200,12 +298,13 @@
+         try{startActivity(launch);}catch(RuntimeException e){toast("Unable to open Meowdoku.");}
+     }
+     private void showDiagnosticMenu(){
+-        String[] options={"Generate diagnostic report","Share all saved reports","Manage / delete reports","Dismiss report alert (keep reports)"};
++        String[] options={"Generate diagnostic report","Share all saved reports","Manage / delete reports","Dismiss report alert (keep reports)","Share startup diagnostics"};
+         new AlertDialog.Builder(this).setTitle("Diagnostic reports").setItems(options,(dialog,i)->{
+             if(i==0){CatOverlayService.manualReport(this);toast("Saving diagnostic using the latest permitted game frame.");}
+             else if(i==1){if(!DiagnosticReport.share(this))toast("No saved diagnostics yet.");}
+             else if(i==2)showReports();
+-            else {DiagnosticReport.acknowledge(DiagnosticReport.totalNotices());toast("Report alert dismissed.");}
++            else if(i==3){DiagnosticReport.acknowledge(DiagnosticReport.totalNotices());toast("Report alert dismissed.");}
++            else shareStartupDiagnostics();
+         }).setNegativeButton("Done",null).show();
+     }
+     private void showStatistics(){
+@@ -246,7 +345,7 @@
+     private final class PawBackground extends Drawable{
+         final Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);
+         @Override public void draw(Canvas c){
+-            Rect b=getBounds();p.setShader(new LinearGradient(0,0,b.width(),b.height(),new int[]{0xff271c16,0xff15100e,0xff35241b},null,Shader.TileMode.CLAMP));
++            Rect b=getBounds();if(b.width()<=0||b.height()<=0)return;p.setShader(new LinearGradient(0,0,b.width(),b.height(),new int[]{0xff271c16,0xff15100e,0xff35241b},null,Shader.TileMode.CLAMP));
+             c.drawRect(b,p);p.setShader(null);p.setColor(0x17d8ac73);float step=dp(90),sc=dp(1)*.52f;
+             for(int i=0;i*step<b.height()+step;i++)for(int j=0;j*step<b.width()+step;j++){
+                 c.save();float x=j*step+(i%2)*step*.5f,y=i*step+step*.2f;c.rotate((i+j)%2==0?-22:22,x,y);paw(c,p,x,y,sc);c.restore();
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/StartupRecovery.java
+@@ -0,0 +1,59 @@
++package com.meowdoku.helper;
++
++import android.content.Context;
++import android.content.SharedPreferences;
++import android.util.Log;
++
++/** A small local-only recovery journal. Never swallows uncaught exceptions.
++ * If process death interrupts launch, next launch uses ordinary controls. */
++final class StartupRecovery {
++    private static final String PREFS="dashboard-startup-v95";
++    private static final String TAG="MeowdokuStartup";
++    private static volatile SharedPreferences store;
++    private static volatile boolean inStartup;
++    private static boolean installed;
++    static synchronized void install(Context context){
++        store=context.getApplicationContext().getSharedPreferences(PREFS,Context.MODE_PRIVATE);
++        if(installed)return;
++        installed=true;
++        Thread.UncaughtExceptionHandler previous=Thread.getDefaultUncaughtExceptionHandler();
++        Thread.setDefaultUncaughtExceptionHandler((thread,error)->{
++            try{if(inStartup)failure("Uncaught launch exception",error);}catch(Throwable ignored){}
++            if(previous!=null)previous.uncaughtException(thread,error);
++            else {android.os.Process.killProcess(android.os.Process.myPid());System.exit(10);}
++        });
++    }
++    static boolean begin(){
++        boolean safe=store.getBoolean("safe",false)||store.getBoolean("pending",false);
++        if(safe){
++            if(!store.getBoolean("safe",false))store.edit().putBoolean("safe",true)
++                .putString("detail","Previous dashboard launch ended before its first stable frame.").commit();
++            store.edit().putBoolean("pending",false).commit();
++            inStartup=false;
++        }else{
++            store.edit().putBoolean("pending",true).commit();inStartup=true;
++        }
++        return safe;
++    }
++    static void ready(){
++        inStartup=false;
++        if(store!=null)store.edit().putBoolean("pending",false).apply();
++    }
++    static void failure(String stage,Throwable error){
++        Log.e(TAG,stage,error);
++        String trace=stage+"\n"+Log.getStackTraceString(error);
++        if(trace.length()>16000)trace=trace.substring(0,16000);
++        if(store!=null)store.edit().putBoolean("safe",true).putBoolean("pending",false).putString("detail",trace).commit();
++        inStartup=false;
++    }
++    static void tryDashboard(){
++        if(store!=null)store.edit().putBoolean("safe",false).putBoolean("pending",false).commit();
++    }
++    static String detail(){
++        return store==null?"No startup issue recorded.":store.getString("detail","No startup issue recorded.");
++    }
++    static String detail(Context context){
++        return context.getSharedPreferences(PREFS,Context.MODE_PRIVATE)
++            .getString("detail","No startup issue recorded.");
++    }
++}
+--- a/app/src/main/java/com/meowdoku/helper/StreakStatistics.java
++++ b/app/src/main/java/com/meowdoku/helper/StreakStatistics.java
+@@ -84,12 +84,17 @@
+         long seconds=Math.max(0,ms)/1000;
+         return String.format(Locale.US,"%dh %02dm %02ds",seconds/3600,(seconds%3600)/60,seconds%60);
+     }
++    synchronized void restoreKnownRecord(long count,long observedAds,String version){
++        if(count<=best||started>=0)return;
++        best=count;bestAds=Math.max(0,observedAds);bestVersion=version+" (restored from report)";
++        bestDate=0;ownsRecord=false;persist();
++    }
+     synchronized long bestCount(){return best;}
+     synchronized long currentCount(){return current;}
+     synchronized String summary(){
+         return "Current: "+current+" / "+GOAL+" • Best: "+best+" / "+GOAL+
+             "\nAds cleared this streak: "+ads+" • Longest: "+duration(longestMs)+
+-            (best>0?"\nRecord: v"+bestVersion+" • "+new java.text.SimpleDateFormat("MMM d, yyyy",Locale.US).format(new Date(bestDate)):"");
++            (best>0?"\nRecord: v"+bestVersion+(bestDate>0?" • "+new java.text.SimpleDateFormat("MMM d, yyyy",Locale.US).format(new Date(bestDate)):""):"");
+     }
+     synchronized String report(long now){
+         return "No-help streak tracking (introduced v0.91):\n"+
+@@ -98,7 +103,7 @@
+             "; duration: "+duration(started<0?0:now-started)+
+             "; observed ad exits: "+ads+
+             "\nAll-time no-help puzzle record: "+best+
+-            (best>0?" (v"+bestVersion+", "+new Date(bestDate)+")":" (not yet set)")+
++            (best>0?" (v"+bestVersion+(bestDate>0?", "+new Date(bestDate):"")+")":" (not yet set)")+
+             "\nObserved ad exits during record streak: "+bestAds+
+             "\nLongest tracked no-help run: "+duration(longestMs)+
+             "\nLast saved streak checkpoint: "+lastCount+" puzzles; "+lastAds+" observed ad exits; "+duration(lastMs)+
+--- a/app/src/main/java/com/meowdoku/helper/VerificationStatistics.java
++++ b/app/src/main/java/com/meowdoku/helper/VerificationStatistics.java
+@@ -24,6 +24,7 @@
+         prefs.edit().putLong("lifetime_puzzles",prior).apply();
+     }
+     synchronized long lifetimePuzzles(){return n("lifetime_puzzles");}
++    synchronized void ensureMinimumLifetime(long known){if(known>lifetimePuzzles())prefs.edit().putLong("lifetime_puzzles",known).apply();}
+     private long n(String key){return prefs.getLong(key,0);}
+     private SharedPreferences.Editor increment(SharedPreferences.Editor e,String key,long amount){
+         return e.putLong(key,n(key)+Math.max(0,amount));
+--- a/tests/metrics/StreakStatisticsTest.java
++++ b/tests/metrics/StreakStatisticsTest.java
+@@ -32,6 +32,19 @@
+         check(s.report(940000).contains("All-time no-help puzzle record: 101 (v0.91")&&s.report(940000).contains("Current consecutive verified puzzles: 0 / 100"),"Persist record, not live run, independent of reset");
+         s.start(940000);s.complete(950000,500000,"0.92");
+         check(s.report(950000).contains("All-time no-help puzzle record: 101 (v0.91"),"Shorter later-version run cannot replace metadata");
++        s.end(960000);s.restoreKnownRecord(48,8,"0.93");
++        check(s.bestCount()==101,"Restore cannot overwrite a higher record");
++        preferences.clear();instance.set(null,null);s=StreakStatistics.get(ctx);
++        s.restoreKnownRecord(48,8,"0.93");
++        check(s.bestCount()==48&&s.currentCount()==0,"Restore historical record, not live streak");
++        check(s.report(970000).contains("restored from report")&&s.report(970000).contains("Observed ad exits during record streak: 8"),"Documented record metadata");
++        instance.set(null,null);s=StreakStatistics.get(ctx);
++        check(s.bestCount()==48&&s.currentCount()==0,"Restored record survives restart");
++        var verInstance=VerificationStatistics.class.getDeclaredField("instance");verInstance.setAccessible(true);verInstance.set(null,null);
++        var verification=VerificationStatistics.get(ctx);verification.ensureMinimumLifetime(48);
++        check(verification.lifetimePuzzles()==48,"Lifetime lower bound restored");
++        verification.puzzle(1000,false);verification.ensureMinimumLifetime(48);
++        check(verification.lifetimePuzzles()==49,"Recovery cannot double count new puzzles");
+         System.out.println("v0.91 streak, interruption, ad episodes, milestone, persistence, and reset tests passed.");
+     }
+ }

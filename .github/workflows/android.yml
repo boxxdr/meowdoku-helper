@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper 0.93
+name: Build Meowdoku Helper 0.95
 
 on:
   workflow_dispatch:
@@ -3291,12 +3291,111 @@ jobs:
           java -cp /tmp/meow-v94-metrics com.meowdoku.helper.VerificationStatisticsTest
           java -cp /tmp/meow-v94-metrics com.meowdoku.helper.StreakStatisticsTest
 
+      - name: Resilient dashboard startup and historical record restoration (0.95)
+        run: |
+          set -euo pipefail
+          patch --batch --forward --fuzz=0 -p1 < patches/dashboard-startup-95.patch
+          mkdir -p /tmp/meow-v95-tests /tmp/meow-v95-metrics
+          root=app/src/main/java/com/meowdoku/helper
+          javac -d /tmp/meow-v95-tests "$root"/{AdExitRules,AdBackRecovery,PlacementRecovery,PlayableAdFlow,StoreExitRules,HomeScreenRules,SkipNextRules,FastPlayableRules,CaptureFrameRules,CompactAdRules,RapidNextRules,StallWatchdog,CircleSkipRules,ReportNoticeRules,HelpRecoveryRules,FooterCloseRules,PlayablePuzzleExitRules,BoardReadyRules,FirstCatRecovery,FrameRecoveryRules,ExploreNextRules,InMobiRules,KnownPlanRules,AccessibleSkipRules,PuzzleTiming,InfoBadgeRules,StalledAdReveal,PlayoutRevealRules,GoldenFishRules,PlacementSpeedRules,ScreenRecognitionRules,ScreenStateTiming,CatTrayRules,PerformanceDiagnostics,ShoppingCardRules,VideoPillRules,SponsoredCloseRules,WebsiteAdRules,NumericCountdownRules,AdFocusRecovery,LeaderboardRules,RetailCarouselRules}.java tests/*.java
+          for test in tests/*Test.java; do
+            java -Djava.awt.headless=true -cp /tmp/meow-v95-tests com.meowdoku.helper."$(basename "$test" .java)"
+          done
+          javac -d /tmp/meow-v95-metrics tests/metrics/android/content/*.java "$root"/{VerificationStatistics,FirstCatSettings,StreakStatistics}.java tests/metrics/{VerificationStatisticsTest,StreakStatisticsTest}.java
+          java -cp /tmp/meow-v95-metrics com.meowdoku.helper.VerificationStatisticsTest
+          java -cp /tmp/meow-v95-metrics com.meowdoku.helper.StreakStatisticsTest
+
       - name: Build APK
         run: |
           set -euo pipefail
           sdkmanager "platforms;android-35" "build-tools;35.0.0"
           gradle wrapper --gradle-version 8.9
           ./gradlew assembleDebug
+
+      - name: Android emulator dashboard and recovery smoke test
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/meow-avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          if [ -e /dev/kvm ]; then sudo chmod a+rw /dev/kvm; fi
+          sdkmanager "emulator" "platform-tools" "system-images;android-35;google_apis;x86_64"
+          echo no | avdmanager create avd -n meow-smoke -k "system-images;android-35;google_apis;x86_64" --force
+          emu="$ANDROID_HOME/emulator/emulator"
+          adb="$ANDROID_HOME/platform-tools/adb"
+          "$emu" -avd meow-smoke -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 2048 > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          ep=$!
+          cleanup() {
+            "$adb" logcat -b crash -d || true
+            "$adb" logcat -d -s MeowdokuStartup:E AndroidRuntime:E || true
+            "$adb" emu kill || true
+            kill "$ep" 2>/dev/null || true
+            tail -40 "$RUNNER_TEMP/emulator.log" || true
+          }
+          trap cleanup EXIT
+          timeout 300 "$adb" wait-for-device
+          for i in $(seq 1 150); do
+            if [ "$("$adb" shell getprop sys.boot_completed | tr -d '\r')" = "1" ]; then break; fi
+            sleep 2
+          done
+          test "$("$adb" shell getprop sys.boot_completed | tr -d '\r')" = "1"
+          "$adb" shell wm size 1440x3120
+          "$adb" shell wm density 560
+          "$adb" shell settings put global window_animation_scale 0
+          "$adb" shell settings put global transition_animation_scale 0
+          "$adb" shell settings put global animator_duration_scale 0
+          "$adb" shell input keyevent KEYCODE_WAKEUP
+          "$adb" shell wm dismiss-keyguard
+          pkg=com.meowdoku.helper
+          "$adb" install -r app/build/outputs/apk/debug/app-debug.apk
+          "$adb" shell pm clear "$pkg"
+          "$adb" logcat -c
+          launch() {
+            "$adb" shell am start -W -n "$pkg/.MainActivity" | tee "$RUNNER_TEMP/launch.txt"
+            grep -q "Status: ok" "$RUNNER_TEMP/launch.txt"
+            sleep 5
+            "$adb" shell pidof "$pkg"
+            "$adb" shell uiautomator dump /sdcard/meow-smoke.xml
+            "$adb" pull /sdcard/meow-smoke.xml "$RUNNER_TEMP/meow-smoke.xml"
+          }
+          launch
+          python3 - "$RUNNER_TEMP/meow-smoke.xml" <<'PY'
+          import sys,xml.etree.ElementTree as ET
+          root=ET.parse(sys.argv[1]).getroot()
+          labels=[v for n in root.iter('node') for v in (n.get('text',''),n.get('content-desc','')) if v]
+          for label in ['Meowdoku Helper','48','0','Enable floating cat','Enable screen reading','Open Meowdoku','Reports','Statistics']:
+              assert label in labels,(label,labels)
+          assert 'ALL-TIME UNASSISTED RECORD' in ' '.join(labels),labels
+          assert not any('recovery controls' in label for label in labels),labels
+          print("Fresh-install dashboard rendered; primary controls and restored record visible.")
+          PY
+          "$adb" exec-out screencap -p > "$RUNNER_TEMP/dashboard-v95.png"
+          "$adb" shell am force-stop "$pkg"
+          # Simulate an interrupted launch by changing ONLY the private
+          # startup marker in this disposable test emulator.
+          cat > "$RUNNER_TEMP/startup.xml" <<'XML'
+          <?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+          <map><boolean name="pending" value="true" /><boolean name="safe" value="false" /></map>
+          XML
+          "$adb" shell "run-as $pkg sh -c 'cat > shared_prefs/dashboard-startup-v95.xml'" < "$RUNNER_TEMP/startup.xml"
+          launch
+          python3 - "$RUNNER_TEMP/meow-smoke.xml" <<'PY'
+          import sys,xml.etree.ElementTree as ET
+          labels=[n.get('text','') for n in ET.parse(sys.argv[1]).getroot().iter('node')]
+          assert any('recovery controls' in label for label in labels),labels
+          for label in ['Enable / manage floating cat','Enable screen reading','Open Meowdoku','Reports','Statistics','Share startup diagnostics','Try dashboard again']:
+              assert label in labels,(label,labels)
+          print("Interrupted-launch recovery controls rendered successfully.")
+          PY
+          "$adb" logcat -b crash -d > "$RUNNER_TEMP/meow-crash.log"
+          if grep -q "Process: $pkg" "$RUNNER_TEMP/meow-crash.log"; then cat "$RUNNER_TEMP/meow-crash.log"; exit 1; fi
+
+      - name: Upload tested dashboard screenshot
+        if: success()
+        uses: actions/upload-artifact@v6
+        with:
+          name: dashboard-launch-test
+          path: ${{ runner.temp }}/dashboard-v95.png
 
       - name: Sign APK with permanent key
         env:
