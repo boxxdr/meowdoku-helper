@@ -37,7 +37,7 @@
              StreakStatistics streak=StreakStatistics.get(MainActivity.this);
              long record=streak.bestCount(),running=streak.currentCount();
              if(displayedBest>=0&&record>displayedBest){
-@@ -32,39 +36,59 @@
+@@ -32,48 +36,69 @@
                      ()->best.animate().scaleX(1f).scaleY(1f).setDuration(180).start()).start();
              }
              displayedBest=record;
@@ -115,16 +115,23 @@
          Window window=getWindow();
          window.setStatusBarColor(Color.TRANSPARENT);window.setNavigationBarColor(Color.TRANSPARENT);
          if(android.os.Build.VERSION.SDK_INT>=29)window.setNavigationBarContrastEnforced(false);
-@@ -73,7 +97,7 @@
-             if(window.getInsetsController()!=null)window.getInsetsController().setSystemBarsAppearance(0,
-                 WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS|WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
-         }else window.getDecorView().setSystemUiVisibility(0);
+-        if(android.os.Build.VERSION.SDK_INT>=30){
+-            window.setDecorFitsSystemWindows(false);
+-            if(window.getInsetsController()!=null)window.getInsetsController().setSystemBarsAppearance(0,
+-                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS|WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+-        }else window.getDecorView().setSystemUiVisibility(0);
 -        FrameLayout frame=new FrameLayout(this);frame.setBackground(new PawBackground());
++        // Ensure PhoneWindow has created its DecorView before touching any
++        // insets API. Calling getInsetsController() on a not-yet-created
++        // decor caused the v0.94 immediate launch crash.
++        View decor=window.getDecorView();
++        if(android.os.Build.VERSION.SDK_INT>=30)window.setDecorFitsSystemWindows(false);
++        else decor.setSystemUiVisibility(0);
 +        DashboardRoot frame=new DashboardRoot();frame.setBackground(new PawBackground());
          LinearLayout dashboard=new LinearLayout(this);dashboard.setOrientation(LinearLayout.VERTICAL);
          frame.addView(dashboard,new FrameLayout.LayoutParams(-1,-1));
          dashboard.setPadding(dp(16),dp(12),dp(16),dp(12));
-@@ -85,11 +109,20 @@
+@@ -85,11 +110,20 @@
          // Header with the very same mascot used in the floating overlay.
          LinearLayout header=row();header.setGravity(Gravity.CENTER_VERTICAL);
          mascot=new ImageView(this);
@@ -149,10 +156,20 @@
          mascot.setScaleType(ImageView.ScaleType.FIT_CENTER);mascot.setContentDescription("Detective cat");
          header.addView(mascot,new LinearLayout.LayoutParams(dp(58),-1));
          LinearLayout brand=column();brand.setGravity(Gravity.CENTER_VERTICAL);brand.setPadding(dp(9),0,0,0);
-@@ -140,6 +173,69 @@
+@@ -139,6 +173,78 @@
+         quick(lower,4,"Statistics",label("Performance & record",11,MUTED,false,Gravity.CENTER),()->showStatistics(),1);
          put(dashboard,lower,1.28f);
          setContentView(frame);frame.requestApplyInsets();
-     }
++        // Wait for attachment; the controller belongs to the attached view,
++        // not the as-yet-uninitialized PhoneWindow.
++        if(android.os.Build.VERSION.SDK_INT>=30)frame.post(()->{
++            try{
++                WindowInsetsController controller=frame.getWindowInsetsController();
++                if(controller!=null)controller.setSystemBarsAppearance(0,
++                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS|WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
++            }catch(RuntimeException e){android.util.Log.w("MeowdokuStartup","System bar appearance unavailable",e);}
++        });
++    }
 +    private static void updateText(TextView view,String text){if(!android.text.TextUtils.equals(view.getText(),text))view.setText(text);}
 +    private void recover(String stage,Throwable error){
 +        if(recoveryScheduled||safeMode)return;
@@ -215,11 +232,10 @@
 +                if(!firstFrame){firstFrame=true;captureUi.postDelayed(markReady,1800);}
 +            }catch(RuntimeException|LinkageError|OutOfMemoryError e){recover("Drawing dashboard",e);}
 +        }
-+    }
+     }
      private LinearLayout column(){LinearLayout l=new LinearLayout(this);l.setOrientation(LinearLayout.VERTICAL);return l;}
      private LinearLayout row(){LinearLayout l=new LinearLayout(this);l.setOrientation(LinearLayout.HORIZONTAL);return l;}
-     private void put(LinearLayout host,View child,float weight){
-@@ -149,7 +245,9 @@
+@@ -149,7 +255,9 @@
          TextView v=new TextView(this);v.setText(s);v.setTextColor(color);v.setTextSize(size);v.setGravity(gravity);
          v.setIncludeFontPadding(false);v.setMaxLines(1);v.setEllipsize(android.text.TextUtils.TruncateAt.END);
          if(bold)v.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
@@ -230,7 +246,7 @@
          return v;
      }
      private GradientDrawable card(int color,int radius,boolean border){
-@@ -200,12 +298,13 @@
+@@ -200,12 +308,13 @@
          try{startActivity(launch);}catch(RuntimeException e){toast("Unable to open Meowdoku.");}
      }
      private void showDiagnosticMenu(){
@@ -246,7 +262,7 @@
          }).setNegativeButton("Done",null).show();
      }
      private void showStatistics(){
-@@ -246,7 +345,7 @@
+@@ -246,7 +355,7 @@
      private final class PawBackground extends Drawable{
          final Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);
          @Override public void draw(Canvas c){
@@ -338,7 +354,7 @@
      }
      synchronized String report(long now){
          return "No-help streak tracking (introduced v0.91):\n"+
-@@ -98,7 +103,7 @@
+@@ -98,11 +103,11 @@
              "; duration: "+duration(started<0?0:now-started)+
              "; observed ad exits: "+ads+
              "\nAll-time no-help puzzle record: "+best+
@@ -347,6 +363,11 @@
              "\nObserved ad exits during record streak: "+bestAds+
              "\nLongest tracked no-help run: "+duration(longestMs)+
              "\nLast saved streak checkpoint: "+lastCount+" puzzles; "+lastAds+" observed ad exits; "+duration(lastMs)+
+             "\nHelp pauses, stops, and recognized foreground interruptions end the streak. "+
+-            "Unobserved manual touches cannot be distinguished reliably. Historical session totals are not imported.\n";
++            "Unobserved manual touches cannot be distinguished reliably. Unverified historical session totals are not imported; a documented record may be restored.\n";
+     }
+ }
 --- a/app/src/main/java/com/meowdoku/helper/VerificationStatistics.java
 +++ b/app/src/main/java/com/meowdoku/helper/VerificationStatistics.java
 @@ -24,6 +24,7 @@
