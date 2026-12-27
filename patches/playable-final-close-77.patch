@@ -1,0 +1,275 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index becd526..a279472 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@ android {
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 76
+-        versionName '0.76'
++        versionCode 77
++        versionName '0.77'
+     }
+ }
+ 
+diff --git a/app/src/main/java/com/meowdoku/helper/AdExitDetector.java b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+index 5fd6c52..ffc19e3 100644
+--- a/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+@@ -19,7 +19,7 @@ final class AdExitDetector {
+     static final class Scan {
+         final int width,height;
+         final List<AdExitRules.Caption> captions=new ArrayList<>();
+-        AdExitRules.Target cross,next,fastBadge,labeledNext,rapidBadge,circleSkip,quietReveal,playoutNext,playoutBlank;
++        AdExitRules.Target cross,playableFinalCross,next,fastBadge,labeledNext,rapidBadge,circleSkip,quietReveal,playoutNext,playoutBlank;
+         boolean playoutCard;
+         boolean rapidWrapper,rapidReveal,rapidCountdown;
+         boolean compactEndCard,infoBadge;
+@@ -304,6 +304,7 @@ final class AdExitDetector {
+         try {
+             int[] pixels=new int[w*h];
+             small.getPixels(pixels,0,w,0,0,w,h);
++            scan.playableFinalCross=PlayablePuzzleExitRules.circularClose(pixels,w,h,scan.width,scan.height);
+             scan.adChoices=SkipNextRules.adChoices(pixels,w,h);
+             scan.footerCloseMark=FooterCloseRules.mark(pixels,w,h);
+             scan.infoBadge=InfoBadgeRules.mark(pixels,w,h);
+diff --git a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+index b7cd698..5429ac9 100644
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -400,6 +400,15 @@ public class AutoPlaceService extends AccessibilityService {
+                 "Verified Playout transient skip glyph":"Playout reward card; waiting for revealed exit");
+             return new AdExitRules.Detection(true,arrow,false,false,false,blank);
+         }
++        // Check the final card independently of the stale playable AX tree
++        // before its skip-only rule can suppress a verified visible close.
++        AdExitRules.Target playableClose=PlayablePuzzleExitRules.finalClose(
++            scan.captions,scan.width,scan.height,scan.playableFinalCross);
++        if(playableClose!=null) {
++            DiagnosticReport.recognition("Game ad",scan,playableClose,
++                "Verified playable final-card X: circular glyph + accessible close + central CTA + footer AD");
++            return new AdExitRules.Detection(true,playableClose,false,false);
++        }
+         // This playable has an unrelated diagonal-cross pattern in its
+         // merchant header. Never allow that generic visual fallback here.
+         if(PlayablePuzzleExitRules.evidence(scan.captions,scan.width,scan.height)) {
+diff --git a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+index 8d6628e..3a21c01 100644
+--- a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
++++ b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+@@ -181,6 +181,7 @@ final class DiagnosticReport {
+         b.append("Candidate: ").append(target==null?"none":target.label+" @ "+target.x+","+target.y).append('\n');
+         b.append("Frame dimensions: ").append(scan.width).append('x').append(scan.height).append('\n');
+         b.append("Visual X: ").append(scan.cross==null?"none":scan.cross.x+","+scan.cross.y)
++         .append("; Playable final X: ").append(scan.playableFinalCross==null?"none":scan.playableFinalCross.x+","+scan.playableFinalCross.y)
+          .append("; Next: ").append(scan.next==null?"none":scan.next.x+","+scan.next.y)
+          .append("; Circular skip: ").append(scan.circleSkip==null?"none":scan.circleSkip.x+","+scan.circleSkip.y)
+          .append("; SDK ad wrapper: ").append(scan.rapidWrapper)
+diff --git a/app/src/main/java/com/meowdoku/helper/PlayablePuzzleExitRules.java b/app/src/main/java/com/meowdoku/helper/PlayablePuzzleExitRules.java
+index 7bdcffc..0ee81eb 100644
+--- a/app/src/main/java/com/meowdoku/helper/PlayablePuzzleExitRules.java
++++ b/app/src/main/java/com/meowdoku/helper/PlayablePuzzleExitRules.java
+@@ -30,6 +30,115 @@ final class PlayablePuzzleExitRules {
+         }
+         return badge && prompt && cta;
+     }
++    // The advertising SDK leaves the first playable's AX nodes in the tree
++    // when its final card is displayed. The visible dark circular X is a
++    // different stage, even if the stale prompt and footer still match.
++    private static boolean dark(int rgb) {
++        int r=rgb>>16&255,g=rgb>>8&255,b=rgb&255;
++        return Math.max(r,Math.max(g,b))<120;
++    }
++    private static boolean light(int rgb) {
++        return Math.min(rgb>>16&255,Math.min(rgb>>8&255,rgb&255))>195;
++    }
++    private static boolean nearLight(int[] rgb,int w,int h,int x,int y,int tolerance) {
++        for(int dy=-tolerance;dy<=tolerance;dy++)
++            for(int dx=-tolerance;dx<=tolerance;dx++)
++                if(x+dx>=0 && x+dx<w && y+dy>=0 && y+dy<h &&
++                    light(rgb[(y+dy)*w+x+dx]))return true;
++        return false;
++    }
++    static AdExitRules.Target circularClose(int[] rgb,int w,int h,int fullW,int fullH) {
++        if(w<240 || h<=w || rgb.length!=w*h || fullW<=0 || fullH<=fullW)return null;
++        int l=(int)(w*.80),r=w-1,t=(int)(h*.025),b=(int)(h*.16);
++        int rw=r-l+1,rh=b-t+1;
++        boolean[] seen=new boolean[rw*rh];
++        int[] queue=new int[seen.length];
++        AdExitRules.Target result=null;
++        // Find dark connected components only in the relevant header corner.
++        for(int y=t;y<=b;y++)for(int x=l;x<=r;x++) {
++            int seed=(y-t)*rw+x-l;
++            if(seen[seed] || !dark(rgb[y*w+x]))continue;
++            int head=0,tail=1,minX=x,maxX=x,minY=y,maxY=y;
++            boolean touches=false;
++            queue[0]=seed;seen[seed]=true;
++            while(head<tail) {
++                int n=queue[head++],px=l+n%rw,py=t+n/rw;
++                minX=Math.min(minX,px);maxX=Math.max(maxX,px);
++                minY=Math.min(minY,py);maxY=Math.max(maxY,py);
++                if(px==l||px==r||py==t||py==b)touches=true;
++                for(int k=0;k<4;k++) {
++                    int nx=px+(k==0?1:k==1?-1:0),ny=py+(k==2?1:k==3?-1:0);
++                    if(nx<l||nx>r||ny<t||ny>b)continue;
++                    int q=(ny-t)*rw+nx-l;
++                    if(!seen[q] && dark(rgb[ny*w+nx])){seen[q]=true;queue[tail++]=q;}
++                }
++            }
++            int cw=maxX-minX+1,ch=maxY-minY+1;
++            if(touches || cw<w*.045 || cw>w*.13 || ch<w*.045 || ch>w*.13 ||
++                Math.abs(cw-ch)>Math.max(cw,ch)*.17 || tail<cw*ch*.55 || tail>cw*ch*.86)continue;
++            float cx=(minX+maxX)*.5f,cy=(minY+maxY)*.5f,rad=(cw+ch)*.25f;
++            if(cx-rad*1.24<0 || cx+rad*1.24>=w || cy-rad*1.24<0 || cy+rad*1.24>=h)continue;
++            int darkRing=0,lightOutside=0;
++            for(int k=0;k<16;k++) {
++                double a=k*Math.PI/8,dx=Math.cos(a),dy=Math.sin(a);
++                if(dark(rgb[Math.round(cy+(float)(rad*.76*dy))*w+
++                    Math.round(cx+(float)(rad*.76*dx))]))darkRing++;
++                if(light(rgb[Math.round(cy+(float)(rad*1.20*dy))*w+
++                    Math.round(cx+(float)(rad*1.20*dx))]))lightOutside++;
++            }
++            if(darkRing<15 || lightOutside<14)continue;
++            int off=Math.max(2,Math.round(rad*.24f)),tolerance=Math.max(1,Math.round(rad*.065f));
++            int mx=Math.round(cx),my=Math.round(cy);
++            if(!nearLight(rgb,w,h,mx,my,tolerance))continue;
++            boolean cross=true;
++            for(int dx:new int[]{-1,1})for(int dy:new int[]{-1,1})
++                if(!nearLight(rgb,w,h,mx+dx*off,my+dy*off,tolerance))cross=false;
++            // Both diagonals must be bright; the four axial positions must
++            // remain dark. Reject a chevron, plus sign, timer or plain disc.
++            if(!cross || !dark(rgb[my*w+mx-off]) || !dark(rgb[my*w+mx+off]) ||
++                !dark(rgb[(my-off)*w+mx]) || !dark(rgb[(my+off)*w+mx]))continue;
++            AdExitRules.Target candidate=new AdExitRules.Target("x",cx*fullW/w,cy*fullH/h,fullW,fullH,125);
++            if(result!=null && !result.same(candidate))return null;
++            result=candidate;
++        }
++        return result;
++    }
++    static AdExitRules.Target finalClose(List<AdExitRules.Caption> captions,int w,int h,AdExitRules.Target visual) {
++        if(w<=0 || h<=w || visual==null || visual.width!=w || visual.height!=h ||
++            !"x".equals(visual.label) || !Float.isFinite(visual.x) || !Float.isFinite(visual.y) ||
++            visual.x<w*.82 || visual.x>w*.98 || visual.y<h*.04 || visual.y>h*.14 ||
++            AdExitRules.hasCountdown(captions,h))return null;
++        boolean badge=false,centralCTA=false;
++        for(AdExitRules.Caption c:captions) {
++            if(!bounds(c,w,h))continue;
++            String s=AdExitRules.normalize(c.text);
++            int cw=c.right-c.left,ch=c.bottom-c.top;
++            if(s.equals("ad") && x(c)<=w*.14 && y(c)>=h*.95 && y(c)<h*.998 &&
++                cw>=w*.012 && cw<=w*.08 && ch>=h*.003 && ch<=h*.035)badge=true;
++            if((s.equals("view now")||s.equals("learn more")) && x(c)>=w*.30 && x(c)<=w*.70 &&
++                y(c)>=h*.46 && y(c)<=h*.79 && cw>=w*.12 && cw<=w*.95 && ch<=h*.09)centralCTA=true;
++        }
++        if(!badge || !centralCTA)return null;
++        boolean accessibleClose=false;
++        for(AdExitRules.Caption c:captions) {
++            if(!bounds(c,w,h))continue;
++            String s=AdExitRules.normalize(c.text);
++            if(c.accessible && c.clickable && (s.equals("ad closed") || s.equals("default_close"))) {
++                int cw=c.right-c.left,ch=c.bottom-c.top;
++                if(cw>=w*.035 && cw<=w*.13 && ch>=w*.035 && ch<=w*.13 &&
++                    Math.abs(x(c)-visual.x)<=w*.025 && Math.abs(y(c)-visual.y)<=h*.015 &&
++                    visual.x>=c.left && visual.x<=c.right && visual.y>=c.top && visual.y<=c.bottom)
++                    accessibleClose=true;
++            }
++            // A live timer or skip glyph in the same button is contradictory.
++            if(!c.accessible && Math.abs(x(c)-visual.x)<=w*.035 && Math.abs(y(c)-visual.y)<=h*.022) {
++                String compact=s.replace(" ","");
++                if(compact.matches("[1-9][0-9]?s?") || compact.equals(">>") ||
++                    compact.equals("»") || compact.equals("››") || compact.equals("❯❯"))return null;
++            }
++        }
++        return accessibleClose?visual:null;
++    }
+     static AdExitRules.Target choose(List<AdExitRules.Caption> captions,int w,int h) {
+         if(!evidence(captions,w,h) || AdExitRules.hasCountdown(captions,h))return null;
+         AdExitRules.Target best=null;
+diff --git a/tests/PlayableFinal77Test.java b/tests/PlayableFinal77Test.java
+new file mode 100644
+index 0000000..053ecea
+--- /dev/null
++++ b/tests/PlayableFinal77Test.java
+@@ -0,0 +1,81 @@
++package com.meowdoku.helper;
++
++import java.util.*;
++import java.awt.*;
++import java.awt.image.BufferedImage;
++import java.nio.file.*;
++import javax.imageio.ImageIO;
++
++public final class PlayableFinal77Test {
++    static final int W=1440,H=3120,SW=480,SH=1040;
++    static void check(boolean ok,String why){if(!ok)throw new AssertionError(why);}
++    static AdExitRules.Caption c(String s,int l,int t,int r,int b,boolean ax,boolean click) {
++        return new AdExitRules.Caption(s,l,t,r,b,ax,click);
++    }
++    static java.util.List<AdExitRules.Caption> captions(){
++        return new ArrayList<>(Arrays.asList(
++            c("Drag pieces to complete puzzle",375,735,1064,799,true,false),
++            c("View now",71,2771,1368,2847,true,false),
++            c("View now",100,1908,1339,2003,true,false),
++            c("AD",63,3029,108,3068,true,false),
++            c("default_close",1256,203,1380,327,true,true),
++            c("Ad closed",1275,203,1380,308,true,true)));
++    }
++    static int[] fixture(String glyph){
++        BufferedImage im=new BufferedImage(SW,SH,BufferedImage.TYPE_INT_RGB);
++        Graphics2D g=im.createGraphics();
++        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING,RenderingHints.VALUE_ANTIALIAS_ON);
++        g.setColor(Color.WHITE);g.fillRect(0,0,SW,SH);
++        g.setColor(new Color(50,50,50));g.fillOval(419,67,41,41);
++        g.setColor(Color.WHITE);g.setStroke(new BasicStroke(1.8f));
++        if(glyph.equals("x")){g.drawLine(433,81,445,93);g.drawLine(445,81,433,93);}
++        if(glyph.equals(">")){g.drawLine(433,81,445,87);g.drawLine(445,87,433,93);}
++        if(glyph.equals("+")){g.drawLine(433,87,445,87);g.drawLine(439,81,439,93);}
++        if(glyph.equals("timer")){g.drawString("5",435,92);}
++        g.dispose();return im.getRGB(0,0,SW,SH,null,0,SW);
++    }
++    static AdExitRules.Target visual(int[] rgb){return PlayablePuzzleExitRules.circularClose(rgb,SW,SH,W,H);}
++    public static void main(String[] args)throws Exception {
++        var captions=captions();
++        check(PlayablePuzzleExitRules.evidence(captions,W,H),"The stale playable layout is still present");
++        check(PlayablePuzzleExitRules.choose(captions,W,H)==null,"Old skip-only rule waits forever on final card");
++        var x=visual(fixture("x"));
++        check(x!=null,"Recognize visible white X in dark circle");
++        check(x.x>=1275 && x.x<=1380 && x.y>=203 && x.y<=308,"X agrees with the enabled AX control");
++        var close=PlayablePuzzleExitRules.finalClose(captions,W,H,x);
++        check(close!=null && close.label.equals("x"),"Final X takes over despite stale playable prompt");
++        for(String glyph:Arrays.asList(">", "+", "timer","blank"))
++            check(visual(fixture(glyph))==null,"Reject "+glyph);
++        var noStale=new ArrayList<>(captions);noStale.remove(0);noStale.remove(0);
++        check(PlayablePuzzleExitRules.finalClose(noStale,W,H,x)!=null,"Still close if SDK removes stale playable nodes");
++        for(int index:new int[]{2,3}){
++            var missing=new ArrayList<>(captions);missing.remove(index);
++            check(PlayablePuzzleExitRules.finalClose(missing,W,H,x)==null,"Missing central CTA or AD badge");
++        }
++        var noAX=new ArrayList<>(captions);noAX.remove(5);noAX.remove(4);
++        check(PlayablePuzzleExitRules.finalClose(noAX,W,H,x)==null,"Never tap visual X without matching AX close");
++        check(PlayablePuzzleExitRules.finalClose(captions,W,H,null)==null,"AX labels alone are insufficient");
++        check(PlayablePuzzleExitRules.finalClose(captions,W,H,new AdExitRules.Target("x",1390,300,W,H,125))==null,"Reject mismatched glyph");
++        var blocked=new ArrayList<>(captions);
++        blocked.add(c("Skip in 5",90,100,220,145,false,false));
++        check(PlayablePuzzleExitRules.finalClose(blocked,W,H,x)==null,"Countdown takes precedence");
++        blocked.remove(blocked.size()-1);blocked.add(c(">>",1303,235,1348,276,false,false));
++        check(PlayablePuzzleExitRules.finalClose(blocked,W,H,x)==null,"Contradictory chevrons block final close");
++        var gate=new AdExitRules.Gate();
++        var next=new AdExitRules.Target(SkipNextRules.NEXT,1327.5f,255.5f,W,H,120);
++        check(gate.observe(next)==AdExitRules.Gate.WAIT && gate.observe(next)==AdExitRules.Gate.TAP,"First-stage skip");
++        check(gate.observe(close)==AdExitRules.Gate.WAIT && gate.observe(close)==AdExitRules.Gate.TAP,"Independent final-stage confirmation");
++        // Optional private replay: never necessary to store user screenshots in git.
++        for(String arg:args) {
++            BufferedImage raw=ImageIO.read(Path.of(arg).toFile());
++            BufferedImage im=new BufferedImage(SW,SH,BufferedImage.TYPE_INT_RGB);
++            Graphics2D g=im.createGraphics();g.setRenderingHint(RenderingHints.KEY_INTERPOLATION,RenderingHints.VALUE_INTERPOLATION_BILINEAR);
++            g.drawImage(raw,0,0,SW,SH,null);g.dispose();
++            var actual=visual(im.getRGB(0,0,SW,SH,null,0,SW));
++            check(actual!=null && PlayablePuzzleExitRules.finalClose(captions,W,H,actual)!=null,
++                "Actual capture replay: "+arg);
++            System.out.println("Actual final card verified at "+actual.x+","+actual.y);
++        }
++        System.out.println("v0.77 playable final-close regressions passed.");
++    }
++}
