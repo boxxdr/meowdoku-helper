@@ -1,0 +1,295 @@
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 91
+-        versionName '0.91'
++        versionCode 92
++        versionName '0.92'
+     }
+ }
+ 
+--- a/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+@@ -19,7 +19,7 @@
+     static final class Scan {
+         final int width,height;
+         final List<AdExitRules.Caption> captions=new ArrayList<>();
+-        AdExitRules.Target cross,playableFinalCross,shoppingCross,next,fastBadge,labeledNext,rapidBadge,circleSkip,quietReveal,playoutNext,playoutBlank;
++        AdExitRules.Target cross,redditCloseBadge,playableFinalCross,shoppingCross,next,fastBadge,labeledNext,rapidBadge,circleSkip,quietReveal,playoutNext,playoutBlank;
+         boolean playoutCard;
+         VideoPillRules.Reading videoPill;
+         boolean rapidWrapper,rapidReveal,rapidCountdown,crownHud;
+@@ -317,6 +317,7 @@
+                 scan.shoppingCross=ShoppingCardRules.sheetCross(pixels,w,h,scan.width,scan.height,scan.captions);
+                 return;
+             }
++            scan.redditCloseBadge=WebsiteAdRules.findRedditCloseBadge(pixels,w,h,scan.width,scan.height);
+             scan.videoPill=VideoPillRules.find(pixels,w,h,scan.width,scan.height);
+             scan.playableFinalCross=PlayablePuzzleExitRules.circularClose(pixels,w,h,scan.width,scan.height);
+             scan.adChoices=SkipNextRules.adChoices(pixels,w,h);
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -243,7 +243,8 @@
+             if(!StoreExitRules.GAME.equals(packageOf(root))||root.getWindowId()!=frame.scope.window)return false;
+             AdExitDetector.Scan live=new AdExitDetector.Scan(target.width,target.height);
+             collectAdCaptions(root,live,new int[]{0},0);
+-            if(!WebsiteAdRules.safeLiveExit(live.captions,target)||
++            if(!(WebsiteAdRules.openShellTarget(target)?WebsiteAdRules.safeLiveRedditTouch(live.captions,target):
++                WebsiteAdRules.safeLiveExit(live.captions,target))||
+                 !a.clickGameCloseNode(root,target,root.getWindowId(),new int[]{0},false)||
+                 ScreenCaptureService.freshAdEvidence()!=frame)return false;
+             return tapOnce(target.x,target.y,callback); // no Play lease or generic tap
+@@ -530,13 +531,14 @@
+             AdExitRules.Target close=WebsiteAdRules.choose(scan.captions,scan.width,scan.height,scan.adChoices,scan.cross);
+             close=WebsiteAdRules.corroborateSkip(close,scan.captions,scan.adChoices,scan.next);
+             close=WebsiteAdRules.corroborateClose(close,scan.captions,scan.adChoices,scan.cross);
++            close=WebsiteAdRules.corroborateRedditClose(close,scan.captions,scan.redditCloseBadge);
+             if(WebsiteAdRules.staleSkipAgainstClose(close,scan.captions,scan.adChoices,scan.cross)) {
+                 DiagnosticReport.recognition("Game ad",scan,null,"Website ad: visible X replaced Skip; waiting for current Close label");
+                 return new AdExitRules.Detection(true,null,false,false);
+             }
+             DiagnosticReport.recognition("Game ad",scan,close,countdown?
+                 "Website ad: countdown active; suppress artwork/CTA candidates":close!=null?
+-                close.visualSkip?"Website ad: verified Skip plus matching visible glyph":close.visualClose?"Website ad: verified Close plus matching visible X":"Website ad: independently verified close control":
++                close.visualSkip?"Website ad: verified Skip plus matching visible glyph":close.visualClose?(WebsiteAdRules.openShellTarget(close)?"Reddit sheet: explicit Close plus independently verified circular X":"Website ad: verified Close plus matching visible X"):"Website ad: independently verified close control":
+                 "Website ad: no safe close/skip; suppress logo/image/commercial CTA taps and Back");
+             return new AdExitRules.Detection(true,close,countdown,false);
+         }
+--- a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
++++ b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+@@ -210,6 +210,7 @@
+         b.append("Candidate: ").append(target==null?"none":target.label+" @ "+target.x+","+target.y).append('\n');
+         b.append("Frame dimensions: ").append(scan.width).append('x').append(scan.height).append('\n');
+         b.append("Visual X: ").append(scan.cross==null?"none":scan.cross.x+","+scan.cross.y)
++         .append("; Reddit circular X: ").append(scan.redditCloseBadge==null?"none":scan.redditCloseBadge.x+","+scan.redditCloseBadge.y)
+          .append("; Shopping boxed X: ").append(scan.shoppingCross==null?"none":scan.shoppingCross.x+","+scan.shoppingCross.y)
+          .append("; Playable final X: ").append(scan.playableFinalCross==null?"none":scan.playableFinalCross.x+","+scan.playableFinalCross.y)
+          .append("; Next: ").append(scan.next==null?"none":scan.next.x+","+scan.next.y)
+--- a/app/src/main/java/com/meowdoku/helper/WebsiteAdRules.java
++++ b/app/src/main/java/com/meowdoku/helper/WebsiteAdRules.java
+@@ -64,7 +64,8 @@
+     // "Open" is too generic to recognize an ad on its own. The Reddit
+     // information sheet exposes a background image tracking link, a wide
+     // SDK footer with matching nested text, and an explicit corner Close.
+-    // This family has semantic Close only; never tap the overlapping link.
++    // Prefer semantic Close; the separately verified Reddit button is the
++    // only physical fallback permitted within its known backdrop link.
+     private static boolean openShell(List<AdExitRules.Caption> captions,int w,int h) {
+         boolean image=false,close=false,open=false;
+         for(AdExitRules.Caption c:captions) {
+@@ -324,6 +325,115 @@
+                 Math.abs(cross.x-t.x)<=(c.right-c.left)*.30f&&Math.abs(cross.y-t.y)<=(c.bottom-c.top)*.30f)return true;
+         return false;
+     }
++    // Reddit has two layers: the old full-width tracking-image AX node
++    // includes the real, separate foreground circular Close control. Do not
++    // weaken destinationAt or the ordinary website touchscreen fallback.
++    private static boolean redditTracking(String text) {
++        String s=AdExitRules.normalize(text);
++        return (s.startsWith("%3futm_source")||s.startsWith("www.reddit.com%3futm_source")||
++            s.startsWith("https://www.reddit.com%3futm_source"))&&
++            s.contains("utm_medium%3ddisplay_googleads")&&s.contains("utm_campaign%3dua_demand_gen_mobile_logged_in")&&
++            s.contains("com.oakever");
++    }
++    private static boolean redditBackdrop(AdExitRules.Caption c,int w,int h) {
++        return imageLink(c,w,h)&&redditTracking(c.text)&&c.left<=w*.05&&c.right>=w*.95&&
++            c.top>=h*.035&&c.top<=h*.075&&c.bottom>=h*.45&&c.bottom<=h*.53;
++    }
++    private static boolean redditPanel(List<AdExitRules.Caption> captions,int w,int h) {
++        boolean title=false,art=false,button=false,backdrop=false;
++        for(AdExitRules.Caption c:captions) {
++            if(!valid(c,w,h)||!c.accessible)continue;
++            backdrop|=redditBackdrop(c,w,h);
++            if(AdExitRules.normalize(c.text).equals("reddit")&&
++                x(c)>=w*.40&&x(c)<=w*.60&&y(c)>=h*.26&&y(c)<=h*.32&&
++                c.right-c.left<=w*.24&&c.bottom-c.top<=h*.055)title=true;
++            if(c.clickable&&redditTracking(c.text)&&
++                c.left>=w*.20&&c.left<=w*.32&&c.right>=w*.68&&c.right<=w*.80&&
++                c.top>=h*.31&&c.top<=h*.38&&c.bottom>=h*.53&&c.bottom<=h*.62)art=true;
++            if(c.clickable&&openLabel(c.text)&&
++                c.left>=w*.18&&c.left<=w*.32&&c.right>=w*.68&&c.right<=w*.82&&
++                c.top>=h*.82&&c.top<=h*.89&&c.bottom>=h*.90&&c.bottom<=h*.95)button=true;
++        }
++        return title&&art&&button&&backdrop;
++    }
++    private static int badgeLum(int[] rgb,int w,int x,int y) {
++        int p=rgb[y*w+x];
++        return ((p>>16&255)*77+(p>>8&255)*150+(p&255)*29)>>8;
++    }
++    private static int badgeSample(int[] rgb,int w,int x,int y,double radius,double angle) {
++        return badgeLum(rgb,w,Math.round(x+(float)(radius*Math.cos(angle))),
++            Math.round(y+(float)(radius*Math.sin(angle))));
++    }
++    // Independent circular pale disc, dark diagonal X, light axial pixels,
++    // dark outer ring and light foreground sheet. Read only permitted game
++    // frames. No OCR or clickable text alone can authorize this exception.
++    static AdExitRules.Target findRedditCloseBadge(int[] rgb,int w,int h,int fullW,int fullH) {
++        if(w<300||h<=w||rgb.length!=w*h||fullW<=0||fullH<=fullW)return null;
++        int sheet=0;
++        for(double fx:new double[]{.12,.50,.88})for(double fy:new double[]{.15,.19})
++            if(badgeLum(rgb,w,(int)(w*fx),(int)(h*fy))>=205)sheet++;
++        for(double fx:new double[]{.08,.92})for(double fy:new double[]{.43,.66})
++            if(badgeLum(rgb,w,(int)(w*fx),(int)(h*fy))>=205)sheet++;
++        if(sheet<9)return null;
++        AdExitRules.Target best=null;int bestScore=-1;
++        for(int cy=(int)(h*.065);cy<=(int)(h*.105);cy++)
++            for(int cx=(int)(w*.875);cx<=(int)(w*.943);cx++){
++                if(badgeLum(rgb,w,cx,cy)>100)continue;
++                int score=0;boolean cross=true;
++                for(int i=0;i<4;i++){
++                    double a=i*Math.PI/2;
++                    int axis=badgeSample(rgb,w,cx,cy,w*.0125,a);
++                    int diag=badgeSample(rgb,w,cx,cy,w*.0125,a+Math.PI/4);
++                    if(axis<165||diag>105||axis-diag<85){cross=false;break;}
++                    score+=axis-diag;
++                }
++                if(!cross)continue;
++                int ring=0;
++                for(int i=0;i<12;i++){
++                    double a=i*Math.PI/6;
++                    int inner=badgeSample(rgb,w,cx,cy,w*.025,a);
++                    int outer=badgeSample(rgb,w,cx,cy,w*.038,a);
++                    if(inner>=165&&outer<=135&&inner-outer>=65){ring++;score+=inner-outer;}
++                }
++                if(ring<11)continue;
++                AdExitRules.Target candidate=new AdExitRules.Target("x",cx*fullW/(float)w,cy*fullH/(float)h,fullW,fullH,130);
++                // Two unrelated plausible badges are ambiguous. Small
++                // differences from antialiasing are one physical button.
++                if(best!=null&&(Math.abs(best.x-candidate.x)>fullW*.018||
++                    Math.abs(best.y-candidate.y)>fullH*.009))return null;
++                if(score>bestScore){best=candidate;bestScore=score;}
++            }
++        return best;
++    }
++    static boolean safeLiveRedditTouch(List<AdExitRules.Caption> captions,AdExitRules.Target t) {
++        if(!openShellTarget(t)||!t.visualClose||!safeLiveOpenShell(captions,t)||
++            !redditPanel(captions,t.width,t.height)||t.x<t.width*.88||t.x>t.width*.94||
++            t.y<t.height*.065||t.y>t.height*.105)return false;
++        boolean close=false,backdrop=false;
++        for(AdExitRules.Caption c:captions){
++            if(!valid(c,t.width,t.height)||!c.accessible||!c.clickable||!contains(c,t.x,t.y))continue;
++            if(matchesAccessibleTarget(t,c)){
++                if(Math.abs(x(c)-t.x)>t.width*.008||Math.abs(y(c)-t.y)>t.height*.004)return false;
++                close=true;
++            }else if(redditBackdrop(c,t.width,t.height))backdrop=true;
++            else return false; // including any additional overlapping CTA/link
++        }
++        return close&&backdrop;
++    }
++    static AdExitRules.Target corroborateRedditClose(AdExitRules.Target t,List<AdExitRules.Caption> captions,
++            AdExitRules.Target badge) {
++        if(!openShellTarget(t)||badge==null||!AdExitRules.crossLabel(badge.label)||
++            badge.width!=t.width||badge.height!=t.height||!Float.isFinite(badge.x)||!Float.isFinite(badge.y)||
++            Math.abs(badge.x-t.x)>t.width*.009||Math.abs(badge.y-t.y)>t.height*.005)return t;
++        for(AdExitRules.Caption c:captions){
++            if(!matchesAccessibleTarget(t,c)||!contains(c,badge.x,badge.y)||
++                c.right-c.left<t.width*.045||c.right-c.left>t.width*.085||
++                c.bottom-c.top<t.width*.045||c.bottom-c.top>t.width*.085)continue;
++            AdExitRules.Target verified=new AdExitRules.Target(t.label,t.x,t.y,t.width,t.height,t.priority,t.identity,false,true);
++            if(safeLiveRedditTouch(captions,verified))return verified;
++        }
++        return t;
++    }
+     private static boolean knownImage(List<AdExitRules.Caption> captions,int w,int h) {
+         for(AdExitRules.Caption c:captions)if(imageLink(c,w,h))return true;
+         return false;
+--- /dev/null
++++ b/tests/RedditTouch92Test.java
+@@ -0,0 +1,94 @@
++package com.meowdoku.helper;
++import java.util.*;
++import java.awt.Graphics2D;
++import java.awt.RenderingHints;
++import java.awt.image.BufferedImage;
++import javax.imageio.ImageIO;
++import java.io.File;
++public final class RedditTouch92Test {
++    static final int W=1440,H=3120,SW=480,SH=1040;
++    static void check(boolean v,String why){if(!v)throw new AssertionError(why);}
++    static List<AdExitRules.Caption> report(boolean domain){
++        var r=new ArrayList<AdExitRules.Caption>();
++        for(var c:RedditOpen91Test.report()){
++            String label=c.text;
++            if(domain&&RedditOpen91Test.LINK.equals(label))label="www.reddit.com"+label;
++            if(domain&&label.equals("Ask about it"))label="Talk deeply about it";
++            r.add(new AdExitRules.Caption(label,c.left,c.top,c.right,c.bottom,c.accessible,c.clickable));
++        }
++        return r;
++    }
++    // Synthetic geometry only: pale circular control on dark header over a
++    // light panel. No advertisement images are distributed in the repository.
++    static int[] synthetic(boolean x,boolean disc,boolean sheet){
++        int[] rgb=new int[SW*SH];
++        for(int py=0;py<SH;py++)for(int px=0;px<SW;px++){
++            double dx=px-436,dy=py-87,r=Math.hypot(dx,dy);
++            int color=sheet&&py>SH*.134?0xf6f7f8:0x942100;
++            if(disc&&r<=15)color=0xefcccc;
++            if(x&&Math.abs(dx)<=6&&Math.abs(dy)<=6&&Math.abs(Math.abs(dx)-Math.abs(dy))<=1.3)color=0x210400;
++            rgb[py*SW+px]=color;
++        }
++        return rgb;
++    }
++    static AdExitRules.Target badge(int[] pixels){return WebsiteAdRules.findRedditCloseBadge(pixels,SW,SH,W,H);}
++    static AdExitRules.Target actual(File path)throws Exception{
++        BufferedImage im=ImageIO.read(path);
++        check(im.getWidth()==W&&im.getHeight()==H,"Expected report screenshot geometry");
++        BufferedImage scaled=new BufferedImage(SW,SH,BufferedImage.TYPE_INT_RGB);
++        Graphics2D g=scaled.createGraphics();
++        g.setRenderingHint(RenderingHints.KEY_INTERPOLATION,RenderingHints.VALUE_INTERPOLATION_BILINEAR);
++        g.drawImage(im,0,0,SW,SH,null);g.dispose();
++        return badge(scaled.getRGB(0,0,SW,SH,null,0,SW));
++    }
++    public static void main(String[] args)throws Exception{
++        var b=badge(synthetic(true,true,true));
++        check(b!=null,"Independently detect pale circular X on foreground sheet");
++        check(badge(synthetic(false,true,true))==null,"Plain disc is not X");
++        check(badge(synthetic(true,false,true))==null,"Artwork X is not separate circular control");
++        check(badge(synthetic(true,true,false))==null,"No information sheet");
++        for(boolean domain:new boolean[]{false,true}){
++            var r=report(domain);var t=WebsiteAdRules.choose(r,W,H,false,null);
++            check(t!=null&&!t.visualClose,"AX node alone cannot authorize touch");
++            check(WebsiteAdRules.corroborateRedditClose(t,r,null)==t,"Missing badge retains AX only");
++            var v=WebsiteAdRules.corroborateRedditClose(t,r,b);
++            check(v.visualClose&&WebsiteAdRules.safeLiveRedditTouch(r,v),"Exact independently proven foreground X");
++            check(WebsiteAdRules.destinationAt(r,W,H,v)&&!WebsiteAdRules.safeLiveExit(r,v),"General overlapping-destination prohibition unchanged");
++            var gate=new AdExitRules.Gate();var scope=new AdExitRules.Scope(18961,5,2);
++            var e1=new AdExitRules.Evidence(scope,1,1000);var e2=new AdExitRules.Evidence(scope,2,2500);
++            var e3=new AdExitRules.Evidence(scope,3,4000);var e4=new AdExitRules.Evidence(scope,4,5500);
++            check(gate.observeWebsiteExit(v,e1,1000)==AdExitRules.Gate.WAIT,"First frame");
++            check(gate.observeWebsiteExit(v,e2,2500)==AdExitRules.Gate.TAP&&!gate.websiteTouchAuthorized(),"First action semantic");
++            gate.noteWebsiteExitAxAttempt();
++            check(gate.observeWebsiteExit(v,e3,4000)==AdExitRules.Gate.WAIT,"One fresh post-action frame insufficient");
++            check(gate.observeWebsiteExit(v,e3,4001)==AdExitRules.Gate.WAIT,"Duplicate frame insufficient");
++            check(gate.observeWebsiteExit(v,e4,5500)==AdExitRules.Gate.TAP&&gate.websiteTouchAuthorized(),"Exactly one scoped touch fallback");
++            check(gate.observeWebsiteExit(v,new AdExitRules.Evidence(scope,5,7000),7000)==AdExitRules.Gate.BLOCKED,"No touch spam");
++            var changed=new AdExitRules.Scope(18962,6,2);
++            check(gate.observeWebsiteExit(v,new AdExitRules.Evidence(changed,6,8500),8500)==AdExitRules.Gate.WAIT&&!gate.websiteTouchAuthorized(),"Window change revokes permission");
++            var extra=new ArrayList<>(r);
++            extra.add(RedditOpen91Test.c("Open",1260,213,1357,311,true));
++            check(!WebsiteAdRules.safeLiveRedditTouch(extra,v),"Overlapping additional CTA blocks physical touch");
++            extra=new ArrayList<>(r);extra.add(RedditOpen91Test.c("https://other.example",1250,200,1390,330,true));
++            check(!WebsiteAdRules.safeLiveRedditTouch(extra,v),"Overlapping unknown URL blocks physical touch");
++            extra=new ArrayList<>(r);extra.removeIf(c->c.text.equals("Reddit"));
++            check(!WebsiteAdRules.safeLiveRedditTouch(extra,v),"Missing advertiser heading blocks physical touch");
++            extra=new ArrayList<>(r);extra.removeIf(c->c.text.equals("Open")&&c.left==344);
++            check(!WebsiteAdRules.safeLiveRedditTouch(extra,v),"Missing sheet CTA blocks physical touch");
++            extra=new ArrayList<>(r);extra.removeIf(c->c.text.equals("Close"));
++            check(!WebsiteAdRules.safeLiveRedditTouch(extra,v),"Missing enabled Close blocks physical touch");
++            extra=new ArrayList<>(r);extra.add(RedditOpen91Test.c("3",1280,145,1330,195,false));
++            check(!WebsiteAdRules.safeLiveRedditTouch(extra,v),"Countdown blocks physical touch");
++            var shifted=new AdExitRules.Target("x",b.x-45,b.y,W,H,130);
++            check(!WebsiteAdRules.corroborateRedditClose(t,r,shifted).visualClose,"Unaligned visual X cannot authorize touch");
++            // Exact uploaded report screenshot may be optionally replayed on
++            // the local workstation, not included in CI or repository assets.
++            if(args.length==2){
++                var real=actual(new File(args[domain?1:0]));
++                System.out.println("Report "+(domain?"v0.91":"v0.90")+" badge: "+(real==null?"not found":real.x+","+real.y));
++                check(real!=null&&WebsiteAdRules.corroborateRedditClose(t,r,real).visualClose,"Uploaded report screenshot passes end-to-end visual and AX evidence");
++            }
++        }
++        System.out.println("v0.92 Reddit independent visual badge, one-time post-AX touch and negative guards passed.");
++    }
++}
