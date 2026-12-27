@@ -1,0 +1,355 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 2c93c3d..450dcd8 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@ android {
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 85
+-        versionName '0.85'
++        versionCode 86
++        versionName '0.86'
+     }
+ }
+ 
+diff --git a/app/src/main/java/com/meowdoku/helper/AdExitRules.java b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+index 1850f21..d82e8e6 100644
+--- a/app/src/main/java/com/meowdoku/helper/AdExitRules.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+@@ -88,6 +88,22 @@ final class AdExitRules {
+         return false;
+     }
+ 
++    // Bare numeric countdowns are meaningful only in a positively
++    // recognized ad. Restrict to compact upper-corner captions, not prices,
++    // scores or unrelated numbers in the middle of the screen.
++    static boolean hasHeaderCountdown(List<Caption> captions,int w,int h) {
++        if(hasCountdown(captions,h))return true;
++        if(w<=0||h<=w)return false;
++        for(Caption c:captions) {
++            float x=(c.left+c.right)*.5f,y=(c.top+c.bottom)*.5f;
++            if(c.left<0||c.top<0||c.right>w||c.bottom>h||c.right<=c.left||c.bottom<=c.top||
++                c.right-c.left>w*.11||c.bottom-c.top>h*.055||
++                y<h*.025||y>h*.16||(x>w*.15&&x<w*.85))continue;
++            if(normalize(c.text).replace(" ","").matches("0*[1-9][0-9]?s?"))return true;
++        }
++        return false;
++    }
++
+     // Playable-game artwork has no reliable close symbol. Require several
+     // independent text cues before classifying this reported ad family.
+     static boolean playableEvidence(List<Caption> captions,int w,int h) {
+diff --git a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+index 9d8cf7e..6816681 100644
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -440,8 +440,6 @@ public class AutoPlaceService extends AccessibilityService {
+         AutoPlaceService service=active;
+         if(scan==null || service==null || !service.inGame()) return AdExitRules.Detection.NONE;
+         if(scan.rapidCountdown) {DiagnosticReport.recognition("Game ad",scan,null,"Countdown");return new AdExitRules.Detection(true,null,true,false);}
+-        if(scan.rapidBadge!=null) {DiagnosticReport.recognition("Game ad",scan,scan.rapidBadge,"Rapid Next candidate");return new AdExitRules.Detection(true,scan.rapidBadge,false,false);}
+-        if(scan.fastBadge!=null) {DiagnosticReport.recognition("Game ad",scan,scan.fastBadge,"Google Play skip candidate");return new AdExitRules.Detection(true,scan.fastBadge,false,false);}
+         AccessibilityNodeInfo root=service.getRootInActiveWindow();
+         if(root==null) return AdExitRules.Detection.NONE;
+         try {
+@@ -452,15 +450,38 @@ public class AutoPlaceService extends AccessibilityService {
+             android.util.Log.w("MeowdokuHelper","Ad accessibility inspection failed",e);
+             return AdExitRules.Detection.NONE;
+         } finally { root.recycle(); }
+-        if(WebsiteAdRules.evidence(scan.captions,scan.width,scan.height,scan.adChoices)) {
++        boolean website=WebsiteAdRules.evidence(scan.captions,scan.width,scan.height,scan.adChoices);
++        // Respect a positive countdown before ANY specialized or generic
++        // exit action. Only independently recognized ads qualify, so game
++        // numbers alone never stop ordinary puzzle/home navigation.
++        boolean recognizedAd=website||scan.adChoices||scan.rapidWrapper||scan.footerCloseMark||
++            scan.infoBadge||scan.fastBadge!=null||scan.rapidBadge!=null||scan.busPlayable||
++            scan.playoutCard||scan.videoPill!=null||scan.circleSkip!=null||
++            AdExitRules.hasEvidence(scan.captions,scan.width,scan.height)||
++            SkipNextRules.evidence(scan.captions,scan.width,scan.height,scan.adChoices,
++                scan.videoHeader,scan.videoCTA,scan.next)||
++            ShoppingCardRules.evidence(scan.captions,scan.width,scan.height)||
++            SponsoredCloseRules.evidence(scan.captions,scan.width,scan.height)||
++            ExploreNextRules.evidence(scan.captions,scan.width,scan.height)||
++            InMobiRules.evidence(scan.captions,scan.width,scan.height)||
++            PlayablePuzzleExitRules.evidence(scan.captions,scan.width,scan.height)||
++            CompactAdRules.endCardEvidence(scan.captions,scan.width,scan.height,scan.cross,scan.compactEndCard);
++        if(recognizedAd&&AdExitRules.hasHeaderCountdown(scan.captions,scan.width,scan.height)) {
++            DiagnosticReport.recognition("Game ad",scan,null,
++                "Verified ad countdown (including numeric corner control); all exit actions withheld");
++            return new AdExitRules.Detection(true,null,true,false);
++        }
++        if(website) {
+             boolean countdown=WebsiteAdRules.countdown(scan.captions,scan.width,scan.height);
+             AdExitRules.Target close=WebsiteAdRules.choose(scan.captions,scan.width,scan.height,scan.adChoices,scan.cross);
+             DiagnosticReport.recognition("Game ad",scan,close,countdown?
+                 "Website ad: countdown active; suppress artwork/CTA candidates":close!=null?
+                 "Website ad: independently verified close control":
+-                "Website ad: no safe close; suppress logo/image/Visit Site taps and Back");
++                "Website ad: no safe close/skip; suppress logo/image/commercial CTA taps and Back");
+             return new AdExitRules.Detection(true,close,countdown,false);
+         }
++        if(scan.rapidBadge!=null) {DiagnosticReport.recognition("Game ad",scan,scan.rapidBadge,"Rapid Next candidate");return new AdExitRules.Detection(true,scan.rapidBadge,false,false);}
++        if(scan.fastBadge!=null) {DiagnosticReport.recognition("Game ad",scan,scan.fastBadge,"Google Play skip candidate");return new AdExitRules.Detection(true,scan.fastBadge,false,false);}
+         if(scan.videoPill!=null && VideoPillRules.wrapper(scan.captions,scan.width,scan.height)) {
+             boolean countdown=AdExitRules.hasCountdown(scan.captions,scan.height);
+             boolean waiting=!scan.videoPill.ready();
+@@ -609,9 +630,16 @@ public class AutoPlaceService extends AccessibilityService {
+         if(scan.busPlayable && target==null && !AdExitRules.hasCountdown(scan.captions,scan.height))
+             target=new AdExitRules.Target(FastPlayableRules.BUS_REVEAL,scan.width*.50f,scan.height*.435f,scan.width,scan.height,30);
+         if(footerClose!=null) target=footerClose;
++        // Generic artwork X candidates need independent local corroboration.
++        // A recognized commercial CTA elsewhere does not make a logo safe.
++        boolean rejectedVisual=target!=null&&AdExitRules.crossLabel(target.label)&&
++            (WebsiteAdRules.destinationAt(scan.captions,scan.width,scan.height,target)||
++                target==scan.cross&&!WebsiteAdRules.safeGenericVisual(scan.captions,scan.width,scan.height,target));
++        if(rejectedVisual)target=null;
+         String reason=target!=null?(footerClose!=null && footerClose.same(target)?
+             (sideClose!=null?"Verified multilingual side-by-side close footer":"Verified footer CLOSE below OPEN + ad-information mark"):cornerCross!=null && cornerCross.same(target)?
+             "Corner Ad badge + corroborated X":"Exit/home candidate"):
++            rejectedVisual?"Uncorroborated artwork X or linked destination; tap withheld":
+             AdExitRules.hasCountdown(scan.captions,scan.height)?"Countdown":
+             "No verified target; "+AdExitRules.cornerAdDiagnostic(scan.captions,scan.width,scan.height,scan.cross);
+         DiagnosticReport.recognition("Game ad",scan,target,reason);
+@@ -619,8 +647,8 @@ public class AutoPlaceService extends AccessibilityService {
+             adEvidence || nextEvidence || scan.busPlayable,
+             target,
+             AdExitRules.hasCountdown(scan.captions,scan.height),
+-            AdExitRules.backEligible(scan.captions,scan.width,scan.height),false,
+-            target==null && scan.cross==null && scan.next==null ?
++            !rejectedVisual && AdExitRules.backEligible(scan.captions,scan.width,scan.height),false,
++            !rejectedVisual && target==null && scan.cross==null && scan.next==null ?
+                 StalledAdReveal.choose(scan.rapidWrapper,scan.visualInspected,scan.compactEndCard,
+                     scan.captions,scan.width,scan.height,scan.quietReveal):null);
+     }
+diff --git a/app/src/main/java/com/meowdoku/helper/WebsiteAdRules.java b/app/src/main/java/com/meowdoku/helper/WebsiteAdRules.java
+index 03e5088..a0f0101 100644
+--- a/app/src/main/java/com/meowdoku/helper/WebsiteAdRules.java
++++ b/app/src/main/java/com/meowdoku/helper/WebsiteAdRules.java
+@@ -25,8 +25,24 @@ final class WebsiteAdRules {
+         return s.equals("visit site")||s.equals("visit website")||s.equals("visit our website")||
+             s.equals("go to website")||s.equals("open website");
+     }
++    private static boolean commercialCTA(String text) {
++        String s=AdExitRules.normalize(text);
++        return visit(s)||s.equals("learn more")||s.equals("shop now")||s.equals("buy now")||
++            s.equals("sign up")||s.equals("sign up now")||s.equals("register now")||
++            s.equals("subscribe now")||s.equals("book now")||s.equals("contact us")||
++            s.equals("get quote")||s.equals("get a quote")||s.equals("apply now")||
++            s.equals("try now")||s.equals("visit now")||s.equals("get offer")||
++            s.equals("see offers")||s.equals("view offers")||s.equals("discover more");
++    }
+     private static boolean footer(AdExitRules.Caption c,int w,int h) {
+-        return valid(c,w,h)&&visit(c.text)&&y(c)>=h*.80&&y(c)<=h*.99;
++        return valid(c,w,h)&&commercialCTA(c.text)&&y(c)>=h*.80&&y(c)<=h*.99;
++    }
++    // The shared web-ad SDK has an almost full-width clickable bottom bar.
++    // Ordinary short words/icons in other ad families are not this wrapper.
++    private static boolean wideFooter(AdExitRules.Caption c,int w,int h) {
++        return footer(c,w,h)&&c.accessible&&c.clickable&&c.left<=w*.10&&c.right>=w*.90&&
++            c.right-c.left>=w*.80&&c.bottom-c.top>=h*.025&&c.bottom-c.top<=h*.13&&
++            c.top>=h*.80&&c.bottom>=h*.94;
+     }
+     private static boolean imageLink(AdExitRules.Caption c,int w,int h) {
+         if(!valid(c,w,h)||!c.accessible||!c.clickable||c.right-c.left<w*.55||
+@@ -38,23 +54,33 @@ final class WebsiteAdRules {
+     }
+     static boolean evidence(List<AdExitRules.Caption> captions,int w,int h,boolean adChoices) {
+         if(w<=0||h<=w)return false;
+-        boolean visitFooter=false,clickableFooter=false,image=false;
++        boolean visitFooter=false,commercialFooter=false,clickableFooter=false,image=false,wide=false,nested=false,exit=false;
+         for(AdExitRules.Caption c:captions) {
+-            if(footer(c,w,h)){visitFooter=true;clickableFooter|=c.accessible&&c.clickable;}
++            if(footer(c,w,h)) {
++                visitFooter|=visit(c.text);
++                commercialFooter=true;clickableFooter|=c.accessible&&c.clickable;
++                if(wideFooter(c,w,h)) {
++                    wide=true;
++                    for(AdExitRules.Caption child:captions)
++                        if(child!=c&&child.accessible&&footer(child,w,h)&&
++                            child.right-child.left<w*.50&&child.bottom-child.top<h*.08&&
++                            AdExitRules.normalize(child.text).equals(AdExitRules.normalize(c.text))&&
++                            contains(c,x(child),y(child)))nested=true;
++                }
++            }
+             image|=imageLink(c,w,h);
++            exit|=accessibleClose(c,w,h)||accessibleSkip(c,w,h);
+         }
+-        return visitFooter&&(adChoices||clickableFooter&&image);
++        // Preserve the previous Visit Site family and detect the same broad
++        // footer with generic commercial labels such as Learn more. A link
++        // node is sometimes absent; the AX-only probe can still identify the
++        // wrapper via its nested label plus a corner countdown/exit.
++        if(visitFooter&&(adChoices||clickableFooter&&image))return true;
++        if(commercialFooter&&adChoices&&(image||AdExitRules.hasHeaderCountdown(captions,w,h)))return true;
++        return wide&&(adChoices||image||!visitFooter&&nested&&(AdExitRules.hasHeaderCountdown(captions,w,h)||exit));
+     }
+     static boolean countdown(List<AdExitRules.Caption> captions,int w,int h) {
+-        if(AdExitRules.hasCountdown(captions,h))return true;
+-        for(AdExitRules.Caption c:captions) {
+-            if(!valid(c,w,h)||c.right-c.left>w*.11||c.bottom-c.top>h*.055||
+-                y(c)<h*.025||y(c)>h*.16||(x(c)>w*.15&&x(c)<w*.85))continue;
+-            // Some SDKs expose just a bare number (e.g. AX "1"), not
+-            // "Skip in 1". Ignore prices and numbers in the creative.
+-            if(AdExitRules.normalize(c.text).replace(" ","").matches("0*[1-9][0-9]?s?"))return true;
+-        }
+-        return false;
++        return AdExitRules.hasHeaderCountdown(captions,w,h);
+     }
+     static boolean exitLabel(String text) {
+         String s=AdExitRules.normalize(text);
+@@ -86,25 +112,57 @@ final class WebsiteAdRules {
+         return AX_SKIP.equals(t.label)?accessibleSkip(c,t.width,t.height):
+             accessibleClose(c,t.width,t.height);
+     }
++    private static boolean knownImage(List<AdExitRules.Caption> captions,int w,int h) {
++        for(AdExitRules.Caption c:captions)if(imageLink(c,w,h))return true;
++        return false;
++    }
+     private static boolean insideImage(List<AdExitRules.Caption> captions,int w,int h,float x,float y) {
+         for(AdExitRules.Caption c:captions)
+             if(imageLink(c,w,h)&&contains(c,x,y))return true;
+         return false;
+     }
+     private static String identity(List<AdExitRules.Caption> captions,int w,int h) {
+-        String link="",creative="";
++        String link="",creative="",wrapper="";
+         for(AdExitRules.Caption c:captions) {
+             if(imageLink(c,w,h)){
+                 String s=AdExitRules.normalize(c.text);
+                 if(s.compareTo(link)>0)link=s;
+             }
++            if(wideFooter(c,w,h)) {
++                String s=AdExitRules.normalize(c.text)+":"+c.left+":"+c.top+":"+c.right+":"+c.bottom;
++                if(s.compareTo(wrapper)>0)wrapper=s;
++            }
+             if(!c.accessible&&x(c)>=w*.12&&x(c)<=w*.88&&y(c)>h*.20&&y(c)<h*.85) {
+                 String s=AdExitRules.normalize(c.text);
+                 if(s.length()>=8&&(s.length()>creative.length()||
+                     s.length()==creative.length()&&s.compareTo(creative)>0))creative=s;
+             }
+         }
+-        return !link.isEmpty()?"link:"+link:!creative.isEmpty()?"creative:"+creative:null;
++        // A stable AX wrapper identifies a direct Skip/Close node across
++        // short AX-only probes; OCR creative text may vary or be unavailable.
++        // Raw visual X taps still require known clickable-image geometry.
++        return !link.isEmpty()?"link:"+link:!wrapper.isEmpty()?"footer:"+wrapper:
++            !creative.isEmpty()?"creative:"+creative:null;
++    }
++    static boolean destinationAt(List<AdExitRules.Caption> captions,int w,int h,AdExitRules.Target t) {
++        if(t==null)return false;
++        for(AdExitRules.Caption c:captions) {
++            if(!valid(c,w,h)||!contains(c,t.x,t.y))continue;
++            boolean broadClickable=c.accessible&&c.clickable&&c.right-c.left>=w*.55&&c.bottom-c.top>=h*.15;
++            if(imageLink(c,w,h)||footer(c,w,h)||broadClickable)return true;
++        }
++        return false;
++    }
++    static boolean safeGenericVisual(List<AdExitRules.Caption> captions,int w,int h,AdExitRules.Target cross) {
++        if(cross==null||!AdExitRules.crossLabel(cross.label)||cross.width!=w||cross.height!=h||
++            !Float.isFinite(cross.x)||!Float.isFinite(cross.y)||cross.x<=0||cross.x>=w||
++            cross.y<h*.025||cross.y>h*.18||(cross.x>w*.20&&cross.x<w*.80)||
++            countdown(captions,w,h)||destinationAt(captions,w,h,cross))return false;
++        for(AdExitRules.Caption c:captions) {
++            if(smallCorner(c,w,h)&&c.right-c.left<=w*.10&&c.bottom-c.top<=h*.06&&
++                (!c.accessible||c.clickable)&&exitLabel(c.text)&&contains(c,cross.x,cross.y))return true;
++        }
++        return false;
+     }
+     static AdExitRules.Target choose(List<AdExitRules.Caption> captions,int w,int h,
+             boolean adChoices,AdExitRules.Target cross) {
+@@ -119,7 +177,7 @@ final class WebsiteAdRules {
+                 // semantic close action. A separate explicit Close button
+                 // can still be invoked directly, never as a screen tap.
+                 if(AdExitRules.crossLabel(AdExitRules.normalize(c.text))&&
+-                    (insideImage(captions,w,h,x(c),y(c))||cross==null||
++                    (!knownImage(captions,w,h)||insideImage(captions,w,h,x(c),y(c))||cross==null||
+                         !contains(c,cross.x,cross.y)))continue;
+                 return new AdExitRules.Target(AX_CLOSE,x(c),y(c),w,h,125,identity);
+             }
+diff --git a/tests/CommercialCountdown86Test.java b/tests/CommercialCountdown86Test.java
+new file mode 100644
+index 0000000..f412374
+--- /dev/null
++++ b/tests/CommercialCountdown86Test.java
+@@ -0,0 +1,80 @@
++package com.meowdoku.helper;
++
++import java.util.ArrayList;
++import java.util.List;
++
++public final class CommercialCountdown86Test {
++    static final int W=1440,H=3120;
++    static void check(boolean ok,String msg){if(!ok)throw new AssertionError(msg);}
++    static AdExitRules.Caption c(String s,int l,int t,int r,int b,boolean ax,boolean click){
++        return new AdExitRules.Caption(s,l,t,r,b,ax,click);
++    }
++    static List<AdExitRules.Caption> report(){
++        return new ArrayList<>(List.of(
++            c("+ab|e au",295,298,687,367,false,false),
++            c("from Salesforce",347,390,672,441,false,false),
++            c("Vibe code",137,516,839,633,false,false),
++            c("Try Tableau",349,1918,1081,2066,false,false),
++            c("workspace for vibe coding",175,2542,1261,2633,false,false),
++            c("Learn more",219,2931,515,2987,false,false),
++            c("Learn more",37,2853,1401,3063,true,true),
++            c("Learn more",201,2924,524,2992,true,false),
++            c("2",1260,213,1357,311,true,false)));
++    }
++    static AdExitRules.Target x(float x,float y){return new AdExitRules.Target("x",x,y,W,H,20);}
++    public static void main(String[] args){
++        var a=report();var logo=x(213,336);
++        // Exact Tableau diagnostic: a bare corner 2 was present while the
++        // original code returned the visual cross from the merchant logo.
++        check(SkipNextRules.footerCross(a,W,H,true,logo)!=null,"Reproduce old generic candidate");
++        check(AdExitRules.hasHeaderCountdown(a,W,H),"Numeric corner countdown recognized");
++        check(WebsiteAdRules.evidence(a,W,H,true),"Learn more SDK caught as commercial website");
++        check(WebsiteAdRules.choose(a,W,H,true,logo)==null,"No exit while positive countdown");
++        check(!WebsiteAdRules.safeGenericVisual(a,W,H,logo),"Logo cannot pass guarded generic X");
++        a.remove(a.size()-1);
++        check(!AdExitRules.hasHeaderCountdown(a,W,H),"Countdown expired");
++        check(WebsiteAdRules.evidence(a,W,H,true),"Website remains classified after timer");
++        check(WebsiteAdRules.choose(a,W,H,true,logo)==null,"No guesses after countdown");
++        var ready=c("Skip",1260,213,1357,311,true,true);
++        a.add(ready);
++        var skip=WebsiteAdRules.choose(a,W,H,true,logo);
++        check(skip!=null&&WebsiteAdRules.AX_SKIP.equals(skip.label)&&WebsiteAdRules.accessibleTarget(skip),
++            "Exact enabled Skip, not merchant artwork");
++        check(WebsiteAdRules.matchesAccessibleTarget(skip,ready),"Direct node revalidation");
++        a.removeIf(c->!c.accessible);
++        check(WebsiteAdRules.evidence(a,W,H,false),"AX-only probe retains shared SDK by paired footer + exit");
++        var skipAX=WebsiteAdRules.choose(a,W,H,false,null);
++        check(skipAX!=null&&skip.same(skipAX),"Stable AX scope across full and accessibility-only frames");
++        a.remove(a.size()-1);a.add(c("Close button",1260,213,1357,311,true,true));
++        var close=WebsiteAdRules.choose(a,W,H,false,null);
++        check(close!=null&&WebsiteAdRules.AX_CLOSE.equals(close.label)&&!skip.same(close),
++            "After Skip, real Close needs a new confirmation");
++        a.add(c("1",1260,213,1357,311,true,false));
++        check(WebsiteAdRules.choose(a,W,H,false,null)==null,"Positive countdown still blocks a stale AX node");
++        a=report();a.remove(a.size()-1);a.add(c("0",1260,213,1357,311,true,false));
++        check(!AdExitRules.hasHeaderCountdown(a,W,H),"Zero is not positive countdown");
++        a.add(c("4",600,900,660,980,false,false));
++        check(!AdExitRules.hasHeaderCountdown(a,W,H),"Artwork quantity is not corner countdown");
++        a.add(c("2",100,213,197,311,false,false));
++        check(AdExitRules.hasHeaderCountdown(a,W,H),"Both corners supported");
++        a=report();a.remove(a.size()-1);
++        // Other commercial calls to action share the same SDK footer.
++        for(String label:List.of("Shop now","Sign up","Buy now","Register now","Get a quote")) {
++            var variant=new ArrayList<>(a);
++            variant.set(5,c(label,219,2931,515,2987,false,false));
++            variant.set(6,c(label,37,2853,1401,3063,true,true));
++            variant.set(7,c(label,201,2924,524,2992,true,false));
++            check(WebsiteAdRules.evidence(variant,W,H,true),"Recognize broader CTA "+label);
++            check(WebsiteAdRules.choose(variant,W,H,true,logo)==null,"Reject artwork X for "+label);
++        }
++        a=new ArrayList<>(List.of(c("Learn more",37,2853,1401,3063,true,true)));
++        check(!WebsiteAdRules.evidence(a,W,H,false),"Generic CTA without independent ad cues is insufficient");
++        var cross=x(1310,180);
++        check(!WebsiteAdRules.safeGenericVisual(a,W,H,cross),"Generic X without local corroboration rejected");
++        a.add(c("X",1290,160,1330,200,false,false));
++        check(WebsiteAdRules.safeGenericVisual(a,W,H,cross),"Small independent matching OCR corroborates generic X");
++        a.add(c("https://example.com",37,128,1401,1533,true,true));
++        check(!WebsiteAdRules.safeGenericVisual(a,W,H,cross),"Never click matching X in linked image");
++        System.out.println("v0.86 Tableau countdown, commercial SDK variants and generic X safety tests passed.");
++    }
++}
