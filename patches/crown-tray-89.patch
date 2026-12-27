@@ -1,0 +1,559 @@
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 88
+-        versionName '0.88'
++        versionCode 89
++        versionName '0.89'
+     }
+ }
+ 
+--- a/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+@@ -22,7 +22,8 @@
+         AdExitRules.Target cross,playableFinalCross,shoppingCross,next,fastBadge,labeledNext,rapidBadge,circleSkip,quietReveal,playoutNext,playoutBlank;
+         boolean playoutCard;
+         VideoPillRules.Reading videoPill;
+-        boolean rapidWrapper,rapidReveal,rapidCountdown;
++        boolean rapidWrapper,rapidReveal,rapidCountdown,crownHud;
++        AdExitRules.Target crownBlank;
+         boolean compactEndCard,infoBadge;
+         int[] compactButton;
+         boolean adChoices,footerCloseMark,footerReadyTick,homeAllowed,busPlayable,visualInspected,videoHeader,videoCTA;
+@@ -118,6 +119,7 @@
+         int[] b=RapidNextRules.labelCrop(scan.width,scan.height,gx,gy);
+         if(b==null || !rapidWrapper(bitmap)) return false;
+         scan.rapidWrapper=true;
++        scan.crownHud=RapidNextRules.crownHud(scan.width,scan.height,bitmap::getPixel);
+         Bitmap crop=Bitmap.createBitmap(bitmap,b[0],b[1],b[2]-b[0],b[3]-b[1]);
+         float zoom=Math.max(1,360f/crop.getWidth());
+         Bitmap enlarged=Bitmap.createScaledBitmap(crop,Math.round(crop.getWidth()*zoom),
+@@ -325,6 +327,10 @@
+             scan.videoHeader=SkipNextRules.videoHeader(pixels,w,h);
+             scan.videoCTA=scan.videoHeader && SkipNextRules.videoCTA(pixels,w,h);
+             scan.rapidWrapper=RapidNextRules.wrapper(pixels,w,h);
++            if(scan.rapidWrapper) {
++                scan.crownHud=RapidNextRules.crownHud(scan.width,scan.height,bitmap::getPixel);
++                if(scan.crownHud)scan.crownBlank=RapidNextRules.crownBlank(scan.width,scan.height,bitmap::getPixel);
++            }
+             if(scan.rapidWrapper)scan.quietReveal=StalledAdReveal.quietPatch(pixels,w,h,scan.width,scan.height);
+             scan.circleSkip=CircleSkipRules.find(pixels,w,h,scan.width,scan.height,scan.rapidWrapper,scan.videoHeader);
+             if(scan.circleSkip==null)
+--- a/app/src/main/java/com/meowdoku/helper/AdExitRules.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+@@ -101,6 +101,9 @@
+     // recognized ad. Restrict to compact upper-corner captions, not prices,
+     // scores or unrelated numbers in the middle of the screen.
+     static boolean hasHeaderCountdown(List<Caption> captions,int w,int h) {
++        return hasHeaderCountdown(captions,w,h,false);
++    }
++    static boolean hasHeaderCountdown(List<Caption> captions,int w,int h,boolean crownScoreVerified) {
+         if(hasCountdown(captions,h))return true;
+         if(w<=0||h<=w)return false;
+         for(Caption c:captions) {
+@@ -108,7 +111,9 @@
+             if(c.left<0||c.top<0||c.right>w||c.bottom>h||c.right<=c.left||c.bottom<=c.top||
+                 c.right-c.left>w*.11||c.bottom-c.top>h*.055||
+                 y<h*.025||y>h*.16||(x>w*.15&&x<w*.85))continue;
+-            if(normalize(c.text).replace(" ","").matches("0*[1-9][0-9]?s?"))return true;
++            String number=normalize(c.text).replace(" ","");
++            if(crownScoreVerified && RapidNextRules.scoreCaption(c,w,h))continue;
++            if(number.matches("0*[1-9][0-9]?s?"))return true;
+         }
+         return false;
+     }
+@@ -489,8 +494,9 @@
+         }
+         private int total,repeats;
+         private boolean revealUsed,skipUsed;
++        private int crownReveals;
+         boolean usedSpecial(Target target) {
+-            return target!=null && ((FastPlayableRules.reveal(target) && revealUsed) || (FastPlayableRules.skip(target) && skipUsed));
++            return target!=null && ((FastPlayableRules.reveal(target) && !RapidNextRules.crownReveal(target) && revealUsed) || (FastPlayableRules.skip(target) && skipUsed));
+         }
+         int observe(Target target) {
+             if(scopedPending() || closeEvidence!=null)forgetPending();
+@@ -499,7 +505,7 @@
+         private int observeInternal(Target target) {return observeInternal(target,-1);}
+         private int observeInternal(Target target,long now) {
+             if(target==null) { pending=null; return WAIT; }
+-            if(usedSpecial(target)) return BLOCKED;
++            if(usedSpecial(target) || RapidNextRules.crownReveal(target)&&crownReveals>=2) return BLOCKED;
+             // Multiple SDK Next stages may use exactly the same badge position.
+             // Permit up to four confirmed taps there; still bound total attempts.
+             int repeatLimit=RapidNextRules.rapid(target)?4:2;
+@@ -513,12 +519,13 @@
+             repeats=last!=null && last.same(target)?repeats+1:1;
+             last=target; total++;
+             if(now>=0)lastCloseTapAt=now;
+-            if(FastPlayableRules.reveal(target)) revealUsed=true;
++            if(FastPlayableRules.reveal(target) && !RapidNextRules.crownReveal(target)) revealUsed=true;
++            if(RapidNextRules.crownReveal(target))crownReveals++;
+             if(FastPlayableRules.skip(target)) skipUsed=true;
+             return TAP;
+         }
+         boolean hasTapped() { return total>0; }
+-        void reset() { forgetPending(); last=null; total=0; repeats=0; revealUsed=false; skipUsed=false; lastCloseTapAt=-1;lastPillTapAt=-1; websiteSkipLast=null;websiteSkipAction=null;websiteAxAttempts=0;websiteTouchUsed=false;websiteTouchAuthorized=false; }
++        void reset() { forgetPending(); last=null; total=0; repeats=0; revealUsed=false; skipUsed=false; crownReveals=0; lastCloseTapAt=-1;lastPillTapAt=-1; websiteSkipLast=null;websiteSkipAction=null;websiteAxAttempts=0;websiteTouchUsed=false;websiteTouchAuthorized=false; }
+         void forgetPending() { pending=null; pendingEvidence=null; closeEvidence=null; }
+     }
+ }
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -486,7 +486,8 @@
+             InMobiRules.evidence(scan.captions,scan.width,scan.height)||
+             PlayablePuzzleExitRules.evidence(scan.captions,scan.width,scan.height)||
+             CompactAdRules.endCardEvidence(scan.captions,scan.width,scan.height,scan.cross,scan.compactEndCard);
+-        if(recognizedAd&&AdExitRules.hasHeaderCountdown(scan.captions,scan.width,scan.height)) {
++        boolean crown=RapidNextRules.crownEvidence(scan.captions,scan.width,scan.height,scan.rapidWrapper,scan.crownHud);
++        if(recognizedAd&&AdExitRules.hasHeaderCountdown(scan.captions,scan.width,scan.height,crown)) {
+             DiagnosticReport.recognition("Game ad",scan,null,
+                 "Verified ad countdown (including numeric corner control); all exit actions withheld");
+             return new AdExitRules.Detection(true,null,true,false);
+@@ -507,6 +508,12 @@
+             return new AdExitRules.Detection(true,close,countdown,false);
+         }
+         if(scan.rapidBadge!=null) {DiagnosticReport.recognition("Game ad",scan,scan.rapidBadge,"Rapid Next candidate");return new AdExitRules.Detection(true,scan.rapidBadge,false,false);}
++        if(crown && scan.visualInspected && !scan.compactEndCard) {
++            AdExitRules.Target blank=RapidNextRules.crownReveal(scan.captions,scan.width,scan.height,scan.crownBlank);
++            DiagnosticReport.recognition("Game ad",scan,blank,blank!=null?
++                "Crown game score, not countdown; verified blank grass reveal":"Crown playable; watching for verified Next");
++            return new AdExitRules.Detection(true,blank,false,false);
++        }
+         if(scan.fastBadge!=null) {DiagnosticReport.recognition("Game ad",scan,scan.fastBadge,"Google Play skip candidate");return new AdExitRules.Detection(true,scan.fastBadge,false,false);}
+         if(scan.videoPill!=null && VideoPillRules.wrapper(scan.captions,scan.width,scan.height)) {
+             boolean countdown=AdExitRules.hasCountdown(scan.captions,scan.height);
+--- a/app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java
++++ b/app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java
+@@ -65,7 +65,7 @@
+     // Speculative math/geometry only; this result is never delivered to the
+     // overlay, and is reusable only after fresh region/fixed-cat validation.
+     static Result prepareTray(Bitmap bitmap,CatTrayRules.Reading tray) {
+-        if(!tray.progressive)return null;
++        if(tray==null||!tray.canPrepare())return null;
+         solveNanos.get()[0]=0;
+         Result found=detectDirect(tray.size,bitmap,message->{},null);
+         return found==null?null:describe(bitmap,found);
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -619,7 +619,10 @@
+                     DiagnosticReport.adAttempt("Stalled playable reveal");
+                     if(AutoPlaceService.tapOnce(reveal.x,reveal.y,ok->{
+                         DiagnosticReport.adResult("Stalled playable reveal",ok);
+-                        if(active.getAsBoolean())scheduleAdProbe(active,recheck,stop,ok?700:1300,true);
++                        if(active.getAsBoolean()) {
++                            if(ok)watchFastBadge(active,recheck,stop,8);
++                            else scheduleAdProbe(active,recheck,stop,1300,true);
++                        }
+                     }))return;
+                     DiagnosticReport.adResult("Stalled playable reveal",false);
+                 }
+@@ -654,6 +657,7 @@
+             scheduleAdProbe(active,recheck,stop,2000,true);return;
+         }
+         if(decision==AdExitRules.Gate.BLOCKED) {
++            if(RapidNextRules.crownReveal(ad)) {watchFastBadge(active,recheck,stop,6);return;}
+             if(persistentRunning) scheduleAdProbe(active,recheck,stop,3500,true);
+             else stop.run();
+             return;
+@@ -689,6 +693,7 @@
+             return;
+         }
+         final boolean reveal=FastPlayableRules.reveal(ad);
++        final boolean crownReveal=RapidNextRules.crownReveal(ad);
+         if(home) { tastyPlayable=false; showBubble("Opening "+HomeScreenRules.displayName(ad)+"..."); }
+         else if(SkipNextRules.NEXT.equals(ad.label) || ExploreNextRules.NEXT.equals(ad.label) || VideoPillRules.target(ad) || fast || rapid) { tastyPlayable=false; showBubble("Skipping advertisement..."); }
+         else if(reveal) {
+@@ -704,7 +709,7 @@
+             if(!active.getAsBoolean()) return;
+             if(!home)DiagnosticReport.adResult(actionLabel,ok);
+             if(ok) { transitionTries=0; verificationChecks=0; adWaitStarted=0; }
+-            if(ok && reveal) watchFastBadge(active,recheck,stop,5);
++            if(ok && reveal) watchFastBadge(active,recheck,stop,crownReveal?9:5);
+             else if(ok && rapid) handler.postDelayed(()->watchFastBadge(active,recheck,stop,4),450);
+             else scheduleAdProbe(active,recheck,stop,ok?ScreenRecognitionRules.NAVIGATION_SETTLE_MS:1500,true);
+         };
+@@ -735,6 +740,10 @@
+         if(delayedClose && AutoPlaceService.clickVerifiedGameClose(ad)) {
+             DiagnosticReport.event("Verified Close: AX action submitted; checking next fresh frame");
+             afterTap.accept(true);return;
++        }
++        if(crownReveal && !safeRevealPoint(ad)){
++            DiagnosticReport.adResult(actionLabel,false);
++            scheduleAdProbe(active,recheck,stop,1500,true);return;
+         }
+         boolean sent=home || reveal || WebsiteAdRules.target(ad) ? AutoPlaceService.tapOnce(ad.x,ad.y,afterTap):
+             AutoPlaceService.tapGenericAdSkip(ad.x,ad.y,afterTap);
+--- a/app/src/main/java/com/meowdoku/helper/CatTrayRules.java
++++ b/app/src/main/java/com/meowdoku/helper/CatTrayRules.java
+@@ -9,17 +9,25 @@
+     static final String LOADING_STATUS="Puzzle loading: cat tray preparing";
+     static final long POLL_MS=125, PREFLIGHT_SETTLE_MS=125;
+     enum State { NONE, LOADING, READY }
++    enum Pattern { NONE, FADED, RIGHT_TO_LEFT, LEFT_TO_RIGHT, VERTICAL_OR_MIXED, READY }
+     static final class Reading {
+         final State state;
+         final int size,grey,colored,completed;
+         final boolean progressive;
++        final Pattern pattern;
+         final double bodyY,pitch;
++        boolean canPrepare(){return state==State.LOADING && size>=7 && size<=12;}
+         Reading(State state,int size,double bodyY,double pitch) {
+             this(state,size,bodyY,pitch,state==State.LOADING?size:0,state==State.READY?size:0,0,false);
+         }
+         Reading(State state,int size,double bodyY,double pitch,int grey,int colored,int completed,boolean progressive) {
++            this(state,size,bodyY,pitch,grey,colored,completed,progressive,
++                state==State.NONE?Pattern.NONE:state==State.READY?Pattern.READY:
++                colored==0?Pattern.FADED:progressive?Pattern.RIGHT_TO_LEFT:Pattern.VERTICAL_OR_MIXED);
++        }
++        Reading(State state,int size,double bodyY,double pitch,int grey,int colored,int completed,boolean progressive,Pattern pattern) {
+             this.state=state;this.size=size;this.bodyY=bodyY;this.pitch=pitch;
+-            this.grey=grey;this.colored=colored;this.completed=completed;this.progressive=progressive;
++            this.grey=grey;this.colored=colored;this.completed=completed;this.progressive=progressive;this.pattern=pattern;
+         }
+         static final Reading NONE=new Reading(State.NONE,0,0,0);
+     }
+@@ -28,8 +36,8 @@
+     private static int max(int p){return Math.max(channel(p,16),Math.max(channel(p,8),channel(p,0)));}
+     private static boolean white(int p){return min(p)>=246;}
+     private static boolean grey(int p){
+-        int r=channel(p,16),g=channel(p,8),b=channel(p,0);
+-        return r>=225 && g>=211 && b>=203 && min(p)<=242 && max(p)-min(p)<=31;
++        // Different levels of neutral/pastel fade, not just the original cream.
++        return min(p)>=185 && min(p)<=242 && max(p)-min(p)<=31;
+     }
+     private static boolean colored(int p){return max(p)-min(p)>=32 && min(p)<=235;}
+     private static boolean ink(int p){return grey(p)||colored(p);}
+@@ -37,7 +45,7 @@
+         return pixel.applyAsInt(Math.max(0,Math.min(w-1,(int)Math.round(x))),
+             Math.max(0,Math.min(h-1,(int)Math.round(y))));
+     }
+-    private static boolean gridBelow(int w,int h,IntBinaryOperator pixel,int n,double bodyY,double pitch) {
++    private static double gridBelow(int w,int h,IntBinaryOperator pixel,int n,double bodyY,double pitch) {
+         // Independent corroboration: first full-width row of chromatic
+         // squares and white vertical gutters at the claimed grid pitch.
+         double cell=w*.95/n;
+@@ -54,9 +62,62 @@
+                        white(at(w,h,pixel,edge+w*.004,y)))gutters++;
+                 }
+             }
+-            if(colors>=n-1 && gutters>=Math.max(3,n-3))return true;
+-        }
+-        return false;
++            if(colors>=n-1 && gutters>=Math.max(3,n-3))return y;
++        }
++        return -1;
++    }
++    private static int distance(int a,int b){
++        return Math.max(Math.abs(channel(a,16)-channel(b,16)),
++            Math.max(Math.abs(channel(a,8)-channel(b,8)),Math.abs(channel(a,0)-channel(b,0))));
++    }
++    private static int blendWhite(int p,double f){
++        int out=0;for(int k:new int[]{0,8,16})out|=((int)Math.round(channel(p,k)*(1-f)+255*f))<<k;
++        return out;
++    }
++    private static boolean fadedColor(int p,int[] palette,int count){
++        if(grey(p))return true;
++        int finalDist=255,fadedDist=255;
++        for(int i=0;i<count;i++){
++            int c=palette[i];
++            finalDist=Math.min(finalDist,Math.min(distance(p,c),distance(p,blendWhite(c,.20))));
++            for(double f:new double[]{.45,.60,.75,.85})fadedDist=Math.min(fadedDist,distance(p,blendWhite(c,f)));
++        }
++        // A close match to a genuine board hue wins, even when it is pale.
++        return finalDist>20&&fadedDist<=14;
++    }
++    private static Reading refine(int w,int h,IntBinaryOperator pixel,Reading r,double gridY){
++        int n=r.size;double pitch=r.pitch,y=r.bodyY,cell=w*.95/n;
++        int[] palette=new int[n*n*2];int count=0;
++        for(int row=0;row<n;row++)for(int col=0;col<n;col++)for(double dy:new double[]{0,.18}){
++            double sy=gridY+(row+dy)*cell;
++            if(sy>=h)continue;
++            int p=at(w,h,pixel,w*.5+(col-(n-1)*.5)*cell,sy);
++            if(colored(p))palette[count++]=p;
++        }
++        int gray=0,color=0,completed=0;
++        boolean seenGray=false,seenColor=false,rtl=true,ltr=true,mixedHead=false;
++        double left=(w-1)*.5-(n-1)*pitch*.5;
++        for(int i=0;i<n;i++){
++            double x=left+i*pitch;
++            if(face(w,h,pixel,x,y,pitch)){completed++;continue;}
++            int center=at(w,h,pixel,x,y),faded=0,full=0;
++            for(double[] q:new double[][]{{-.18,-.35},{.18,-.35},{0,-.19},{-.14,0},{0,0},{.14,0},{0,.21},{0,.30}}){
++                int p=at(w,h,pixel,x+q[0]*pitch,y+q[1]*pitch);
++                if(!ink(p))continue; // edge/antialias is not proof of fading
++                if(fadedColor(p,palette,count))faded++;else if(colored(p))full++;
++            }
++            boolean partial=faded>0&&full>0;
++            // A blend across the middle of one solid silhouette is loading;
++            // do not infer readiness from a single saturated sample.
++            if(partial)mixedHead=true;
++            if(faded>0||!colored(center)){
++                gray++;seenGray=true;if(seenColor)rtl=false;
++            }else{color++;seenColor=true;if(seenGray)ltr=false;}
++        }
++        Pattern pattern=gray==0?Pattern.READY:mixedHead?Pattern.VERTICAL_OR_MIXED:
++            color==0?Pattern.FADED:rtl?Pattern.RIGHT_TO_LEFT:ltr?Pattern.LEFT_TO_RIGHT:Pattern.VERTICAL_OR_MIXED;
++        return new Reading(gray==0?State.READY:State.LOADING,n,y,pitch,gray,color,completed,
++            pattern==Pattern.RIGHT_TO_LEFT,pattern);
+     }
+     private static boolean dark(int p){return max(p)<145;}
+     // Completed cat has dark ears and face, a pale muzzle and a coloured
+@@ -130,9 +191,8 @@
+             if(beneath)bottom++;
+         }
+         if(body<n-1 || ears<Math.max(5,n-2) || bottom<n-2)return Reading.NONE;
+-        // Even an unusual mixed order is non-actionable if genuine grey
+-        // silhouettes remain. Only the observed right-to-left sequence
+-        // qualifies for speculative preparation.
++        // All animation directions remain non-actionable until the refined
++        // interior samples are ready. Geometry alone permits speculative math.
+         // Never count just the inner 7–10 heads of a longer centered tray.
+         if(n<12 && (extraHead(w,h,pixel,left-pitch,y,pitch) ||
+             extraHead(w,h,pixel,left+n*pitch,y,pitch)))return Reading.NONE;
+@@ -157,7 +217,10 @@
+                         Reading r=row(w,h,pixel,n,y,pitch);
+                         if(r.state==State.NONE)continue;
+                         if(n>largest){largest=n;confirmed=Reading.NONE;}
+-                        if(confirmed.state==State.NONE && gridBelow(w,h,pixel,n,y,pitch))confirmed=r;
++                        if(confirmed.state==State.NONE){
++                            double gridY=gridBelow(w,h,pixel,n,y,pitch);
++                            if(gridY>=0)confirmed=refine(w,h,pixel,r,gridY);
++                        }
+                     }
+             // A strong, full-width grid match at this pitch is enough. If a
+             // longer silhouette row was identified but its grid disagrees,
+--- a/app/src/main/java/com/meowdoku/helper/FastPlayableRules.java
++++ b/app/src/main/java/com/meowdoku/helper/FastPlayableRules.java
+@@ -5,7 +5,7 @@
+ final class FastPlayableRules {
+     static final String SKIP="fast-playable-skip", BUS_SKIP="fast-playable-skip-bus", BUS_REVEAL="playable-reveal-bus";
+     static boolean fast(AdExitRules.Target t) { return t!=null && (SKIP.equals(t.label)||BUS_SKIP.equals(t.label)); }
+-    static boolean reveal(AdExitRules.Target t) { return t!=null && (BUS_REVEAL.equals(t.label)||"playable-reveal".equals(t.label)||RapidNextRules.REVEAL.equals(t.label)); }
++    static boolean reveal(AdExitRules.Target t) { return t!=null && (BUS_REVEAL.equals(t.label)||"playable-reveal".equals(t.label)||RapidNextRules.REVEAL.equals(t.label)||RapidNextRules.crownReveal(t)); }
+     static boolean skip(AdExitRules.Target t) { return fast(t) || (t!=null && "playable-skip".equals(t.label)); }
+     static boolean storeBus(AdExitRules.Target t) { return t!=null && BUS_SKIP.equals(t.label); }
+     private static int white(int p) { return Math.min(p>>16&255,Math.min(p>>8&255,p&255)); }
+--- a/app/src/main/java/com/meowdoku/helper/PerformanceDiagnostics.java
++++ b/app/src/main/java/com/meowdoku/helper/PerformanceDiagnostics.java
+@@ -10,6 +10,7 @@
+     private final LinkedHashMap<String,long[]> ads=new LinkedHashMap<>();
+     private long trayPartial,trayCompletedFrames,trayUnusual,loadingSince=-1,loadingTime,loadingRuns;
+     private long prepareAttempts,prepareSuccess,prepareMs,preparedUsed,preparedRejected;
++    private final long[] trayPatterns=new long[CatTrayRules.Pattern.values().length];
+     private long lastImage=-1,lastFrame=-1,fresh,duplicates,misses,intervals,intervalMs;
+     private long animationChanges,animationSuppressed,adSince=-1,adEpisodes,adMs,adPartial;
+     private String lastAd="";
+@@ -25,6 +26,7 @@
+         if(r.state!=CatTrayRules.State.NONE) {
+             lastGrey=r.grey;lastColored=r.colored;lastCompleted=r.completed;lastSize=r.size;
+         }
++        trayPatterns[r.pattern.ordinal()]++;
+         if(r.completed>0)trayCompletedFrames++;
+         if(r.state==CatTrayRules.State.LOADING) {
+             if(loadingSince<0)loadingSince=now;
+@@ -127,6 +129,12 @@
+             .append("; completed-face frames=").append(trayCompletedFrames)
+             .append("; observed loading-to-ready episodes=").append(loadingRuns)
+             .append("; mean observed loading ms=").append(mean(loadingTime,loadingRuns)).append('\n');
++        b.append("Tray animation frames (faded / right-to-left / left-to-right / vertical or mixed / ready): ")
++            .append(trayPatterns[CatTrayRules.Pattern.FADED.ordinal()]).append(" / ")
++            .append(trayPatterns[CatTrayRules.Pattern.RIGHT_TO_LEFT.ordinal()]).append(" / ")
++            .append(trayPatterns[CatTrayRules.Pattern.LEFT_TO_RIGHT.ordinal()]).append(" / ")
++            .append(trayPatterns[CatTrayRules.Pattern.VERTICAL_OR_MIXED.ordinal()]).append(" / ")
++            .append(trayPatterns[CatTrayRules.Pattern.READY.ordinal()]).append('\n');
+         b.append("Early math preparation: attempts=").append(prepareAttempts).append("; valid plans=").append(prepareSuccess)
+             .append("; work ms=").append(prepareMs).append("; fresh-plan reuses=").append(preparedUsed)
+             .append("; fresh validation rejected=").append(preparedRejected).append('\n');
+--- a/app/src/main/java/com/meowdoku/helper/RapidNextRules.java
++++ b/app/src/main/java/com/meowdoku/helper/RapidNextRules.java
+@@ -6,6 +6,68 @@
+  * exact skip-next badge. No dependency on the advertised game or its CTA. */
+ final class RapidNextRules {
+     static final String NEXT="rapid-playable-next",REVEAL="rapid-playable-reveal";
++    static final String CROWN_REVEAL="crown-playable-reveal";
++    static boolean crownReveal(AdExitRules.Target t){return t!=null&&CROWN_REVEAL.equals(t.label);}
++    // Crown and brown score plaque geometry, independently verified against
++    // the reported playable. Never exempt a numeric countdown by text alone.
++    static boolean crownHud(int w,int h,java.util.function.IntBinaryOperator pixel) {
++        if(w<300||h<=w)return false;
++        int gold=0,brown=0,n=0,m=0;
++        for(int j=0;j<11;j++)for(int i=0;i<18;i++){
++            int a=pixel.applyAsInt((int)(w*(.70+.105*(i+.5)/18)),(int)(h*(.065+.051*(j+.5)/11)));
++            int r=a>>16&255,g=a>>8&255,b=a&255;n++;
++            if(r>190&&g>158&&b<155&&r-b>45)gold++;
++            int q=pixel.applyAsInt((int)(w*(.805+.15*(i+.5)/18)),(int)(h*(.074+.035*(j+.5)/11)));
++            r=q>>16&255;g=q>>8&255;b=q&255;m++;
++            if(r>=65&&r<150&&g>=25&&g<85&&b<50)brown++;
++        }
++        return gold>=n*.22&&brown>=m*.72;
++    }
++    static boolean crownEvidence(List<AdExitRules.Caption> captions,int w,int h,boolean wrapper,boolean hud) {
++        if(!wrapper||!hud)return false;
++        boolean title=false,play=false,swipe=false;
++        for(AdExitRules.Caption c:captions){
++            String s=AdExitRules.normalize(c.text);
++            float x=(c.left+c.right)*.5f,y=(c.top+c.bottom)*.5f;
++            if(x<w*.43&&y<h*.16&&(s.contains("lord")||s.equals("lore")||
++                s.contains("rush")||s.contains("resh")))title=true;
++            if(x<w*.40&&y<h*.20&&s.contains("play more"))play=true;
++            if(y>h*.72&&s.contains("swipe to move"))swipe=true;
++        }
++        return title||play||swipe;
++    }
++    static boolean scoreCaption(AdExitRules.Caption c,int w,int h) {
++        float x=(c.left+c.right)*.5f,y=(c.top+c.bottom)*.5f;
++        return !c.clickable&&x>=w*.85&&x<=w*.91&&y>=h*.077&&y<=h*.106&&
++            c.left>=w*.83&&c.right<=w*.93&&AdExitRules.normalize(c.text).matches("[0-9]{1,2}");
++    }
++    static AdExitRules.Target crownBlank(int w,int h,java.util.function.IntBinaryOperator pixel) {
++        // Fixed choice of small grass patches, away from the header, joystick
++        // and visible game characters. Reject any textured/non-green patch.
++        for(float[] p:new float[][]{{.62f,.40f},{.57f,.36f},{.62f,.36f}}){
++            int grass=0,n=0;int[] min={255,255,255},max={0,0,0};
++            for(int j=-4;j<=4;j++)for(int i=-4;i<=4;i++){
++                int c=pixel.applyAsInt(Math.round(w*(p[0]+i*.006f)),Math.round(h*p[1]+w*j*.006f));
++                int r=c>>16&255,g=c>>8&255,b=c&255;n++;
++                if(g>=110&&g>=r&&g-b>=55&&r>=80&&b<120)grass++;
++                int[] v={r,g,b};for(int k=0;k<3;k++){min[k]=Math.min(min[k],v[k]);max[k]=Math.max(max[k],v[k]);}
++            }
++            if(grass>=n*.95&&max[0]-min[0]<=65&&max[1]-min[1]<=65&&max[2]-min[2]<=65)
++                return new AdExitRules.Target(CROWN_REVEAL,w*p[0],h*p[1],w,h,40);
++        }
++        return null;
++    }
++    static AdExitRules.Target crownReveal(List<AdExitRules.Caption> captions,int w,int h,AdExitRules.Target blank) {
++        if(blank==null||AdExitRules.hasHeaderCountdown(captions,w,h,true))return null;
++        for(AdExitRules.Caption c:captions){
++            String s=AdExitRules.normalize(c.text);
++            if(s.equals("next")||s.equals("skip")||s.equals("close")||s.equals("install")||
++               s.equals("get")||s.equals("download now")||s.equals("google play")||AdExitRules.explicit(s))return null;
++            if(blank.x>=c.left-w*.05&&blank.x<=c.right+w*.05&&
++                blank.y>=c.top-h*.03&&blank.y<=c.bottom+h*.03)return null;
++        }
++        return blank;
++    }
+     static boolean rapid(AdExitRules.Target t) {return t!=null && NEXT.equals(t.label);}
+     private static int lum(int p) {return ((p>>16&255)*77+(p>>8&255)*150+(p&255)*29)>>8;}
+     private static int sample(int[] a,int w,int h,int x,int y) {
+--- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
++++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+@@ -68,9 +68,10 @@
+     private BoardAnalyzer.Result preparedTray;
+     private long preparedAt=-1,prepareAttemptAt=-1,lastLoadingAt=-1;
+     private void clearPreparedTray(){preparedTray=null;preparedAt=-1;prepareAttemptAt=-1;}
+-    private void prepareIfProgressive(Bitmap frame,CatTrayRules.Reading tray) {
++    private static final long PREPARED_TRAY_MS=3500;
++    private void prepareWhileLoading(Bitmap frame,CatTrayRules.Reading tray) {
+         long t=now();
+-        if(!tray.progressive || (preparedTray!=null && t-preparedAt<1500) ||
++        if(!tray.canPrepare() || (preparedTray!=null && preparedTray.size==tray.size && t-preparedAt<PREPARED_TRAY_MS) ||
+             (prepareAttemptAt>=0 && t-prepareAttemptAt<300))return;
+         prepareAttemptAt=t;
+         long started=now();
+@@ -754,7 +755,7 @@
+         long started=now();
+         try {
+             BoardAnalyzer.Result hint=tray.state==CatTrayRules.State.READY && preparedTray!=null &&
+-                tray.size==preparedTray.size && now()-preparedAt<1500?preparedTray:null;
++                tray.size==preparedTray.size && now()-preparedAt<PREPARED_TRAY_MS?preparedTray:null;
+             clearPreparedTray();
+             BoardAnalyzer.Result board=tray.state==CatTrayRules.State.READY?
+                 BoardAnalyzer.analyzeTray(screenshot,tray,hint):BoardAnalyzer.analyze(screenshot);
+@@ -792,12 +793,11 @@
+         CatTrayRules.Reading tray=!dim?inspectTray(frame):CatTrayRules.Reading.NONE;
+         if(tray.state==CatTrayRules.State.LOADING) {
+             lastLoadingAt=now();
+-            // A grey indicator means no gestures; a partially coloured
+-            // right-to-left sequence can prepare math against a valid grid.
++            // Any confirmed loading tray can prepare math against a valid
++            // grid. No speculative result can authorize placement.
+             out.screen=CatTrayRules.LOADING_SCREEN;
+             DiagnosticReport.screenWork(ScreenStateTiming.Work.QUICK_SCREEN_CHECK,now()-started);
+-            if(!tray.progressive)clearPreparedTray();
+-            else prepareIfProgressive(frame,tray);
++            prepareWhileLoading(frame,tray);
+             return out;
+         }
+         boolean ready=tray.state==CatTrayRules.State.READY;
+--- /dev/null
++++ b/tests/CrownTray89Test.java
+@@ -0,0 +1,75 @@
++package com.meowdoku.helper;
++import java.util.*;
++import java.util.function.IntBinaryOperator;
++
++public final class CrownTray89Test {
++    static final int W=1440,H=3120;
++    static void check(boolean ok,String msg){if(!ok)throw new AssertionError(msg);}
++    static AdExitRules.Caption c(String text,int l,int t,int r,int b){
++        return new AdExitRules.Caption(text,l,t,r,b,false,false);
++    }
++    static int blend(int p,double f){
++        int q=0;for(int k:new int[]{0,8,16})q|=(int)Math.round((p>>k&255)*(1-f)+255*f)<<k;return q;
++    }
++    static IntBinaryOperator animation(int n,int mode){
++        IntBinaryOperator base=CatTray74Test.frame(W,H,n,n,false,true,false,true,.31);
++        double pitch=W*.064,body=H*.31,first=(W-1)*.5-(n-1)*pitch*.5;
++        return (x,y)->{
++            int p=base.applyAsInt(x,y);
++            int i=(int)Math.round((x-first)/pitch);
++            if(i<0||i>=n||Math.abs(y-body)>pitch*.60||p!=CatTray74Test.COLORS[i])return p;
++            if(mode==0)return 0xeee8f2;
++            if(mode==1&&i<n/2 || mode==2&&i>=n/2)return 0xe8e5e9;
++            if(mode==3&&y>body)return 0xf2e8e9;
++            if(mode==4)return blend(p,.60);
++            if(mode==5&&y>body+pitch*.20)return blend(p,.70);
++            return p;
++        };
++    }
++    public static void main(String[] args){
++        var caps=new ArrayList<>(List.of(c("LORE",92,174,336,267),c("Play More",145,452,357,498),
++            c("6",1238,260,1275,317),c("Swipe to move",582,2804,1287,2927)));
++        IntBinaryOperator image=(x,y)->{
++            double xx=x/(double)W,yy=y/(double)H;
++            if(xx>=.70&&xx<.805&&yy>=.065&&yy<.116)return 0xf3d75d;
++            if(xx>=.805&&xx<.955&&yy>=.074&&yy<.109)return 0x663612;
++            return 0x8eaa40;
++        };
++        boolean hud=RapidNextRules.crownHud(W,H,image);
++        check(hud&&RapidNextRules.crownEvidence(caps,W,H,true,hud),"Recognize crown score game");
++        check(!RapidNextRules.crownEvidence(caps,W,H,false,hud),"Wrapper still required");
++        check(!RapidNextRules.crownEvidence(caps,W,H,true,false),"HUD still required");
++        check(AdExitRules.hasHeaderCountdown(caps,W,H),"Reproduces exact false countdown in v88");
++        check(!AdExitRules.hasHeaderCountdown(caps,W,H,true),"Verified score exempted in narrow plaque");
++        var blank=RapidNextRules.crownBlank(W,H,image);
++        check(blank!=null&&RapidNextRules.crownReveal(caps,W,H,blank)!=null,"Grass patch authorized");
++        check(RapidNextRules.crownBlank(W,H,(x,y)->0xffffff)==null,"Not blank grass");
++        caps.add(c("Skip in 3",42,180,130,250));
++        check(AdExitRules.hasHeaderCountdown(caps,W,H,true)&&RapidNextRules.crownReveal(caps,W,H,blank)==null,"Real explicit timer blocks reveal");
++        caps.remove(caps.size()-1);caps.add(c("2",50,210,100,260));
++        check(AdExitRules.hasHeaderCountdown(caps,W,H,true),"Separate numeric timer still blocks");
++        caps.remove(caps.size()-1);caps.add(c("Next",90,180,235,260));
++        check(RapidNextRules.crownReveal(caps,W,H,blank)==null,"Visible Next takes precedence");
++        var gate=new AdExitRules.Gate();
++        for(int i=0;i<2;i++){
++            check(gate.observe(blank)==AdExitRules.Gate.WAIT,"Fresh confirmation");
++            check(gate.observe(blank)==AdExitRules.Gate.TAP,"Two bounded reveal attempts");
++        }
++        check(gate.observe(blank)==AdExitRules.Gate.BLOCKED,"No third blank tap");
++        for(int n=7;n<=12;n++){
++            var a=CatTrayRules.inspect(W,H,animation(n,0));
++            check(a.canPrepare()&&a.pattern==CatTrayRules.Pattern.FADED,"All faded prepares "+n+" "+a.pattern);
++            a=CatTrayRules.inspect(W,H,animation(n,1));
++            check(a.canPrepare()&&a.pattern==CatTrayRules.Pattern.RIGHT_TO_LEFT,"Right to left prepares "+n+" "+a.pattern);
++            a=CatTrayRules.inspect(W,H,animation(n,2));
++            check(a.canPrepare()&&a.pattern==CatTrayRules.Pattern.LEFT_TO_RIGHT,"Left to right prepares "+n+" "+a.pattern);
++            a=CatTrayRules.inspect(W,H,animation(n,3));
++            check(a.canPrepare()&&a.pattern==CatTrayRules.Pattern.VERTICAL_OR_MIXED,"Vertical fill remains loading "+n+" "+a.pattern);
++            a=CatTrayRules.inspect(W,H,animation(n,4));
++            check(a.canPrepare(),"Pale chromatic intermediate prepares "+n+" "+a.pattern);
++            a=CatTrayRules.inspect(W,H,animation(n,5));
++            check(a.canPrepare(),"Partially faded bottom remains loading "+n+" "+a.pattern);
++        }
++        System.out.println("v0.89 crown countdown, bounded grass reveal, all tray directions and faded colors passed.");
++    }
++}
