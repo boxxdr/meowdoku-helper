@@ -1,0 +1,361 @@
+diff --git a/app/build.gradle b/app/build.gradle
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 79
+-        versionName '0.79'
++        versionCode 80
++        versionName '0.80'
+     }
+ }
+ 
+diff --git a/app/src/main/java/com/meowdoku/helper/StoreExitRules.java b/app/src/main/java/com/meowdoku/helper/StoreExitRules.java
+--- a/app/src/main/java/com/meowdoku/helper/StoreExitRules.java
++++ b/app/src/main/java/com/meowdoku/helper/StoreExitRules.java
+@@ -121,8 +121,68 @@
+             s.equals("close dialog") || s.equals("close sheet") || s.equals("close app details") ||
+             s.equals("dismiss dialog") || AdExitRules.crossLabel(s);
+     }
++    // Some current Play install sheets put the title to the right of a large
++    // icon and shift the disclosure above the legacy title/disclosure bands.
++    // Require the actual accessible sheet backdrop, narrow actionable header
++    // Close, header, right-side title, disclosure, Install and aligned listing
++    // metadata. No app name or button coordinates are hard-coded.
++    static final class SplitPanel {
++        AdExitRules.Target close;
++        boolean header,backdrop,title,disclosure,install,metadata;
++        boolean verified(){return close!=null && header && backdrop && title && disclosure && install && metadata;}
++        String diagnostic(){return "split sheet: close="+(close!=null)+", header="+header+", backdrop="+backdrop+
++            ", title="+title+", disclosure="+disclosure+", install="+install+", metadata="+metadata;}
++    }
++    private static SplitPanel splitPanel(List<AdExitRules.Caption> captions,int w,int h) {
++        SplitPanel p=new SplitPanel();
++        if(w<=0 || h<=w)return p;
++        for(AdExitRules.Caption c:captions) {
++            if(!c.accessible || !c.clickable || !valid(c,w,h))continue;
++            String s=AdExitRules.normalize(c.text);
++            float x=(c.left+c.right)*.5f,y=(c.top+c.bottom)*.5f;
++            if(closeLabel(s) && x>=w*.84f && x<=w*.98f && y>=h*.19f && y<=h*.35f &&
++                c.right-c.left<w*.18f && c.bottom-c.top<h*.12f) {
++                AdExitRules.Target found=new AdExitRules.Target("store-close",x,y,w,h,100,"split-sheet");
++                if(p.close!=null && !p.close.same(found)){p.close=null;return p;}
++                p.close=found;
++            }
++        }
++        if(p.close==null)return p;
++        float cy=p.close.y,review=-1,rating=-1,size=-1;
++        for(AdExitRules.Caption c:captions) {
++            if(!c.accessible || !valid(c,w,h))continue;
++            String s=AdExitRules.normalize(c.text);
++            float x=(c.left+c.right)*.5f,y=(c.top+c.bottom)*.5f;
++            int cw=c.right-c.left,ch=c.bottom-c.top;
++            if(c.clickable && s.equals("close sheet") && c.top<h*.03f && cw>=w*.85f &&
++                c.bottom<cy && cy-c.bottom<h*.075f && ch>=h*.12f)p.backdrop=true;
++            if(s.equals("google play") && x>=w*.07f && x<=w*.57f && Math.abs(y-cy)<=h*.028f)p.header=true;
++            if(c.left>=w*.22f && c.left<=w*.40f && cw>=w*.32f && ch>=h*.025f &&
++                y>cy+h*.045f && y<cy+h*.155f && s.length()>=5 &&
++                !s.contains("in-app purchases") && !s.contains("contains ads") && !s.equals("google play"))p.title=true;
++            if(c.left>=w*.20f && y>cy+h*.11f && y<cy+h*.23f &&
++                (s.contains("in-app purchases") || s.contains("contains ads")))p.disclosure=true;
++            if(x>=w*.22f && x<=w*.78f && y>=cy+h*.22f && y<=cy+h*.41f && s.equals("install"))p.install=true;
++            if(y>=cy+h*.17f && y<=cy+h*.31f) {
++                if(x>=w*.10f && x<=w*.30f && s.contains("reviews") && s.contains("rating"))review=y;
++                if(x>=w*.35f && x<=w*.60f && s.startsWith("content rating "))rating=y;
++                if(x>=w*.65f && x<=w*.88f && s.matches("[0-9]+(?:[.,][0-9]+)? *[kmg]b"))size=y;
++            }
++        }
++        p.metadata=review>=0 && rating>=0 && size>=0 &&
++            Math.abs(review-rating)<=h*.035f && Math.abs(review-size)<=h*.035f;
++        return p;
++    }
++    private static boolean valid(AdExitRules.Caption c,int w,int h) {
++        return c.left>=0 && c.top>=0 && c.right<=w && c.bottom<=h && c.right>c.left && c.bottom>c.top;
++    }
++    static String panelDiagnostic(List<AdExitRules.Caption> captions,int w,int h) {
++        return splitPanel(captions,w,h).diagnostic();
++    }
+     static AdExitRules.Target panelClose(List<AdExitRules.Caption> captions,int w,int h,AdExitRules.Target visual) {
+         if(w<=0 || h<=w) return null;
++        SplitPanel split=splitPanel(captions,w,h);
++        if(split.verified())return split.close;
+         AdExitRules.Target close=visual;
+         for(AdExitRules.Caption c:captions) {
+             String s=AdExitRules.normalize(c.text);
+diff --git a/app/src/main/java/com/meowdoku/helper/AdExitRules.java b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+--- a/app/src/main/java/com/meowdoku/helper/AdExitRules.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+@@ -343,9 +343,34 @@
+     /** Two independent captures of the same label/location before each tap.
+      * Limit repeated taps on unchanged buttons and total taps per ad sequence. */
+     static final class Gate {
+-        static final int WAIT=0,TAP=1,BLOCKED=2;
++        static final int WAIT=0,TAP=1,BLOCKED=2,COOLDOWN=3;
+         private Target pending,last;
+-        private Evidence pendingEvidence;
++        private Evidence pendingEvidence,closeEvidence;
++        static final long CLOSE_RETRY_DELAY_MS=8000L;
++        private long lastCloseTapAt=-1;
++        static boolean delayedClose(Target t) {
++            return t!=null && t.identity==null && (t.label.equals("close") || t.label.equals("close ad") ||
++                t.label.equals("close advertisement") || t.label.equals("dismiss") || t.label.equals("dismiss ad"));
++        }
++        // Ordinary text Close buttons are eligible for two extra, spaced
++        // attempts. Each still needs two distinct fresh full-frame observations.
++        int observeClose(Target target,Evidence evidence,long now) {
++            if(scopedPending())forgetPending();
++            if(!delayedClose(target) || evidence==null || evidence.scope==null || evidence.scope.window<0 ||
++                evidence.timestamp<0 || now<evidence.at || now-evidence.at>RECOVERY_EVIDENCE_MS) {
++                forgetPending();return WAIT;
++            }
++            if(closeEvidence!=null) {
++                if(!closeEvidence.scope.same(evidence.scope))forgetPending();
++                else if(evidence.timestamp<=closeEvidence.timestamp || evidence.at<=closeEvidence.at) {
++                    if(pending==null || !pending.same(target))forgetPending();
++                    return WAIT;
++                }
++            }
++            int result=observeInternal(target,now);
++            closeEvidence=result==WAIT && pending!=null?evidence:null;
++            return result;
++        }
+         static final long RECOVERY_EVIDENCE_MS=15000L;
+         boolean scopedPending() { return pending!=null && pendingEvidence!=null; }
+         boolean retainOnFrameLoss(Scope scope,long now) {
+@@ -378,26 +403,32 @@
+             return target!=null && ((FastPlayableRules.reveal(target) && revealUsed) || (FastPlayableRules.skip(target) && skipUsed));
+         }
+         int observe(Target target) {
+-            if(scopedPending())forgetPending();
++            if(scopedPending() || closeEvidence!=null)forgetPending();
+             return observeInternal(target);
+         }
+-        private int observeInternal(Target target) {
++        private int observeInternal(Target target) {return observeInternal(target,-1);}
++        private int observeInternal(Target target,long now) {
+             if(target==null) { pending=null; return WAIT; }
+             if(usedSpecial(target)) return BLOCKED;
+             // Multiple SDK Next stages may use exactly the same badge position.
+             // Permit up to four confirmed taps there; still bound total attempts.
+             int repeatLimit=RapidNextRules.rapid(target)?4:2;
+-            if((last!=null && last.same(target) && repeats>=repeatLimit) || total>=8) return BLOCKED;
++            if(total>=8)return BLOCKED;
++            if(last!=null && last.same(target) && repeats>=repeatLimit) {
++                if(now<0 || !delayedClose(target) || repeats>=4 || lastCloseTapAt<0)return BLOCKED;
++                if(now-lastCloseTapAt<CLOSE_RETRY_DELAY_MS){forgetPending();return COOLDOWN;}
++            }
+             if(pending==null || !pending.same(target)) { pending=target; return WAIT; }
+             pending=null;
+             repeats=last!=null && last.same(target)?repeats+1:1;
+             last=target; total++;
++            if(now>=0)lastCloseTapAt=now;
+             if(FastPlayableRules.reveal(target)) revealUsed=true;
+             if(FastPlayableRules.skip(target)) skipUsed=true;
+             return TAP;
+         }
+         boolean hasTapped() { return total>0; }
+-        void reset() { forgetPending(); last=null; total=0; repeats=0; revealUsed=false; skipUsed=false; }
+-        void forgetPending() { pending=null; pendingEvidence=null; }
++        void reset() { forgetPending(); last=null; total=0; repeats=0; revealUsed=false; skipUsed=false; lastCloseTapAt=-1; }
++        void forgetPending() { pending=null; pendingEvidence=null; closeEvidence=null; }
+     }
+ }
+diff --git a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -165,6 +165,48 @@
+             android.graphics.Rect b=new android.graphics.Rect();root.getBoundsInScreen(b);return b;
+         } finally { root.recycle(); }
+     }
++    // Prefer the exact enabled AX Close node over a gesture, if available.
++    // This never clicks a parent CTA or a node in an unrelated app. The
++    // caller already verified two fresh frames of this same exit.
++    static boolean clickVerifiedGameClose(AdExitRules.Target target) {
++        AutoPlaceService a=active;
++        if(a==null || a.running || !AdExitRules.Gate.delayedClose(target) ||
++            ScreenCaptureService.freshAdEvidence()==null || !a.inGame())return false;
++        AccessibilityNodeInfo root=a.getRootInActiveWindow();
++        if(root==null)return false;
++        try {
++            if(!StoreExitRules.GAME.equals(packageOf(root)))return false;
++            return a.clickGameCloseNode(root,target,root.getWindowId(),new int[]{0});
++        } catch(RuntimeException e) {
++            DiagnosticReport.event("Game Close AX action unavailable: "+e.getClass().getSimpleName());
++            return false;
++        } finally {root.recycle();}
++    }
++    private boolean clickGameCloseNode(AccessibilityNodeInfo node,AdExitRules.Target target,int window,int[] visited) {
++        if(++visited[0]>350)return false;
++        if(node.isVisibleToUser() && node.isEnabled() && node.isClickable()) {
++            android.graphics.Rect b=new android.graphics.Rect();node.getBoundsInScreen(b);
++            if(b.width()>0 && b.height()>0 && b.width()<target.width*.48f && b.height()<target.height*.12f &&
++                Math.abs(b.centerX()-target.x)<=target.width*.025f && Math.abs(b.centerY()-target.y)<=target.height*.015f) {
++                for(CharSequence label:new CharSequence[]{node.getText(),node.getContentDescription()}) {
++                    if(label!=null && target.label.equals(FooterCloseRules.exitLabel(label.toString())) &&
++                        StoreExitRules.GAME.equals(packageOf(node)) && node.getWindowId()==window &&
++                        gameWindowId()==window && ScreenCaptureService.freshAdEvidence()!=null) {
++                        storeSession.armPanel(now());
++                        boolean clicked=node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
++                        if(!clicked)storeSession.cancel();
++                        DiagnosticReport.event("Verified game Close AX action submitted="+clicked);
++                        return clicked;
++                    }
++                }
++            }
++        }
++        for(int i=0;i<node.getChildCount() && visited[0]<350;i++) {
++            AccessibilityNodeInfo child=node.getChild(i);
++            if(child!=null)try {if(clickGameCloseNode(child,target,window,visited))return true;}finally{child.recycle();}
++        }
++        return false;
++    }
+     public static boolean tapOnce(float x,float y,java.util.function.Consumer<Boolean> callback) {
+         return tapOnce(x,y,callback,0);
+     }
+@@ -260,7 +302,7 @@
+             if(a.storeSession.panel()) {
+                 close=StoreExitRules.panelClose(scan.captions,scan.width,scan.height,scan.cross);
+                 DiagnosticReport.recognition("Play screen",scan,close,
+-                    close==null?"Panel layout or close not verified":"Verified Play panel candidate");
++                    close==null?"Panel layout or close not verified; "+StoreExitRules.panelDiagnostic(scan.captions,scan.width,scan.height):"Verified Play panel candidate");
+                 if(!a.storeSession.confirmPanel(packageOf(root),expectedWindow,now(),close)) return;
+             } else if(!a.storeSession.confirm(packageOf(root),expectedWindow,now(),listing)) return;
+             a.gameOrigin.consumeModal();
+@@ -291,7 +333,7 @@
+             collectAdCaptions(root,scan,new int[]{0},0);
+             AdExitRules.Target close=StoreExitRules.accessiblePanelClose(scan.captions,scan.width,scan.height);
+             DiagnosticReport.recognition("Play accessibility",scan,close,
+-                close==null?"No verified accessible Close + listing layout":"Verified Play close candidate");
++                close==null?"No verified accessible Close + listing layout; "+StoreExitRules.panelDiagnostic(scan.captions,scan.width,scan.height):"Verified Play close candidate");
+             if(close==null) return false;
+             boolean allowed=a.storeSession.panel()?
+                 a.storeSession.confirmPanel(packageOf(root),window,now(),close):
+diff --git a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -636,13 +636,19 @@
+         setCatState(R.drawable.cat_scanning);
+         boolean scoped=AdExitRules.scopedExit(ad);
+         boolean retained=scoped && adGate.scopedPending();
++        boolean delayedClose=!home && AdExitRules.Gate.delayedClose(ad);
+         int decision=scoped?
+             adGate.observeExplore(ad,ScreenCaptureService.freshAdEvidence(),android.os.SystemClock.elapsedRealtime()):
++            delayedClose?adGate.observeClose(ad,ScreenCaptureService.freshAdEvidence(),android.os.SystemClock.elapsedRealtime()):
+             (home?homeGate:adGate).observe(ad);
+         if(scoped && retained && decision==AdExitRules.Gate.TAP)
+             DiagnosticReport.event(ad.label+" confirmed from a distinct fresh image in the same window");
+         DiagnosticReport.event("Candidate "+ad.label+" @ "+ad.x+","+ad.y+
+-            ": "+(decision==AdExitRules.Gate.TAP?"confirmed":decision==AdExitRules.Gate.WAIT?"waiting for second observation":"retry limit"));
++            ": "+(decision==AdExitRules.Gate.TAP?"confirmed":decision==AdExitRules.Gate.WAIT?"waiting for second observation":
++                decision==AdExitRules.Gate.COOLDOWN?"Close still visible; waiting before bounded retry":"retry limit"));
++        if(decision==AdExitRules.Gate.COOLDOWN) {
++            scheduleAdProbe(active,recheck,stop,2000,true);return;
++        }
+         if(decision==AdExitRules.Gate.BLOCKED) {
+             if(persistentRunning) scheduleAdProbe(active,recheck,stop,3500,true);
+             else stop.run();
+@@ -697,11 +703,15 @@
+             else if(ok && rapid) handler.postDelayed(()->watchFastBadge(active,recheck,stop,4),450);
+             else scheduleAdProbe(active,recheck,stop,ok?ScreenRecognitionRules.NAVIGATION_SETTLE_MS:1500,true);
+         };
+-        if(scoped && ScreenCaptureService.freshAdEvidence()==null) {
++        if((scoped || delayedClose) && ScreenCaptureService.freshAdEvidence()==null) {
+             DiagnosticReport.event(ad.label+" withheld: capture or foreground scope changed before dispatch");
+             scheduleAdProbe(active,recheck,stop,1500,true);return;
+         }
+         if(!home)DiagnosticReport.adAttempt(actionLabel);
++        if(delayedClose && AutoPlaceService.clickVerifiedGameClose(ad)) {
++            DiagnosticReport.event("Verified Close: AX action submitted; checking next fresh frame");
++            afterTap.accept(true);return;
++        }
+         boolean sent=home || reveal ? AutoPlaceService.tapOnce(ad.x,ad.y,afterTap):
+             AutoPlaceService.tapGenericAdSkip(ad.x,ad.y,afterTap);
+         if(!sent) {if(!home)DiagnosticReport.adResult(actionLabel,false);scheduleAdProbe(active,recheck,stop,1500,true);}
+diff --git a/tests/AdRecovery80Test.java b/tests/AdRecovery80Test.java
+new file mode 100644
+--- /dev/null
++++ b/tests/AdRecovery80Test.java
+@@ -0,0 +1,81 @@
++package com.meowdoku.helper;
++import java.util.*;
++public final class AdRecovery80Test {
++    static final int W=1440,H=3120;
++    static void check(boolean b,String msg){if(!b)throw new AssertionError(msg);}
++    static AdExitRules.Caption ax(String t,int l,int top,int r,int b,boolean click){
++        return new AdExitRules.Caption(t,l,top,r,b,true,click);
++    }
++    static List<AdExitRules.Caption> sheet(){
++        return new ArrayList<>(List.of(
++            ax("Close sheet",0,0,1440,693,true),
++            ax("Freecash - Get Rewarded",450,948,1350,1188,false),
++            ax("Freecash",450,1136,673,1263,true),
++            ax("In-app purchases",450,1263,817,1323,false),
++            ax("Average rating 4.5 stars in 646 thousand reviews",90,1368,390,1608,true),
++            ax("Content rating Mature 17+",514,1368,814,1608,true),
++            ax("44 MB",938,1368,1238,1608,false),
++            ax("Install",647,1706,794,1781,false),
++            ax("Google Play",90,708,1050,888,true),
++            ax("Search Google Play",1110,753,1200,843,true),
++            ax("Close",1290,753,1380,843,true)));
++    }
++    static AdExitRules.Target close(List<AdExitRules.Caption> a){return StoreExitRules.accessiblePanelClose(a,W,H);}
++    static AdExitRules.Evidence frame(long t,AdExitRules.Scope scope){return new AdExitRules.Evidence(scope,t,t);}
++    public static void main(String[] args) {
++        var caps=sheet();var target=close(caps);
++        check(target!=null && target.x==1335 && target.y==798 && "split-sheet".equals(target.identity),"Freecash report's exact header Close");
++        for(int index:new int[]{0,1,3,4,5,6,7,8,10}) {
++            var broken=sheet();broken.remove(index);
++            check(close(broken)==null,"Missing essential sheet evidence #"+index);
++        }
++        var other=sheet();other.set(10,ax("Install",1290,753,1380,843,true));
++        check(close(other)==null,"Never tap Install");
++        other=sheet();other.set(10,ax("Close",1290,753,1380,843,false));
++        check(close(other)==null,"Requires clickable header Close");
++        other=sheet();other.set(5,ax("Content rating Mature 17+",514,1800,814,2040,true));
++        check(close(other)==null,"Metadata row must align");
++        other=sheet();other.set(8,new AdExitRules.Caption("Google Play",90,708,1050,888,false,true));
++        check(close(other)==null,"Not an OCR-only authorization");
++        StoreExitRules.Session session=new StoreExitRules.Session();
++        session.armManualPanel(100,17052);
++        check(!session.confirmPanel(StoreExitRules.STORE,17052,200,target),"First observation only");
++        check(session.confirmPanel(StoreExitRules.STORE,17052,600,target),"Second matching window observation closes");
++        check(!session.confirmPanel(StoreExitRules.STORE,17052,700,target),"One-use lease");
++        session.armManualPanel(100,17052);
++        check(!session.confirmPanel(StoreExitRules.STORE,17052,200,target),"First observation");
++        check(!session.confirmPanel(StoreExitRules.STORE,17053,500,target),"Window changed");
++        session.armManualPanel(100,17052);
++        check(!session.confirmPanel(StoreExitRules.GAME,17052,200,target),"Different app blocked");
++        session.armManualPanel(100,17052);
++        check(!session.confirmPanel(StoreExitRules.STORE,17052,100+StoreExitRules.EXPIRY_MS,target),"Expired lease blocked");
++
++        var g=new AdExitRules.Gate();
++        var c=new AdExitRules.Target("close",164.5f,219,W,H,60);
++        var sc=new AdExitRules.Scope(17037,1,1);
++        var sc2=new AdExitRules.Scope(17037,2,1);
++        check(g.observeClose(c,frame(100,sc),100)==AdExitRules.Gate.WAIT,"First close observation");
++        check(g.observeClose(c,frame(100,sc),101)==AdExitRules.Gate.WAIT,"No reuse of same frame");
++        check(g.observeClose(c,frame(200,sc2),200)==AdExitRules.Gate.WAIT,"Foreground change resets confirmation");
++        check(g.observeClose(c,frame(300,sc2),300)==AdExitRules.Gate.TAP,"First tap");
++        check(g.observeClose(c,frame(1000,sc2),1000)==AdExitRules.Gate.WAIT,"Second attempt requires new evidence");
++        check(g.observeClose(c,frame(1200,sc2),1200)==AdExitRules.Gate.TAP,"Second tap");
++        check(g.observeClose(c,frame(1400,sc2),1400)==AdExitRules.Gate.COOLDOWN,"No immediate third tap");
++        check(g.observeClose(c,frame(9200,sc2),9200)==AdExitRules.Gate.WAIT,"After delay require fresh verification");
++        check(g.observeClose(c,frame(9400,sc2),9400)==AdExitRules.Gate.TAP,"Third tap");
++        check(g.observeClose(c,frame(10000,sc2),10000)==AdExitRules.Gate.COOLDOWN,"Wait before fourth retry");
++        check(g.observeClose(c,frame(17400,sc2),17400)==AdExitRules.Gate.WAIT,"Fourth attempt confirmation");
++        check(g.observeClose(c,frame(17600,sc2),17600)==AdExitRules.Gate.TAP,"Fourth tap");
++        check(g.observeClose(c,frame(26000,sc2),26000)==AdExitRules.Gate.BLOCKED,"Bounded retries");
++        g.reset();
++        check(g.observeClose(c,null,27000)==AdExitRules.Gate.WAIT,"No fresh capture means no tap");
++        check(g.observeClose(c,frame(1000,sc2),27000)==AdExitRules.Gate.WAIT,"Stale frame means no tap");
++        check(g.observeClose(c,frame(27001,sc2),27001)==AdExitRules.Gate.WAIT,"New evidence after reset");
++        var skip=new AdExitRules.Target("skip",100,220,W,H,60);
++        g.reset();
++        check(g.observe(skip)==AdExitRules.Gate.WAIT && g.observe(skip)==AdExitRules.Gate.TAP &&
++            g.observe(skip)==AdExitRules.Gate.WAIT && g.observe(skip)==AdExitRules.Gate.TAP &&
++            g.observe(skip)==AdExitRules.Gate.BLOCKED,"Ordinary skip retry limit unchanged");
++        System.out.println("AdRecovery80Test passed");
++    }
++}
