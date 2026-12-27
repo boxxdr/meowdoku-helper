@@ -1,0 +1,426 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 18f3831..3fe802c 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@ android {
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 81
+-        versionName '0.81'
++        versionCode 82
++        versionName '0.82'
+     }
+ }
+ 
+diff --git a/app/src/main/java/com/meowdoku/helper/AdExitDetector.java b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+index f83a269..3d2b88c 100644
+--- a/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+@@ -21,6 +21,7 @@ final class AdExitDetector {
+         final List<AdExitRules.Caption> captions=new ArrayList<>();
+         AdExitRules.Target cross,playableFinalCross,shoppingCross,next,fastBadge,labeledNext,rapidBadge,circleSkip,quietReveal,playoutNext,playoutBlank;
+         boolean playoutCard;
++        VideoPillRules.Reading videoPill;
+         boolean rapidWrapper,rapidReveal,rapidCountdown;
+         boolean compactEndCard,infoBadge;
+         int[] compactButton;
+@@ -314,6 +315,7 @@ final class AdExitDetector {
+                 scan.shoppingCross=ShoppingCardRules.sheetCross(pixels,w,h,scan.width,scan.height,scan.captions);
+                 return;
+             }
++            scan.videoPill=VideoPillRules.find(pixels,w,h,scan.width,scan.height);
+             scan.playableFinalCross=PlayablePuzzleExitRules.circularClose(pixels,w,h,scan.width,scan.height);
+             scan.adChoices=SkipNextRules.adChoices(pixels,w,h);
+             scan.footerCloseMark=FooterCloseRules.mark(pixels,w,h);
+diff --git a/app/src/main/java/com/meowdoku/helper/AdExitRules.java b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+index 6b4964e..1227e29 100644
+--- a/app/src/main/java/com/meowdoku/helper/AdExitRules.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+@@ -51,7 +51,7 @@ final class AdExitRules {
+         static final Detection NONE=new Detection(false,null,false);
+         final boolean visible;
+         final Target target, stalledReveal;
+-        final boolean countdown,backEligible,lastChance;
++        final boolean countdown,backEligible,lastChance,pillWaiting;
+         Detection(boolean visible,Target target) { this(visible,target,false,false); }
+         Detection(boolean visible,Target target,boolean countdown) { this(visible,target,countdown,false); }
+         Detection(boolean visible,Target target,boolean countdown,boolean backEligible) {
+@@ -61,6 +61,10 @@ final class AdExitRules {
+             this(visible,target,countdown,backEligible,lastChance,null);
+         }
+         Detection(boolean visible,Target target,boolean countdown,boolean backEligible,boolean lastChance,Target stalledReveal) {
++            this(visible,target,countdown,backEligible,lastChance,stalledReveal,false);
++        }
++        Detection(boolean visible,Target target,boolean countdown,boolean backEligible,boolean lastChance,Target stalledReveal,boolean pillWaiting) {
++            this.pillWaiting=pillWaiting;
+             this.stalledReveal=stalledReveal;
+             this.visible=visible; this.target=target; this.countdown=countdown;
+             this.backEligible=backEligible; this.lastChance=lastChance;
+@@ -337,7 +341,7 @@ final class AdExitRules {
+     }
+ 
+     static boolean scopedExit(Target t) {
+-        return t!=null && ((ExploreNextRules.NEXT.equals(t.label) && t.identity!=null) || ShoppingCardRules.scoped(t));
++        return t!=null && ((ExploreNextRules.NEXT.equals(t.label) && t.identity!=null) || ShoppingCardRules.scoped(t) || VideoPillRules.target(t));
+     }
+ 
+     /** Two independent captures of the same label/location before each tap.
+@@ -347,7 +351,21 @@ final class AdExitRules {
+         private Target pending,last;
+         private Evidence pendingEvidence,closeEvidence;
+         static final long CLOSE_RETRY_DELAY_MS=8000L;
+-        private long lastCloseTapAt=-1;
++        private long lastCloseTapAt=-1,lastPillTapAt=-1;
++        // Only a newly observed dark/partial button can renew its local
++        // allowance; never renew the eight-tap overall safety cap.
++        void pillNotReady() {
++            forgetPending();
++            if(VideoPillRules.target(last)){repeats=0;lastPillTapAt=-1;}
++        }
++        int observePill(Target target,Evidence evidence,long now) {
++            if(!VideoPillRules.target(target)){forgetPending();return WAIT;}
++            if(lastPillTapAt>=0 && last!=null && last.same(target) &&
++                now-lastPillTapAt<2500){forgetPending();return COOLDOWN;}
++            int result=observeExplore(target,evidence,now);
++            if(result==TAP)lastPillTapAt=now;
++            return result;
++        }
+         static boolean delayedClose(Target t) {
+             return t!=null && t.identity==null && (t.label.equals("close") || t.label.equals("close ad") ||
+                 t.label.equals("close advertisement") || t.label.equals("dismiss") || t.label.equals("dismiss ad"));
+@@ -428,7 +446,7 @@ final class AdExitRules {
+             return TAP;
+         }
+         boolean hasTapped() { return total>0; }
+-        void reset() { forgetPending(); last=null; total=0; repeats=0; revealUsed=false; skipUsed=false; lastCloseTapAt=-1; }
++        void reset() { forgetPending(); last=null; total=0; repeats=0; revealUsed=false; skipUsed=false; lastCloseTapAt=-1;lastPillTapAt=-1; }
+         void forgetPending() { pending=null; pendingEvidence=null; closeEvidence=null; }
+     }
+ }
+diff --git a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+index 30cbf30..6556f19 100644
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -435,6 +435,14 @@ public class AutoPlaceService extends AccessibilityService {
+             android.util.Log.w("MeowdokuHelper","Ad accessibility inspection failed",e);
+             return AdExitRules.Detection.NONE;
+         } finally { root.recycle(); }
++        if(scan.videoPill!=null && VideoPillRules.wrapper(scan.captions,scan.width,scan.height)) {
++            boolean countdown=AdExitRules.hasCountdown(scan.captions,scan.height);
++            boolean waiting=!scan.videoPill.ready();
++            AdExitRules.Target target=waiting||countdown?null:scan.videoPill.target;
++            DiagnosticReport.recognition("Game ad",scan,target,
++                "Verified IA video pill "+scan.videoPill.diagnostic()+(countdown?"; countdown":""));
++            return new AdExitRules.Detection(true,target,waiting||countdown,false,false,null,waiting);
++        }
+         if(scan.playoutCard && PlayoutRevealRules.evidence(scan.captions,scan.width,scan.height)) {
+             AdExitRules.Target arrow=scan.playoutNext;
+             AdExitRules.Target blank=arrow==null&&PlayoutRevealRules.blankAllowed(scan.playoutBlank,scan.captions)?scan.playoutBlank:null;
+diff --git a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+index 2f389e9..056fb52 100644
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -161,7 +161,7 @@ public class CatOverlayService extends Service {
+                     intent.getFloatExtra("revealY",-1),intent.getIntExtra("revealWidth",0),
+                     intent.getIntExtra("revealHeight",0),0):null;
+             AdExitRules.Detection detection=new AdExitRules.Detection(true,ad,
+-                intent.getBooleanExtra("adCountdown",false),intent.getBooleanExtra("backEligible",false),false,reveal);
++                intent.getBooleanExtra("adCountdown",false),intent.getBooleanExtra("backEligible",false),false,reveal,intent.getBooleanExtra("pillWaiting",false));
+             if(continuousRunning) {
+                 final int token=continuousToken;
+                 handleAd(detection,()->continuousRunning && token==continuousToken,
+@@ -483,7 +483,7 @@ public class CatOverlayService extends Service {
+                 }
+                 if(adGate.scopedPending() && !AdExitRules.scopedExit(ad.target))
+                     adGate.forgetPending();
+-                if(full || PlayoutRevealRules.reveal(ad.stalledReveal) || PlayoutRevealRules.next(ad.target)) {
++                if(full || ad.pillWaiting || PlayoutRevealRules.reveal(ad.stalledReveal) || PlayoutRevealRules.next(ad.target)) {
+                     handleAd(ad,active,recheck,stop);
+                 } else if(FastPlayableRules.fast(ad.target) || RapidNextRules.rapid(ad.target)) {
+                     // A lightweight observation never itself taps. Force a
+@@ -567,6 +567,7 @@ public class CatOverlayService extends Service {
+     private void handleAd(AdExitRules.Detection detection,java.util.function.BooleanSupplier active,
+             Runnable recheck,Runnable stop) {
+         if(!active.getAsBoolean()) return;
++        if(detection.pillWaiting && ScreenCaptureService.freshAdEvidence()!=null)adGate.pillNotReady();
+         AdExitRules.Target ad=detection.target;
+         if(PlayoutRevealRules.next(ad)||PlayoutRevealRules.reveal(detection.stalledReveal)){
+             if(adGate.scopedPending())adGate.forgetPending();
+@@ -637,7 +638,8 @@ public class CatOverlayService extends Service {
+         boolean scoped=AdExitRules.scopedExit(ad);
+         boolean retained=scoped && adGate.scopedPending();
+         boolean delayedClose=!home && AdExitRules.Gate.delayedClose(ad);
+-        int decision=scoped?
++        int decision=VideoPillRules.target(ad)?
++            adGate.observePill(ad,ScreenCaptureService.freshAdEvidence(),android.os.SystemClock.elapsedRealtime()):scoped?
+             adGate.observeExplore(ad,ScreenCaptureService.freshAdEvidence(),android.os.SystemClock.elapsedRealtime()):
+             delayedClose?adGate.observeClose(ad,ScreenCaptureService.freshAdEvidence(),android.os.SystemClock.elapsedRealtime()):
+             (home?homeGate:adGate).observe(ad);
+@@ -645,7 +647,7 @@ public class CatOverlayService extends Service {
+             DiagnosticReport.event(ad.label+" confirmed from a distinct fresh image in the same window");
+         DiagnosticReport.event("Candidate "+ad.label+" @ "+ad.x+","+ad.y+
+             ": "+(decision==AdExitRules.Gate.TAP?"confirmed":decision==AdExitRules.Gate.WAIT?"waiting for second observation":
+-                decision==AdExitRules.Gate.COOLDOWN?"Close still visible; waiting before bounded retry":"retry limit"));
++                decision==AdExitRules.Gate.COOLDOWN?"Exit still visible; waiting before bounded retry":"retry limit"));
+         if(decision==AdExitRules.Gate.COOLDOWN) {
+             scheduleAdProbe(active,recheck,stop,2000,true);return;
+         }
+@@ -686,7 +688,7 @@ public class CatOverlayService extends Service {
+         }
+         final boolean reveal=FastPlayableRules.reveal(ad);
+         if(home) { tastyPlayable=false; showBubble("Opening "+HomeScreenRules.displayName(ad)+"..."); }
+-        else if(SkipNextRules.NEXT.equals(ad.label) || ExploreNextRules.NEXT.equals(ad.label) || fast || rapid) { tastyPlayable=false; showBubble("Skipping advertisement..."); }
++        else if(SkipNextRules.NEXT.equals(ad.label) || ExploreNextRules.NEXT.equals(ad.label) || VideoPillRules.target(ad) || fast || rapid) { tastyPlayable=false; showBubble("Skipping advertisement..."); }
+         else if(reveal) {
+             tastyPlayable=PlayableAdFlow.REVEAL.equals(ad.label);
+             showBubble("Revealing playable ad controls...");
+diff --git a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+index fd3bc27..6018fde 100644
+--- a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
++++ b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+@@ -185,6 +185,7 @@ final class DiagnosticReport {
+          .append("; Playable final X: ").append(scan.playableFinalCross==null?"none":scan.playableFinalCross.x+","+scan.playableFinalCross.y)
+          .append("; Next: ").append(scan.next==null?"none":scan.next.x+","+scan.next.y)
+          .append("; Circular skip: ").append(scan.circleSkip==null?"none":scan.circleSkip.x+","+scan.circleSkip.y)
++         .append("; Video pill: ").append(scan.videoPill==null?"none":scan.videoPill.diagnostic())
+          .append("; SDK ad wrapper: ").append(scan.rapidWrapper)
+          .append("; adChoices: ").append(scan.adChoices)
+          .append("; footer ad mark: ").append(scan.footerCloseMark)
+diff --git a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+index e822c5d..eee0fba 100644
+--- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
++++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+@@ -850,6 +850,7 @@ public class ScreenCaptureService extends Service {
+         status.setPackage(getPackageName());
+         status.putExtra("message","Ad waiting for close");
+         status.putExtra("adCountdown",detection.countdown);
++        status.putExtra("pillWaiting",detection.pillWaiting);
+         status.putExtra("backEligible",detection.backEligible);
+         if(detection.stalledReveal!=null) {
+             AdExitRules.Target t=detection.stalledReveal;
+diff --git a/app/src/main/java/com/meowdoku/helper/VideoPillRules.java b/app/src/main/java/com/meowdoku/helper/VideoPillRules.java
+new file mode 100644
+index 0000000..6a16b8a
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/VideoPillRules.java
+@@ -0,0 +1,135 @@
++package com.meowdoku.helper;
++
++import java.util.List;
++
++/** IA video header: an outlined pill with a centered right-pointing double
++ * chevron. Recognize the dark/partially bright state, but only authorize a
++ * fully illuminated outline; require independent current AX ad evidence. */
++final class VideoPillRules {
++    static final String LABEL="video-pill-skip";
++    static final class Reading {
++        final AdExitRules.Target target;
++        final int leftLight,rightLight,glyphLight;
++        Reading(AdExitRules.Target target,int leftLight,int rightLight,int glyphLight) {
++            this.target=target;this.leftLight=leftLight;this.rightLight=rightLight;this.glyphLight=glyphLight;
++        }
++        boolean ready(){return leftLight>=180 && rightLight>=180 && glyphLight>=180;}
++        String diagnostic(){return (ready()?"ready":"waiting")+" left="+leftLight+" right="+rightLight+" glyph="+glyphLight;}
++    }
++    static boolean target(AdExitRules.Target t){return t!=null && LABEL.equals(t.label);}
++    static boolean wrapper(List<AdExitRules.Caption> captions,int w,int h) {
++        for(AdExitRules.Caption c:captions)
++            if(c.accessible && AdExitRules.normalize(c.text).equals("iainterstitialview") &&
++                c.left>=0 && c.right<=w && c.top>=0 && c.bottom<=h &&
++                c.right-c.left>=w*.85 && c.bottom-c.top>=h*.75)return true;
++        return false;
++    }
++    private static int neutral(int p){
++        int r=p>>16&255,g=p>>8&255,b=p&255,min=Math.min(r,Math.min(g,b));
++        return Math.max(r,Math.max(g,b))-min<=45?min:0;
++    }
++    private static int peak(int[] rgb,int w,int h,double x,double y,int radius) {
++        int cx=(int)Math.round(x),cy=(int)Math.round(y),best=0;
++        for(int yy=cy-radius;yy<=cy+radius;yy++)for(int xx=cx-radius;xx<=cx+radius;xx++)
++            if(xx>=0&&xx<w&&yy>=0&&yy<h)best=Math.max(best,neutral(rgb[yy*w+xx]));
++        return best;
++    }
++    private static boolean dark(int[] rgb,int w,int h,int l,int t,int r,int b) {
++        int count=0,dark=0;
++        for(int y=Math.max(0,t);y<Math.min(h,b);y+=3)for(int x=Math.max(0,l);x<Math.min(w,r);x+=3){
++            int p=rgb[y*w+x];count++;if(Math.max(p>>16&255,Math.max(p>>8&255,p&255))<=45)dark++;
++        }
++        return count>0 && dark>=count*.86;
++    }
++    // Row of two distinct strokes, with a gap between them.
++    // Return the pair centers and the dimmer of their peak intensities.
++    private static int[] pair(int[] rgb,int w,double cx,int y,int bh) {
++        int begin=(int)Math.round(cx-bh*.40),end=(int)Math.round(cx+bh*.40);
++        int count=0;int[] result=new int[3];result[2]=255;
++        for(int x=begin;x<=end;){
++            if(neutral(rgb[y*w+x])<35){x++;continue;}
++            int start=x,light=0;
++            while(x<=end&&neutral(rgb[y*w+x])>=35)light=Math.max(light,neutral(rgb[y*w+x++]));
++            int length=x-start;
++            if(length<2||length>bh*.27||count>=2)return null;
++            result[count++]=(start+x-1);
++            result[2]=Math.min(result[2],light);
++        }
++        return count==2&&result[1]-result[0]>=bh*.24&&result[1]-result[0]<=bh*.55?result:null;
++    }
++    private static int chevrons(int[] rgb,int w,double cx,double cy,int bh) {
++        int best=0;
++        for(int y=(int)(cy-bh*.20);y<=cy-bh*.09;y++){
++            int[] top=pair(rgb,w,cx,y,bh);if(top==null)continue;
++            for(int m=(int)(cy-bh*.055);m<=cy+bh*.055;m++){
++                int[] mid=pair(rgb,w,cx,m,bh);if(mid==null)continue;
++                for(int z=(int)Math.ceil(cy+bh*.09);z<=cy+bh*.20;z++){
++                    int[] bot=pair(rgb,w,cx,z,bh);if(bot==null)continue;
++                    // Both strokes must slope right toward the middle, then
++                    // back left. Reject a pause symbol, X or filled CTA.
++                    if(mid[0]-top[0]<bh*.08||mid[1]-top[1]<bh*.08||
++                        mid[0]-bot[0]<bh*.08||mid[1]-bot[1]<bh*.08)continue;
++                    best=Math.max(best,Math.min(top[2],Math.min(mid[2],bot[2])));
++                }
++            }
++        }
++        return best;
++    }
++    static Reading find(int[] rgb,int w,int h,int fullW,int fullH) {
++        if(w<300||h<=w||rgb.length!=w*h)return null;
++        // Confine work to a narrow top-right header. Do not use fixed tap
++        // coordinates or accept an isolated white glyph in an ad creative.
++        int l=(int)(w*.70),r=(int)(w*.985),t=(int)(h*.035),b=(int)(h*.145),stride=r-l;
++        boolean[] seen=new boolean[stride*(b-t)];int[] queue=new int[seen.length];
++        Reading match=null;
++        for(int y=t;y<b;y++)for(int x=l;x<r;x++){
++            int start=(y-t)*stride+x-l;
++            if(seen[start]||neutral(rgb[y*w+x])<35)continue;
++            int head=0,tail=1,ll=x,rr=x,tt=y,bb=y;queue[0]=start;seen[start]=true;
++            while(head<tail){
++                int i=queue[head++],xx=l+i%stride,yy=t+i/stride;
++                ll=Math.min(ll,xx);rr=Math.max(rr,xx);tt=Math.min(tt,yy);bb=Math.max(bb,yy);
++                for(int dy=-1;dy<=1;dy++)for(int dx=-1;dx<=1;dx++){
++                    int nx=xx+dx,ny=yy+dy;
++                    if(nx<l||nx>=r||ny<t||ny>=b)continue;
++                    int j=(ny-t)*stride+nx-l;
++                    if(!seen[j]&&neutral(rgb[ny*w+nx])>=35){seen[j]=true;queue[tail++]=j;}
++                }
++            }
++            int bw=rr-ll+1,bh=bb-tt+1;
++            if(bw<w*.105||bw>w*.20||bh<w*.045||bh>w*.085||bw<bh*1.65||bw>bh*2.7||
++                tail<bw*bh*.08||tail>bw*bh*.40||ll==l||rr==r-1||tt==t||bb==b-1)continue;
++            double cx=(ll+rr)*.5,cy=(tt+bb)*.5,rad=(bh-1)*.5;
++            int tol=Math.max(1,Math.round(w*.004f));
++            int leftLight=255,rightLight=255;
++            // Measure both straight sides, then the rounded caps. An
++            // illuminated left side alone never marks the button ready.
++            for(int j=0;j<=8;j++){
++                double px=ll+rad+(rr-ll-2*rad)*j/8;
++                int val=Math.min(peak(rgb,w,h,px,tt,tol),peak(rgb,w,h,px,bb,tol));
++                if(j<=4)leftLight=Math.min(leftLight,val);
++                if(j>=4)rightLight=Math.min(rightLight,val);
++            }
++            for(int j=-2;j<=2;j++){
++                double a=j*Math.PI/6,dy=rad*Math.sin(a),dx=rad*Math.cos(a);
++                leftLight=Math.min(leftLight,peak(rgb,w,h,ll+rad-dx,cy+dy,tol));
++                rightLight=Math.min(rightLight,peak(rgb,w,h,rr-rad+dx,cy+dy,tol));
++            }
++            if(leftLight<35||rightLight<35)continue;
++            if(!dark(rgb,w,h,ll-8,tt-6,rr+8,tt-2)||
++                !dark(rgb,w,h,ll-8,bb+3,rr+8,bb+8)||
++                !dark(rgb,w,h,0,tt-6,(int)(w*.55),bb+8))continue;
++            // Right-facing chevrons have tips at mid-height and left ends
++            // above/below. Inspect the central glyph, not the surrounding rim.
++            int glyph=chevrons(rgb,w,cx,cy,bh);
++            // Require the center artwork to be sparse, with some actual
++            // dark ink gaps, not a filled CTA or a solid white rectangle.
++            if(glyph<35 || !dark(rgb,w,h,(int)(cx-bh*.8),(int)(cy-bh*.22),(int)(cx-bh*.35),(int)(cy+bh*.22)))continue;
++            Reading next=new Reading(new AdExitRules.Target(LABEL,(float)(cx*fullW/w),(float)(cy*fullH/h),fullW,fullH,55),
++                leftLight,rightLight,glyph);
++            if(match!=null)return null; // ambiguous: don't choose either
++            match=next;
++        }
++        return match;
++    }
++}
+diff --git a/tests/VideoPill82Test.java b/tests/VideoPill82Test.java
+new file mode 100644
+index 0000000..42199f6
+--- /dev/null
++++ b/tests/VideoPill82Test.java
+@@ -0,0 +1,78 @@
++package com.meowdoku.helper;
++import java.awt.*;
++import java.awt.image.BufferedImage;
++import java.util.List;
++
++public class VideoPill82Test {
++    static final int W=480,H=1040;
++    static void check(boolean condition,String detail) {
++        if(!condition)throw new AssertionError(detail);
++    }
++    static int[] frame(int state,int glyph,boolean header){
++        BufferedImage im=new BufferedImage(W,H,BufferedImage.TYPE_INT_RGB);
++        Graphics2D g=im.createGraphics();
++        g.setColor(header?Color.BLACK:new Color(105,105,105));g.fillRect(0,0,W,H);
++        g.setColor(new Color(135,104,68));g.fillRect(0,115,W,H-160);
++        g.setColor(Color.WHITE);g.setStroke(new BasicStroke(2f));
++        g.drawRoundRect(388,62,66,32,32,32);
++        g.setStroke(new BasicStroke(3.4f,BasicStroke.CAP_ROUND,BasicStroke.JOIN_ROUND));
++        if(glyph==1)for(int x:new int[]{417,424}){
++            g.drawLine(x,73,x+4,78);g.drawLine(x+4,78,x,83);
++        }
++        if(glyph==2){g.drawLine(417,73,417,83);g.drawLine(424,73,424,83);}
++        if(glyph==3){g.drawLine(417,73,428,83);g.drawLine(428,73,417,83);}
++        g.dispose();
++        int[] p=im.getRGB(0,0,W,H,null,0,W);
++        if(state!=0)for(int y=56;y<102;y++)for(int x=state==1?421:380;x<462;x++){
++            int v=p[y*W+x];p[y*W+x]=((v>>16&255)/3<<16)|((v>>8&255)/3<<8)|(v&255)/3;
++        }
++        return p;
++    }
++    static VideoPillRules.Reading find(int state,int glyph,boolean header){
++        return VideoPillRules.find(frame(state,glyph,header),W,H,1440,3120);
++    }
++    static AdExitRules.Evidence ev(AdExitRules.Scope scope,long time) {
++        return new AdExitRules.Evidence(scope,time,time);
++    }
++    public static void main(String[] args){
++        var r=find(0,1,true);
++        check(r!=null && r.ready(),"White capsule + two right chevrons is ready");
++        check(Math.abs(r.target.x-1263)<10 && Math.abs(r.target.y-234)<10,"Measured rather than fixed tap location");
++        for(int i=1;i<=2;i++){
++            var waiting=find(i,1,true);
++            check(waiting!=null&&!waiting.ready(),"Partial / gray control is recognized but disabled");
++        }
++        check(find(0,0,true)==null,"Empty capsule must not match");
++        check(find(0,2,true)==null,"Pause icon must not match");
++        check(find(0,3,true)==null,"X icon must not match");
++        check(find(0,1,false)==null,"No dark video header must not match");
++        var wrapper=new AdExitRules.Caption("IAInterstitialView",0,128,1440,3120,true,false);
++        check(VideoPillRules.wrapper(List.of(wrapper),1440,3120),"Current AX wrapper verifies ad");
++        check(!VideoPillRules.wrapper(List.of(),1440,3120),"No AX corroboration");
++        check(!VideoPillRules.wrapper(List.of(new AdExitRules.Caption("IAInterstitialView",0,128,1440,3120,false,false)),1440,3120),"OCR wrapper text cannot corroborate");
++        check(AdExitRules.scopedExit(r.target),"Scoped fresh-evidence gate");
++        var scope=new AdExitRules.Scope(4,2,3);var gate=new AdExitRules.Gate();
++        check(gate.observePill(r.target,ev(scope,1000),1000)==AdExitRules.Gate.WAIT,"First fresh frame");
++        check(gate.observePill(r.target,ev(scope,1000),1100)==AdExitRules.Gate.WAIT,"Cached frame cannot confirm");
++        check(gate.observePill(r.target,ev(scope,1200),1200)==AdExitRules.Gate.TAP,"Second distinct ready frame");
++        check(gate.observePill(r.target,ev(scope,1400),1400)==AdExitRules.Gate.COOLDOWN,"No premature repeat");
++        check(gate.observePill(r.target,ev(scope,4000),4000)==AdExitRules.Gate.WAIT,"Retry needs fresh confirmation");
++        check(gate.observePill(r.target,ev(scope,4600),4600)==AdExitRules.Gate.TAP,"Bounded retry");
++        check(gate.observePill(r.target,ev(scope,7500),7500)==AdExitRules.Gate.BLOCKED,"Unchanged target exhausted");
++        gate.pillNotReady();
++        check(gate.observePill(r.target,ev(scope,8000),8000)==AdExitRules.Gate.WAIT,"New readiness cannot reuse old detection");
++        check(gate.observePill(r.target,ev(scope,8500),8500)==AdExitRules.Gate.TAP,"Newly activated control can retry");
++        gate.reset();
++        gate.observePill(r.target,ev(scope,1000),1000);
++        check(gate.observePill(r.target,ev(new AdExitRules.Scope(5,2,3),2000),2000)==AdExitRules.Gate.WAIT,"Different window is not confirmation");
++        gate.reset();
++        for(int i=0;i<8;i++){
++            gate.pillNotReady();long now=10000+i*3000;
++            check(gate.observePill(r.target,ev(scope,now),now)==AdExitRules.Gate.WAIT,"First readiness");
++            check(gate.observePill(r.target,ev(scope,now+500),now+500)==AdExitRules.Gate.TAP,"Renewal bounded overall");
++        }
++        gate.pillNotReady();
++        check(gate.observePill(r.target,ev(scope,40000),40000)==AdExitRules.Gate.BLOCKED,"Overall eight-tap cap never resets on readiness");
++        System.out.println("v0.82 video pill readiness and scoped retry tests passed.");
++    }
++}
