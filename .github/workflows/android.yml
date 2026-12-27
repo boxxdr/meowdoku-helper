@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper 0.92
+name: Build Meowdoku Helper 0.93
 
 on:
   workflow_dispatch:
@@ -3262,6 +3262,20 @@ jobs:
           javac -d /tmp/meow-v92-metrics tests/metrics/android/content/*.java "$root"/{VerificationStatistics,FirstCatSettings,StreakStatistics}.java tests/metrics/{VerificationStatisticsTest,StreakStatisticsTest}.java
           java -cp /tmp/meow-v92-metrics com.meowdoku.helper.VerificationStatisticsTest
           java -cp /tmp/meow-v92-metrics com.meowdoku.helper.StreakStatisticsTest
+
+      - name: Compact controls, diagnostics, temporal countdown and lifecycle recovery (0.93)
+        run: |
+          set -euo pipefail
+          patch --batch --forward --fuzz=0 -p1 < patches/controls-diagnostics-93.patch
+          mkdir -p /tmp/meow-v93-tests /tmp/meow-v93-metrics
+          root=app/src/main/java/com/meowdoku/helper
+          javac -d /tmp/meow-v93-tests "$root"/{AdExitRules,AdBackRecovery,PlacementRecovery,PlayableAdFlow,StoreExitRules,HomeScreenRules,SkipNextRules,FastPlayableRules,CaptureFrameRules,CompactAdRules,RapidNextRules,StallWatchdog,CircleSkipRules,ReportNoticeRules,HelpRecoveryRules,FooterCloseRules,PlayablePuzzleExitRules,BoardReadyRules,FirstCatRecovery,FrameRecoveryRules,ExploreNextRules,InMobiRules,KnownPlanRules,AccessibleSkipRules,PuzzleTiming,InfoBadgeRules,StalledAdReveal,PlayoutRevealRules,GoldenFishRules,PlacementSpeedRules,ScreenRecognitionRules,ScreenStateTiming,CatTrayRules,PerformanceDiagnostics,ShoppingCardRules,VideoPillRules,SponsoredCloseRules,WebsiteAdRules,NumericCountdownRules,AdFocusRecovery,LeaderboardRules}.java tests/*.java
+          for test in tests/*Test.java; do
+            java -Djava.awt.headless=true -cp /tmp/meow-v93-tests com.meowdoku.helper."$(basename "$test" .java)"
+          done
+          javac -d /tmp/meow-v93-metrics tests/metrics/android/content/*.java "$root"/{VerificationStatistics,FirstCatSettings,StreakStatistics}.java tests/metrics/{VerificationStatisticsTest,StreakStatisticsTest}.java
+          java -cp /tmp/meow-v93-metrics com.meowdoku.helper.VerificationStatisticsTest
+          java -cp /tmp/meow-v93-metrics com.meowdoku.helper.StreakStatisticsTest
 
       - name: Build APK
         run: |

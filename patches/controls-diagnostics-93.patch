@@ -1,0 +1,1041 @@
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 92
+-        versionName '0.92'
++        versionCode 93
++        versionName '0.93'
+     }
+ }
+ 
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -4,7 +4,7 @@
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
+ 
+-    <queries><package android:name="com.oakever.meowdoku"/></queries>
++    <queries><package android:name="com.oakever.meowdoku"/><intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.HOME"/></intent></queries>
+ 
+     <application android:icon="@mipmap/ic_launcher"
+         android:theme="@android:style/Theme.Material.Light.NoActionBar"
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/AdFocusRecovery.java
+@@ -0,0 +1,18 @@
++package com.meowdoku.helper;
++
++/** One lifecycle refresh per confirmed ad episode, never during countdown. */
++final class AdFocusRecovery {
++    static final long WAIT_MS=24000, MAX_FRAME_AGE_MS=3500;
++    private long first=-1;
++    private boolean used;
++    void reset(){first=-1;used=false;}
++    boolean shouldTry(long now,boolean confirmedAd,boolean countdown,boolean retryExhausted,AdExitRules.Evidence evidence){
++        if(used||!confirmedAd||evidence==null||evidence.scope==null||evidence.scope.window<0||
++            now<evidence.at||now-evidence.at>MAX_FRAME_AGE_MS)return false;
++        if(first<0)first=now;
++        if(countdown)return false;
++        return retryExhausted||now-first>=WAIT_MS;
++    }
++    void attempted(){used=true;}
++    boolean used(){return used;}
++}
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -22,7 +22,7 @@
+         if(!pkg.equals(adForegroundPackage) || window!=adForegroundWindow) {
+             DiagnosticReport.adForegroundChanged(foregroundKind(adForegroundPackage),adForegroundWindow,
+                 foregroundKind(pkg),window);
+-            adForegroundPackage=pkg;adForegroundWindow=window;adForegroundEpoch++;
++            adForegroundPackage=pkg;adForegroundWindow=window;adForegroundEpoch++;numericCountdown.reset();
+         }
+     }
+     private String foregroundKind(String pkg) {
+@@ -39,6 +39,7 @@
+     }
+     static long adForegroundEpoch() { return adForegroundEpoch; }
+     private final Handler h = new Handler(Looper.getMainLooper());
++    private final NumericCountdownRules.Gate numericCountdown=new NumericCountdownRules.Gate();
+     private int generation;
+     private final StoreExitRules.Session storeSession=new StoreExitRules.Session();
+     private final StoreExitRules.GameOrigin gameOrigin=new StoreExitRules.GameOrigin();
+@@ -75,7 +76,9 @@
+     // even if Android did not emit a distinct window-state event on return.
+     public static void verifiedGameFrame() {
+         AutoPlaceService a=active;
+-        if(a==null || !a.gameOrigin.enabled()) return;
++        if(a==null)return;
++        a.numericCountdown.reset();
++        if(!a.gameOrigin.enabled())return;
+         AccessibilityNodeInfo root=a.getRootInActiveWindow();
+         if(root==null) return;
+         try {
+@@ -480,6 +483,36 @@
+         AutoPlaceService a=active;
+         return a!=null && !a.running && a.inGame() && ScreenCaptureService.uiActionsAllowed() && a.performGlobalAction(GLOBAL_ACTION_BACK);
+     }
++    // No force-stop / restart. Only the default launcher may be encountered
++    // between the preverified game and a single explicit return to that game.
++    static boolean refreshGameFocus(java.util.function.BooleanSupplier stillActive,java.util.function.Consumer<Boolean> finished){
++        AutoPlaceService a=active;
++        if(a==null||a.running||!a.inGame()||ScreenCaptureService.freshAdEvidence()==null||
++            !stillActive.getAsBoolean()||a.storeSession.active(now()))return false;
++        android.content.Intent home=new android.content.Intent(android.content.Intent.ACTION_MAIN).addCategory(android.content.Intent.CATEGORY_HOME);
++        android.content.pm.ResolveInfo resolved=a.getPackageManager().resolveActivity(home,android.content.pm.PackageManager.MATCH_DEFAULT_ONLY);
++        android.content.Intent launch=a.getPackageManager().getLaunchIntentForPackage(StoreExitRules.GAME);
++        if(resolved==null||resolved.activityInfo==null||launch==null||
++            "android".equals(resolved.activityInfo.packageName))return false;
++        String launcher=resolved.activityInfo.packageName;
++        int generation=a.generation;
++        if(!a.performGlobalAction(GLOBAL_ACTION_HOME))return false;
++        a.h.postDelayed(()->{
++            if(active!=a||generation!=a.generation||!stillActive.getAsBoolean()){finished.accept(false);return;}
++            AccessibilityNodeInfo root=a.getRootInActiveWindow();
++            String pkg=packageOf(root);
++            if(root!=null)root.recycle();
++            if(StoreExitRules.GAME.equals(pkg)){finished.accept(true);return;}
++            if(!launcher.equals(pkg)){finished.accept(false);return;}
++            try{
++                launch.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK|android.content.Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
++                a.startActivity(launch);
++            }catch(RuntimeException e){finished.accept(false);return;}
++            a.h.postDelayed(()->finished.accept(active==a&&generation==a.generation&&
++                stillActive.getAsBoolean()&&a.inGame()),1200);
++        },650);
++        return true;
++    }
+     // The tree is read only in Meowdoku, and only for a failed board scan.
+     static AdExitRules.Detection adDetection(AdExitDetector.Scan scan) {
+         AutoPlaceService service=active;
+@@ -513,6 +546,9 @@
+             PlayablePuzzleExitRules.evidence(scan.captions,scan.width,scan.height)||
+             CompactAdRules.endCardEvidence(scan.captions,scan.width,scan.height,scan.cross,scan.compactEndCard);
+         boolean crown=RapidNextRules.crownEvidence(scan.captions,scan.width,scan.height,scan.rapidWrapper,scan.crownHud);
++        if(recognizedAd&&service.numericCountdown.filter(scan.captions,scan.width,scan.height,
++                ScreenCaptureService.freshAdEvidence(),crown))
++            DiagnosticReport.event("Static or non-decreasing corner number ignored as countdown");
+         if(recognizedAd&&AdExitRules.hasHeaderCountdown(scan.captions,scan.width,scan.height,crown)) {
+             DiagnosticReport.recognition("Game ad",scan,null,
+                 "Verified ad countdown (including numeric corner control); all exit actions withheld");
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -40,10 +40,19 @@
+     private String helpReason;
+     private BoardAnalyzer.Result helpBoard;
+     private volatile boolean destroyed;
++    private static volatile CatOverlayService current;
++    private volatile boolean userPaused;
++    private boolean pausedContinuous,pausedPersistent;
++    private boolean menuHeldRun;
++    static boolean runActive(){CatOverlayService c=current;return c!=null&&(c.watchdogActive()||c.helpWaiting||c.userPaused);}
++    static void manualReport(Context context){
++        CatOverlayService c=current;
++        DiagnosticReport.saveManual(context,c==null?"Helper not running":c.lastStatus,c==null?0:c.levelsCompleted);
++    }
+     private final java.util.concurrent.ScheduledExecutorService watchdogClock=
+         java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> new Thread(r,"MeowStallClock"));
+     private boolean watchdogActive() {
+-        return !destroyed && !helpWaiting &&
++        return !destroyed && !helpWaiting && !userPaused &&
+             (continuousRunning || singleAdRecovery || verifyingPlacement || (scanInProgress && !discardScan));
+     }
+     // Deadline runs separately from recognition, frame requests, and the UI.
+@@ -86,6 +95,10 @@
+         @Override
+         public void onReceive(Context context, Intent intent) {
+             String action = intent.getAction();
++            if(userPaused && !"com.meowdoku.helper.HIDE_SOLUTION".equals(action)){
++                if("com.meowdoku.helper.CAPTURE_STATUS".equals(action)){discardScan=false;scanInProgress=false;}
++                return;
++            }
+             if(helpWaiting) {
+                 if("com.meowdoku.helper.CAPTURE_STATUS".equals(action)) {
+                     discardScan=false; scanInProgress=false;
+@@ -265,6 +278,7 @@
+     @Override
+     public void onCreate() {
+         super.onCreate();
++        current=this;
+ 
+         manager = (WindowManager)getSystemService(WINDOW_SERVICE);
+         handler = new Handler(Looper.getMainLooper());
+@@ -313,11 +327,7 @@
+             boolean held, dragged;
+             final Runnable hold = () -> {
+                 held = true;
+-                cancelHelp();
+-                if(verifyingPlacement) stopVerification("Automatic placement stopped");
+-                else if(singleAdRecovery) stopSingleAd("Automatic placement stopped");
+-                else stopContinuous("Continuous mode stopped");
+-                showExitMenu();
++                showControlMenu();
+             };
+             float touchX, touchY;
+ 
+@@ -357,19 +367,34 @@
+                         float dy = Math.abs(event.getRawY() - touchY);
+ 
+                         if (dx < 25 && dy < 25) {
+-                            if(helpWaiting) { helpManual=false; helpBoard=null; pollHelp(helpToken); return true; }
+-                            if (verifyingPlacement) { stopVerification("Automatic placement stopped"); return true; }
+-                            if (singleAdRecovery) { stopSingleAd("Automatic placement stopped"); return true; }
+-                            if (continuousRunning) { stopContinuous("Continuous mode stopped"); return true; }
+-        if (discardScan || ScreenCaptureService.verificationInFlight()) return true;
+-        if (AutoPlaceService.busy()) { AutoPlaceService.cancel(); return true; }
++                            showControlMenu();
++                        }
++                        return true;
++                }
++                return true;
++            }
++        });
++
++        manager.addView(cat, catParams);
++        watchdogClock.scheduleAtFixedRate(this::watchdogTick,0,250,java.util.concurrent.TimeUnit.MILLISECONDS);
++    }
++
++    private void startFromControl() {
++        if(userPaused){resumePaused();return;}
++        if(helpWaiting){helpManual=false;helpBoard=null;pollHelp(helpToken);return;}
++        if(watchdogActive())return;
++        if(AutoPlaceService.available()&&!AutoPlaceService.gameVisible()&&!AutoPlaceService.playStoreForeground()){
++            showBubble("Open Meowdoku before starting.");return;
++        }
++        if (discardScan || ScreenCaptureService.verificationInFlight()) return;
++        if (AutoPlaceService.busy()) { AutoPlaceService.cancel(); return; }
+                             if (solutionView != null &&
+                                 solutionView.isAttachedToWindow()) {
+                                 hideSolution();
+                                 showBubble("Solution hidden. Tap again for the next puzzle.");
+                             } else if (!scanInProgress) {
+                                 if(AutoPlaceService.playStoreForeground()) {
+-                                    closeCurrentPlayPanel(); return true;
++                                    closeCurrentPlayPanel(); return;
+                                 }
+                                 scanInProgress = true;
+                                 DiagnosticReport.monitor(true);
+@@ -392,36 +417,135 @@
+                                     CapturePermissionActivity.class);
+                                 capture.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                 capture.putExtra("adEscape",autoArmed);
+-                                if (!(continuousRunning ? ScreenCaptureService.requestNextBoard() : ScreenCaptureService.requestScan(autoArmed))) startActivity(capture);
++                                if (!(continuousRunning ? ScreenCaptureService.requestNextBoard() : ScreenCaptureService.requestScan(autoArmed))) {
++                                    if(ScreenCaptureService.captureState()==0)startActivity(capture);
++                                    else {scanInProgress=false;haltUserRun("Capture busy — tap Start again");}
++                                }
+                             }
+-                        }
+-                        return true;
+-                }
+-                return true;
+-            }
++    }
++
++    private void haltUserRun(String reason) {
++        boolean initial=scanInProgress&&!verifyingPlacement&&!ScreenCaptureService.verificationInFlight();
++        cancelHelp();
++        if(continuousRunning)stopContinuous(reason);
++        else if(verifyingPlacement)stopVerification(reason);
++        else if(singleAdRecovery)stopSingleAd(reason);
++        // An outstanding initial scan may still broadcast its result.
++        if(initial)discardScan=true;
++        autoArmed=false;scanInProgress=false;
++        continuousRunning=false;singleAdRecovery=false;continuousToken++;singleAdToken++;
++        resetAdState();AutoPlaceService.cancel();
++        hideSolution();DiagnosticReport.monitor(false);DiagnosticReport.streakEnd();
++        setCatState(R.drawable.cat_ready);showBubble(reason);
++    }
++    private void pauseRun(){
++        pausedContinuous=continuousRunning || (helpWaiting&&helpContinuous);
++        pausedPersistent=persistentRunning;
++        userPaused=true;haltUserRun("Paused — open controls to resume");
++        DiagnosticReport.event("User paused automation; fresh verification required to resume");
++    }
++    private void resumePaused(){
++        if(!AutoPlaceService.gameVisible()){
++            showBubble("Return to Meowdoku first, then resume.");return;
++        }
++        if(discardScan||AutoPlaceService.busy()||ScreenCaptureService.verificationInFlight()){
++            showBubble("Finishing cancelled scan. Try resume again.");return;
++        }
++        if(ScreenCaptureService.captureState()!=2){
++            userPaused=false;startFromControl();return;
++        }
++        boolean resumeContinuous=pausedContinuous&&autoPlace&&AutoPlaceService.available()&&
++            getSharedPreferences("detective",0).getBoolean("advance",false);
++        userPaused=false;resetAdState();ScreenCaptureService.resetScreenRecognition();
++        continuousRunning=resumeContinuous; persistentRunning=resumeContinuous&&pausedPersistent&&getSharedPreferences("detective",0).getBoolean("persistent",false);
++        autoArmed=autoPlace&&AutoPlaceService.available();
++        scanInProgress=true;
++        if(continuousRunning){continuousToken++;phase=0;navigationTaps=0;unfamiliarCycles=0;
++            DiagnosticReport.streakStart();AutoPlaceService.beginContinuousAdRecovery();}
++        stallWatchdog.restart(levelsCompleted,android.os.SystemClock.elapsedRealtime());
++        DiagnosticReport.monitor(true);setCatState(R.drawable.cat_scanning);
++        boolean ok=continuousRunning?ScreenCaptureService.requestNextBoard():ScreenCaptureService.requestScan(autoArmed);
++        if(!ok){userPaused=true;haltUserRun("Capture busy — try Resume again");}
++        else showBubble("Resuming from a fresh game frame");
++    }
++
++    private int dp(float n){return (int)(n*getResources().getDisplayMetrics().density+.5f);}
++    private void showControlMenu(){
++        if(exitMenu!=null&&exitMenu.isShowing())return;
++        // Stop dispatching while the controls themselves cover the game.
++        // An active run is paused only when the user selects Pause.
++        // The menu is opened after pending work is invalidated, then
++        // seamlessly restored on dismissal unless another action was chosen.
++        boolean wasRunning=watchdogActive()||helpWaiting;
++        if(wasRunning){pauseRun();menuHeldRun=true;}
++        else menuHeldRun=false;
++        boolean running=menuHeldRun;
++        android.widget.LinearLayout panel=new android.widget.LinearLayout(this);
++        panel.setOrientation(android.widget.LinearLayout.VERTICAL);panel.setPadding(dp(10),dp(10),dp(10),dp(10));
++        android.graphics.drawable.GradientDrawable shape=new android.graphics.drawable.GradientDrawable();
++        shape.setColor(0xfffaf4e9);shape.setCornerRadius(dp(20));panel.setBackground(shape);
++        android.widget.LinearLayout row1=new android.widget.LinearLayout(this), row2=new android.widget.LinearLayout(this);
++        panel.addView(row1);panel.addView(row2);
++        addControl(row1,"Settings",0,0xff554538,()->{menuHeldRun=false;exitMenu.dismiss();showSettingsMenu();});
++        addControl(row1,running?"Pause":userPaused?"Resume":"Start",running?1:4,0xff945e13,()->{
++            menuHeldRun=false;exitMenu.dismiss();if(running){showBubble("Paused — open controls to resume");}else startFromControl();
+         });
+-
+-        manager.addView(cat, catParams);
+-        watchdogClock.scheduleAtFixedRate(this::watchdogTick,0,250,java.util.concurrent.TimeUnit.MILLISECONDS);
+-    }
+-
++        addControl(row2,"Stop",2,0xffa13c36,()->{menuHeldRun=false;exitMenu.dismiss();userPaused=false;haltUserRun("Stopped");});
++        addControl(row2,"Exit",3,0xff554538,()->{menuHeldRun=false;exitMenu.dismiss();stopSelf();});
++        exitMenu=new android.widget.PopupWindow(panel,dp(224),dp(214),true);
++        exitMenu.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
++        exitMenu.setOutsideTouchable(true);
++        exitMenu.setElevation(dp(12));
++        exitMenu.setOnDismissListener(()->{if(menuHeldRun){menuHeldRun=false;handler.postDelayed(()->{if(!destroyed&&userPaused)resumePaused();},300);}});
++        showMenuPopup();
++        panel.setAlpha(0f);panel.setScaleX(.92f);panel.setScaleY(.92f);
++        panel.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(150).start();
++    }
++    private void addControl(android.widget.LinearLayout row,String label,int icon,int color,Runnable action){
++        android.widget.LinearLayout item=new android.widget.LinearLayout(this);item.setOrientation(android.widget.LinearLayout.VERTICAL);
++        item.setGravity(Gravity.CENTER);item.setContentDescription(label);item.setClickable(true);item.setFocusable(true);
++        android.graphics.drawable.GradientDrawable bg=new android.graphics.drawable.GradientDrawable();
++        bg.setColor(0xfffffcf6);bg.setCornerRadius(dp(14));bg.setStroke(dp(1),0xffe3d7c6);
++        item.setBackground(new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x335f4935),bg,null));
++        android.widget.LinearLayout.LayoutParams cell=new android.widget.LinearLayout.LayoutParams(dp(96),dp(91));
++        cell.setMargins(dp(3),dp(3),dp(3),dp(3));row.addView(item,cell);
++        item.addView(new ControlIcon(this,icon,color),new android.widget.LinearLayout.LayoutParams(dp(42),dp(42)));
++        TextView text=new TextView(this);text.setText(label);text.setTextColor(color);text.setTextSize(12);text.setGravity(Gravity.CENTER);
++        item.addView(text);item.setOnClickListener(v->action.run());
++    }
++    private static final class ControlIcon extends View {
++        final int icon,color; final Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);
++        ControlIcon(Context c,int i,int color){super(c);icon=i;this.color=color;setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);}
++        @Override protected void onDraw(Canvas canvas){
++            super.onDraw(canvas);canvas.save();float scale=Math.min(getWidth(),getHeight())/48f;canvas.translate(getWidth()/2f,getHeight()/2f);canvas.scale(scale,scale);
++            p.setColor(color);p.setStrokeWidth(4);p.setStrokeCap(Paint.Cap.ROUND);p.setStyle(Paint.Style.FILL);
++            if(icon==0){for(int i=0;i<8;i++){canvas.save();canvas.rotate(i*45);canvas.drawRoundRect(-4,-20,4,-12,2,2,p);canvas.restore();}
++                canvas.drawCircle(0,0,14,p);p.setColor(0xfffffcf6);canvas.drawCircle(0,0,6,p);}
++            else if(icon==1){canvas.drawRoundRect(-13,-17,-4,17,3,3,p);canvas.drawRoundRect(4,-17,13,17,3,3,p);}
++            else if(icon==2)canvas.drawRoundRect(-15,-15,15,15,4,4,p);
++            else if(icon==3){p.setStyle(Paint.Style.STROKE);canvas.drawArc(-16,-16,16,16,-50,280,false,p);canvas.drawLine(0,-21,0,-4,p);}
++            else {android.graphics.Path path=new android.graphics.Path();path.moveTo(-11,-17);path.lineTo(16,0);path.lineTo(-11,17);path.close();canvas.drawPath(path,p);}
++            canvas.restore();
++        }
++    }
+     private boolean autoPlace = true;
+     private boolean autoArmed;
+     private final AdExitRules.Gate adGate=new AdExitRules.Gate();
+     private final AdExitRules.Gate homeGate=new AdExitRules.Gate();
+     private long adWaitStarted;
+     private final AdBackRecovery adBack=new AdBackRecovery();
+-    private final StalledAdReveal.Gate stalledReveal=new StalledAdReveal.Gate();
++    private final StalledAdReveal.Gate stalledReveal=new StalledAdReveal.Gate(12000);
+     private final PlayoutRevealRules.Gate playoutGate=new PlayoutRevealRules.Gate();
+     private int playoutWindow=-1;
+     private int adProbeCount;
+     private boolean tastyPlayable;
++    private final AdFocusRecovery focusRecovery=new AdFocusRecovery();
+ 
+     private void resetAdState() {
+         adGate.reset(); homeGate.reset();
+         AutoPlaceService.cancelStoreRecovery();
+         adBack.reset(); stalledReveal.reset(); playoutGate.reset(); playoutWindow=-1; adProbeCount=0; tastyPlayable=false;
+-        adWaitStarted=0;
++        adWaitStarted=0;focusRecovery.reset();
+     }
+     private volatile boolean singleAdRecovery;
+     private int singleAdToken;
+@@ -571,9 +695,29 @@
+             })) scheduleAdProbe(active,recheck,stop,400,true);
+         },100);
+     }
++    private boolean tryFocusRecovery(AdExitRules.Detection detection,boolean exhausted,
++            java.util.function.BooleanSupplier active,Runnable recheck,Runnable stop){
++        if(!persistentRunning||!continuousRunning||userPaused||!active.getAsBoolean()||
++            !focusRecovery.shouldTry(android.os.SystemClock.elapsedRealtime(),detection.visible,
++                detection.countdown||detection.pillWaiting,exhausted,ScreenCaptureService.freshAdEvidence()))return false;
++        focusRecovery.attempted();
++        adGate.forgetPending();homeGate.forgetPending();stalledReveal.interrupt();adBack.interrupt();
++        DiagnosticReport.event("Stalled verified ad: one guarded game minimize / restore");
++        DiagnosticReport.adAttempt("Game focus refresh");
++        boolean sent=AutoPlaceService.refreshGameFocus(active,ok->{
++            DiagnosticReport.adResult("Game focus refresh",ok);
++            if(!active.getAsBoolean())return;
++            if(ok){forgetFrameEvidence();ScreenCaptureService.resetScreenRecognition();
++                scheduleAdProbe(active,recheck,stop,250,true);}
++            else {DiagnosticReport.streakEnd();recheck.run();}
++        });
++        if(!sent){DiagnosticReport.adResult("Game focus refresh",false);return false;}
++        return true;
++    }
+     private void handleAd(AdExitRules.Detection detection,java.util.function.BooleanSupplier active,
+             Runnable recheck,Runnable stop) {
+         if(!active.getAsBoolean()) return;
++        if(detection.visible)focusRecovery.shouldTry(android.os.SystemClock.elapsedRealtime(),true,true,false,ScreenCaptureService.freshAdEvidence());
+         if(detection.pillWaiting && ScreenCaptureService.freshAdEvidence()!=null)adGate.pillNotReady();
+         AdExitRules.Target ad=detection.target;
+         if(PlayoutRevealRules.next(ad)||PlayoutRevealRules.reveal(detection.stalledReveal)){
+@@ -596,6 +740,7 @@
+             showBubble("Home screen detected. Confirming "+HomeScreenRules.displayName(ad)+"...");
+         } else homeGate.forgetPending();
+         if(adGate.usedSpecial(ad)) ad=null;
++        if(!home&&ad==null&&tryFocusRecovery(detection,false,active,recheck,stop))return;
+         if(ad==null) {
+             // A confirmed ad is different from a failed puzzle scan.
+             // Only a fresh full frame can authorize the guarded Back fallback.
+@@ -618,7 +763,7 @@
+             AdExitRules.Target reveal=detection.visible && !detection.countdown?detection.stalledReveal:null;
+             if(stalledReveal.observe(now,reveal)) {
+                 // The frame has excluded a puzzle and a real exit, and the
+-                // same guarded candidate was present for at least 60 seconds.
++                // same guarded candidate was present for at least 12 seconds.
+                 // Check exact game window and overlay bounds again at dispatch.
+                 if(reveal!=null && safeRevealPoint(reveal) && AutoPlaceService.gameVisible()) {
+                     if(bubble!=null)bubble.setVisibility(View.INVISIBLE);
+@@ -664,6 +809,7 @@
+             scheduleAdProbe(active,recheck,stop,2000,true);return;
+         }
+         if(decision==AdExitRules.Gate.BLOCKED) {
++            if(!home&&tryFocusRecovery(detection,true,active,recheck,stop))return;
+             if(RapidNextRules.crownReveal(ad)) {watchFastBadge(active,recheck,stop,6);return;}
+             if(persistentRunning) scheduleAdProbe(active,recheck,stop,3500,true);
+             else stop.run();
+@@ -1468,6 +1614,7 @@
+             stopContinuous("Move detective away from button"); return;
+         }
+         phase=3;
++        if(screen==CompletionDetector.LEADERBOARD)DiagnosticReport.leaderboardTap();
+         if(!AutoPlaceService.tapOnce(x,y,ok->{
+             if(!continuousRunning || token!=continuousToken) return;
+             if(!ok) {
+@@ -1542,7 +1689,7 @@
+                 navigateInterstitial(token,screen);
+                 return;
+             }
+-            if(screen==CompletionDetector.LEVEL || (phase==1 && screen==CompletionDetector.LEADERBOARD)) {
++            if(screen==CompletionDetector.LEVEL || screen==CompletionDetector.LEADERBOARD) {
+                 if(++navigationTaps>8){askForHelp("Completion navigation did not advance",false);return;}
+                 boolean next=screen==CompletionDetector.LEVEL;
+                 android.util.DisplayMetrics dm=new android.util.DisplayMetrics();
+@@ -1552,6 +1699,7 @@
+                 if(x>=location[0] && x<location[0]+cat.getWidth() && y>=location[1] && y<location[1]+cat.getHeight()) {
+                     stopContinuous("Move detective away from button"); return;
+                 }
++                if(!next)DiagnosticReport.leaderboardTap();
+                 if(!AutoPlaceService.tapOnce(x,y,ok->{
+                     if(!continuousRunning || token!=continuousToken) return;
+                     if(!ok) { stopContinuous("Navigation tap cancelled"); return; }
+@@ -1560,7 +1708,8 @@
+                         handler.postDelayed(()->scanNext(token),ScreenRecognitionRules.NAVIGATION_SETTLE_MS);
+                     } else {
+                         phase=2; transitionTries=0;
+-                        handler.postDelayed(()->checkCompletion(token),ScreenRecognitionRules.NAVIGATION_SETTLE_MS);
++                        // Observe fresh feedback promptly; retry only if the same leaderboard persists.
++                        handler.postDelayed(()->checkCompletion(token),300);
+                     }
+                 })) stopContinuous("Navigation unavailable");
+             } else handler.postDelayed(()->checkCompletion(token),ScreenRecognitionRules.POLL_MS);
+@@ -1604,16 +1753,11 @@
+         }
+     }
+     private android.widget.PopupWindow exitMenu;
+-    private void showExitMenu() {
++    private void showSettingsMenu() {
+         if (exitMenu != null && exitMenu.isShowing()) return;
+         android.widget.LinearLayout menu = new android.widget.LinearLayout(this);
+         menu.setOrientation(android.widget.LinearLayout.VERTICAL);
+         menu.setPadding(16, 8, 16, 8);
+-        TextView streakText=new TextView(this);
+-        streakText.setText(StreakStatistics.get(this).summary());
+-        streakText.setTextSize(13);
+-        streakText.setPadding(4,8,4,8);
+-        menu.addView(streakText);
+         android.widget.Switch auto = new android.widget.Switch(this);
+         auto.setText("Automatic cat placement");
+         auto.setChecked(autoPlace);
+@@ -1697,67 +1841,10 @@
+                 handler.postDelayed(this::closeCurrentPlayPanel,350);
+             });
+         }
+-        android.widget.Button generateReport = new android.widget.Button(this);
+-        generateReport.setText("Generate report now");
+-        menu.addView(generateReport);
+-        generateReport.setOnClickListener(v->{
+-            exitMenu.dismiss();
+-            String status=lastStatus;
+-            showBubble("Generating diagnostic...");
+-            // Let the popup disappear before attempting a fresh permitted frame.
+-            handler.postDelayed(()->ScreenCaptureService.saveIncident(this,status,levelsCompleted,"Manual diagnostic requested"),300);
+-        });
+-        android.widget.Button resetStats=new android.widget.Button(this);
+-        resetStats.setText("Reset performance statistics");
+-        menu.addView(resetStats);
+-        final boolean[] confirmReset={false};
+-        resetStats.setOnClickListener(v->{
+-            if(watchdogActive() || firstCatStarted>=0) {
+-                exitMenu.dismiss();showBubble("Stop solving before resetting statistics.");return;
+-            }
+-            if(!confirmReset[0]) {
+-                confirmReset[0]=true;resetStats.setText("Confirm reset all performance statistics");return;
+-            }
+-            statistics.reset();exitMenu.dismiss();showBubble("Performance statistics reset. Saved reports kept.");
+-        });
+-        android.widget.Button diagnostics = new android.widget.Button(this);
+-        int reportCount=DiagnosticReport.reports(this).length;
+-        diagnostics.setText("Share all diagnostics ("+reportCount+" saved)");
+-        menu.addView(diagnostics);
+-        diagnostics.setOnClickListener(v->{
+-            exitMenu.dismiss();
+-            try {
+-                if(!DiagnosticReport.share(this)) showBubble("No saved diagnostic yet.");
+-            } catch(RuntimeException e) { showBubble("Unable to open diagnostic sharing."); }
+-        });
+-        final int shownReport=DiagnosticReport.totalNotices();
+-        if(DiagnosticReport.unreadNotices()>0) {
+-            android.widget.Button acknowledge=new android.widget.Button(this);
+-            acknowledge.setText("Dismiss report alert (keep report)");
+-            menu.addView(acknowledge);
+-            acknowledge.setOnClickListener(v->{
+-                exitMenu.dismiss();
+-                DiagnosticReport.acknowledge(shownReport);
+-                refreshReportNotice();
+-                showBubble("Report alert dismissed. Saved diagnostic kept.");
+-            });
+-        }
+-        android.widget.Button manageReports=new android.widget.Button(this);
+-        manageReports.setText("Manage / clear reports ("+reportCount+")");
+-        menu.addView(manageReports,0);
+-        manageReports.setOnClickListener(v->{
+-            exitMenu.dismiss();
+-            showReportManager();
+-        });
+-        android.widget.Button exit = new android.widget.Button(this);
+-        exit.setText("Exit Helper");
+-        android.widget.Button cancel = new android.widget.Button(this);
+-        cancel.setText("Cancel");
+-        menu.addView(exit);
+-        menu.addView(cancel);
++        android.widget.Button cancel=new android.widget.Button(this);
++        cancel.setText("Back to controls");menu.addView(cancel);
+         exitMenu=scrollingPopup(menu);
+-        exit.setOnClickListener(v -> { exitMenu.dismiss(); stopSelf(); });
+-        cancel.setOnClickListener(v -> exitMenu.dismiss());
++        cancel.setOnClickListener(v -> {exitMenu.dismiss();showControlMenu();});
+         showMenuPopup();
+     }
+     private android.widget.PopupWindow scrollingPopup(android.widget.LinearLayout content) {
+@@ -1779,66 +1866,6 @@
+         try { exitMenu.showAtLocation(cat,android.view.Gravity.CENTER,0,0); }
+         catch(RuntimeException e) {android.util.Log.e("MeowdokuHelper","Options menu failed",e);}
+     }
+-    private void showReportManager() {
+-        java.io.File[] files=DiagnosticReport.reports(this);
+-        android.widget.LinearLayout menu=new android.widget.LinearLayout(this);
+-        menu.setOrientation(android.widget.LinearLayout.VERTICAL);
+-        menu.setPadding(16,8,16,8);
+-        android.widget.TextView title=new android.widget.TextView(this);
+-        title.setText("Saved diagnostic reports ("+files.length+")");
+-        title.setTextSize(18);
+-        menu.addView(title);
+-        android.widget.Button done=new android.widget.Button(this);
+-        done.setText("Back to options");
+-        menu.addView(done);
+-        done.setOnClickListener(v->{exitMenu.dismiss();showExitMenu();});
+-        if(files.length>0) {
+-            android.widget.Button clear=new android.widget.Button(this);
+-            clear.setText("Clear all "+files.length+" saved reports");
+-            menu.addView(clear);
+-            final boolean[] confirmed={false};
+-            clear.setOnClickListener(v->{
+-                if(!confirmed[0]) {
+-                    confirmed[0]=true;
+-                    clear.setText("Confirm permanently clear "+files.length+" reports");
+-                    return;
+-                }
+-                int removed=0;
+-                // Clear only reports listed when the manager was opened.
+-                for(java.io.File f:files)if(DiagnosticReport.delete(this,f.getName()))removed++;
+-                exitMenu.dismiss();
+-                refreshReportNotice();
+-                showBubble(removed==files.length?"Saved reports cleared.":removed+" reports removed; some could not be deleted.");
+-                showReportManager();
+-            });
+-        }
+-        java.text.DateFormat date=java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM,java.text.DateFormat.MEDIUM);
+-        for(java.io.File f:files) {
+-            android.widget.TextView label=new android.widget.TextView(this);
+-            label.setText(date.format(new java.util.Date(f.lastModified()))+
+-                " • "+String.format(java.util.Locale.getDefault(),"%.1f MB",f.length()/1048576.0));
+-            menu.addView(label);
+-            android.widget.Button remove=new android.widget.Button(this);
+-            remove.setText("Delete report");
+-            menu.addView(remove);
+-            final boolean[] confirmed={false};
+-            remove.setOnClickListener(v->{
+-                if(!confirmed[0]) {
+-                    confirmed[0]=true;
+-                    remove.setText("Confirm delete");
+-                    return;
+-                }
+-                boolean removed=DiagnosticReport.delete(this,f.getName());
+-                exitMenu.dismiss();
+-                refreshReportNotice();
+-                showBubble(removed?"Report deleted.":"Report could not be deleted or is already gone.");
+-                showReportManager();
+-            });
+-        }
+-        exitMenu=scrollingPopup(menu);
+-        showMenuPopup();
+-    }
+-
+     private Runnable sadReset;
+     private int currentCatResource;
+     private void setCatState(int resource) {
+@@ -1892,7 +1919,7 @@
+             if(count>0)desc+=": "+count+" new reports";
+             if(seconds>=0)desc+="; diagnostic in "+seconds+" seconds";
+             else if(saving)desc+="; saving diagnostic";
+-            setContentDescription(desc+". Long-press for options");
++            setContentDescription(desc+". Tap for controls");
+             invalidate();
+         }
+         void setCountdown(int value,boolean pending) {
+@@ -2102,7 +2129,7 @@
+ 
+     @Override
+     public void onDestroy() {
+-        destroyed=true; watchdogClock.shutdownNow();
++        destroyed=true; if(current==this)current=null; menuHeldRun=false; watchdogClock.shutdownNow();
+         cancelHelp();
+         DiagnosticReport.endSession(this,levelsCompleted,lastStatus);
+         DiagnosticReport.streakEnd();
+--- a/app/src/main/java/com/meowdoku/helper/CompletionDetector.java
++++ b/app/src/main/java/com/meowdoku/helper/CompletionDetector.java
+@@ -94,10 +94,11 @@
+         if(ratio(b,.17,.764,.83,.808,ORANGE)>.60 &&
+            ratio(b,.31,.773,.69,.803,WHITE)>.08 &&
+            ratio(b,.25,.116,.77,.177,ORANGE)>.16) return LEVEL;
+-        if(ratio(b,.30,.898,.70,.922,YELLOW)>.12 &&
+-           ratio(b,.30,.898,.70,.922,DARK)>.42 &&
+-           ratio(b,.22,.155,.78,.193,WHITE)>.12 &&
+-           ratio(b,.22,.155,.78,.193,DARK)>.20) return LEADERBOARD;
++        if(LeaderboardRules.matches(b.getWidth(),b.getHeight(),b::getPixel) ||
++           (ratio(b,.30,.898,.70,.922,YELLOW)>.12 &&
++            ratio(b,.30,.898,.70,.922,DARK)>.42 &&
++            ratio(b,.22,.155,.78,.193,WHITE)>.12 &&
++            ratio(b,.22,.155,.78,.193,DARK)>.20)) return LEADERBOARD;
+         return NONE;
+     }
+ }
+--- a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
++++ b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+@@ -29,6 +29,12 @@
+     private static String previousRun="";
+     private static StreakStatistics streak;
+     private static String streakVersion="unknown";
++    private static LeaderboardRules.Timing leaderboard=new LeaderboardRules.Timing();
++    static synchronized void leaderboardFrame(int screen,boolean knownOther) {
++        if(sessionOpen&&monitoring)leaderboard.frame(screen==CompletionDetector.LEADERBOARD,knownOther,
++            SystemClock.elapsedRealtime());
++    }
++    static synchronized void leaderboardTap(){if(sessionOpen&&monitoring)leaderboard.tap();}
+     static synchronized void streakStart(){if(sessionOpen&&streak!=null)streak.start(SystemClock.elapsedRealtime());}
+     static synchronized void streakEnd(){if(streak!=null)streak.end(SystemClock.elapsedRealtime());}
+     static synchronized void streakHeartbeat(){if(streak!=null)streak.heartbeat(SystemClock.elapsedRealtime());}
+@@ -99,7 +105,7 @@
+             .append("Last status: ").append(status).append("\n")
+             .append(StreakStatistics.get(context).report(SystemClock.elapsedRealtime()))
+             .append(screenTimings.report(SystemClock.elapsedRealtime()))
+-            .append(performance.report(SystemClock.elapsedRealtime()))
++            .append(performance.report(SystemClock.elapsedRealtime())).append("\n").append(leaderboard.report()).append("\n")
+             .append("\nLast 10 completed puzzle timings:\n").append(timings.report())
+             .append("\nRecent decisions:\n");
+         for(String e:events)text.append(e).append('\n');
+@@ -141,6 +147,10 @@
+     static synchronized void captureState(String capture,String access) {
+         if(monitoring){cachedCapture=capture;cachedAccess=access;}
+     }
++    static synchronized void saveManual(Context context,String status,int completed) {
++        save(context,null,"Manual report: cached permitted game/ad frame only",status,completed,
++            cachedCapture,cachedAccess,"Manual diagnostic requested from main app");
++    }
+     static synchronized void saveWatchdog(Context context,String status,int completed,String reason) {
+         save(context,null,"Independent watchdog: cached game/ad frame only",
+             status,completed,cachedCapture,cachedAccess,reason);
+@@ -196,7 +206,7 @@
+         lastFrameSource="No permitted frame";
+         cachedCapture="Capture state not observed";cachedAccess="Accessibility state not observed";
+         lastAdAttemptAt=-1;lastAdAttemptLabel="";
+-        events.clear();timings.clear();screenTimings.clear();performance=new PerformanceDiagnostics();
++        events.clear();timings.clear();screenTimings.clear();performance=new PerformanceDiagnostics();leaderboard=new LeaderboardRules.Timing();
+     }
+     static synchronized void event(String s) {
+         if(!sessionOpen || s==null)return;
+@@ -306,7 +316,7 @@
+         body.append(VerificationStatistics.get(app).report()).append("\n");
+         body.append(StreakStatistics.get(app).report(now)).append("\n");
+         body.append(screenTimings.report(now)).append("\n");
+-        body.append(performance.report(now)).append("\n");
++        body.append(performance.report(now)).append("\n").append(leaderboard.report()).append("\n");
+         if(!previousRun.isEmpty())body.append("Previous saved overlay session (text only):\n").append(previousRun).append("\n");
+         body.append(boardPlan).append("\n").append(recognition).append("\nLast 10 completed puzzle timings:\n").append(timings.report()).append("\nRecent decisions:\n");
+         for(String e:events)body.append(e).append('\n');
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/LeaderboardRules.java
+@@ -0,0 +1,41 @@
++package com.meowdoku.helper;
++
++import java.util.function.IntBinaryOperator;
++
++/** Independent bottom prompt and three-podium signature, insensitive to
++ * animated banners covering the leaderboard title. */
++final class LeaderboardRules {
++    private static double region(int w,int h,IntBinaryOperator px,double l,double t,double r,double b,int mode){
++        int hit=0;
++        for(int j=0;j<18;j++)for(int i=0;i<36;i++){
++            int p=px.applyAsInt((int)((l+(r-l)*(i+.5)/36)*w),(int)((t+(b-t)*(j+.5)/18)*h));
++            int red=p>>16&255,green=p>>8&255,blue=p&255;
++            boolean good=mode==0?Math.max(red,Math.max(green,blue))<85:
++                mode==1?red>180&&green>155&&blue<160&&red>blue+60:
++                mode==2?blue>110&&blue>red+22&&blue>green+5:
++                mode==3?red>170&&green>135&&red>blue+50:
++                mode==4?red>150&&red>green+24&&red>blue+30:
++                red>205&&green>185&&blue>165;
++            if(good)hit++;
++        }
++        return hit/648.;
++    }
++    static boolean matches(int w,int h,IntBinaryOperator px){
++        if(w<240||h<=w)return false;
++        return region(w,h,px,.30,.898,.70,.922,1)>.12&&region(w,h,px,.30,.898,.70,.922,0)>.33&&
++            region(w,h,px,.055,.385,.305,.495,2)>.12&&
++            region(w,h,px,.355,.37,.65,.51,3)>.25&&
++            region(w,h,px,.70,.385,.94,.495,4)>.12&&
++            region(w,h,px,.055,.53,.945,.59,5)>.50&&region(w,h,px,.055,.615,.945,.67,5)>.50;
++    }
++    static final class Timing{
++        long seen=-1,total;int completed,attempts,retries,episodeTaps;
++        void frame(boolean leaderboard,boolean confirmedOther,long at){
++            if(leaderboard){if(seen<0){seen=at;episodeTaps=0;}return;}
++            if(confirmedOther&&seen>=0){if(episodeTaps>0){completed++;total+=Math.max(0,at-seen);}seen=-1;episodeTaps=0;}
++        }
++        void tap(){if(seen>=0){attempts++;if(++episodeTaps>1)retries++;}}
++        String report(){return "Leaderboard: confirmed dismissals="+completed+"; taps="+attempts+
++            "; retries="+retries+"; mean first-detection-to-clear ms="+(completed==0?"n/a":total/completed);}
++    }
++}
+--- a/app/src/main/java/com/meowdoku/helper/MainActivity.java
++++ b/app/src/main/java/com/meowdoku/helper/MainActivity.java
+@@ -10,7 +10,8 @@
+ import android.widget.TextView;
+ 
+ public class MainActivity extends Activity {
+-    private TextView captureStatus,streakStatus;
++    private TextView captureStatus,streakStatus,performanceStatus,reportStatus;
++    private Button shareReports,manageReports,resetPerformance,acknowledgeReports;
+     private final android.os.Handler captureUi = new android.os.Handler(android.os.Looper.getMainLooper());
+     private final Runnable refreshCapture = new Runnable() {
+         public void run() {
+@@ -18,6 +19,13 @@
+             captureStatus.setText(state == 2 ? "Screen capture active and ready" : state == 1 ? "Testing screen capture..." : "Screen capture not active");
+             captureStatus.setTextColor(state == 2 ? 0xFF237A36 : 0xFF666666);
+             if(streakStatus!=null)streakStatus.setText(StreakStatistics.get(MainActivity.this).summary());
++            if(performanceStatus!=null)performanceStatus.setText(VerificationStatistics.get(MainActivity.this).summary());
++            if(reportStatus!=null){
++                int count=DiagnosticReport.reports(MainActivity.this).length, pending=DiagnosticReport.pendingNotices(),unread=DiagnosticReport.unreadNotices();
++                reportStatus.setText(count+" saved • "+unread+" new"+(pending>0?" • Saving…":""));
++                shareReports.setEnabled(count>0);manageReports.setEnabled(count>0);
++                acknowledgeReports.setEnabled(unread>0);resetPerformance.setEnabled(!CatOverlayService.runActive());
++            }
+             captureUi.postDelayed(this, 500);
+         }
+     };
+@@ -54,12 +62,6 @@
+         }
+         version.setPadding(0, 0, 0, 18);
+         layout.addView(version);
+-        streakStatus=new TextView(this);
+-        streakStatus.setTextSize(14);
+-        streakStatus.setText(StreakStatistics.get(this).summary());
+-        streakStatus.setPadding(0,0,0,12);
+-        layout.addView(streakStatus);
+-
+         Button openGame = new Button(this);
+         openGame.setText("Open Meowdoku");
+         layout.addView(openGame);
+@@ -77,7 +79,7 @@
+ 
+         TextView info = new TextView(this);
+         info.setTextSize(17);
+-        info.setText("Enable the floating cat, open Meowdoku, and tap the cat to scan.");
++        info.setText("Enable the floating cat, open Meowdoku, and tap the cat and choose Start.");
+         layout.addView(info);
+ 
+         Button start = new Button(this);
+@@ -92,7 +94,7 @@
+                 startActivity(permission);
+             } else {
+                 startService(new Intent(this, CatOverlayService.class));
+-                info.setText("Cat is ready. Open Meowdoku and tap it to scan.");
++                info.setText("Cat is ready. Open Meowdoku and tap it and choose Start.");
+             }
+         });
+ 
+@@ -123,8 +125,55 @@
+         stop.setOnClickListener(v ->
+             stopService(new Intent(this, CatOverlayService.class)));
+ 
++        TextView section=new TextView(this);section.setText("Diagnostics & statistics");
++        section.setTextSize(22);section.setPadding(0,32,0,12);layout.addView(section);
++        streakStatus=new TextView(this);streakStatus.setTextSize(16);
++        streakStatus.setText(StreakStatistics.get(this).summary());layout.addView(streakStatus);
++        performanceStatus=new TextView(this);performanceStatus.setTextSize(15);
++        performanceStatus.setPadding(0,12,0,12);performanceStatus.setText(VerificationStatistics.get(this).summary());layout.addView(performanceStatus);
++        reportStatus=new TextView(this);reportStatus.setTextSize(14);layout.addView(reportStatus);
++        Button generate=button(layout,"Generate diagnostic report");
++        generate.setOnClickListener(v->{CatOverlayService.manualReport(this);toast("Saving diagnostic using the latest permitted game frame.");});
++        shareReports=button(layout,"Share all saved reports");shareReports.setOnClickListener(v->{if(!DiagnosticReport.share(this))toast("No saved diagnostic yet.");});
++        manageReports=button(layout,"Manage / delete reports");manageReports.setOnClickListener(v->showReports());
++        acknowledgeReports=button(layout,"Dismiss report alert (keep reports)");
++        acknowledgeReports.setOnClickListener(v->{DiagnosticReport.acknowledge(DiagnosticReport.totalNotices());toast("Report alert dismissed.");});
++        resetPerformance=button(layout,"Reset performance statistics");
++        resetPerformance.setOnClickListener(v->{
++            if(CatOverlayService.runActive()){toast("Stop or exit the current run before resetting statistics.");return;}
++            new android.app.AlertDialog.Builder(this).setTitle("Reset performance statistics?")
++                .setMessage("Puzzle and placement statistics will be reset. Saved reports and the all-time streak record are kept.")
++                .setNegativeButton("Cancel",null).setPositiveButton("Reset",(d,w)->{
++                    if(!CatOverlayService.runActive()){VerificationStatistics.get(this).reset();toast("Performance statistics reset.");}
++                    else toast("Stop the current run first.");
++                }).show();
++        });
+         android.widget.ScrollView scroll=new android.widget.ScrollView(this);
+         scroll.addView(layout);
+         setContentView(scroll);
+     }
++
++    private Button button(LinearLayout layout,String label){
++        Button b=new Button(this);b.setText(label);layout.addView(b);return b;
++    }
++    private void toast(String text){android.widget.Toast.makeText(this,text,android.widget.Toast.LENGTH_SHORT).show();}
++    private void showReports(){
++        java.io.File[] files=DiagnosticReport.reports(this);
++        if(files.length==0){toast("No saved reports.");return;}
++        java.text.DateFormat date=java.text.DateFormat.getDateTimeInstance();
++        String[] rows=new String[files.length+1];rows[0]="Delete all "+files.length+" reports";
++        for(int i=0;i<files.length;i++)rows[i+1]=date.format(new java.util.Date(files[i].lastModified()))+
++            " • "+String.format(java.util.Locale.getDefault(),"%.1f MB",files[i].length()/1048576.0);
++        new android.app.AlertDialog.Builder(this).setTitle("Saved diagnostic reports")
++            .setItems(rows,(dialog,index)->new android.app.AlertDialog.Builder(this)
++                .setTitle(index==0?"Delete all listed reports?":"Delete selected report?")
++                .setMessage("This permanently removes the saved diagnostic ZIP file(s).")
++                .setNegativeButton("Cancel",null).setPositiveButton("Delete",(d,w)->{
++                    int removed=0;
++                    if(index==0){for(java.io.File f:files)if(DiagnosticReport.delete(this,f.getName()))removed++;}
++                    else if(DiagnosticReport.delete(this,files[index-1].getName()))removed++;
++                    toast(removed+" report(s) deleted.");if(DiagnosticReport.reports(this).length>0)showReports();
++                }).show())
++            .setNegativeButton("Done",null).show();
++    }
+ }
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/NumericCountdownRules.java
+@@ -0,0 +1,58 @@
++package com.meowdoku.helper;
++
++import java.util.ArrayList;
++import java.util.Iterator;
++import java.util.List;
++
++/** Only a decreasing, compact corner number is sustained countdown evidence.
++ * Unknown numbers receive a short observation grace; explicit labeled timers
++ * and dedicated graphical readiness controls remain independently protected. */
++final class NumericCountdownRules {
++    static final long GRACE_MS=4200, GAP_MS=8500;
++    static int value(AdExitRules.Caption c,int w,int h){
++        float x=(c.left+c.right)*.5f,y=(c.top+c.bottom)*.5f;
++        if(w<=0||h<=w||c.left<0||c.top<0||c.right>w||c.bottom>h||c.right<=c.left||c.bottom<=c.top||
++            c.right-c.left>w*.11||c.bottom-c.top>h*.055||y<h*.025||y>h*.16||(x>w*.15&&x<w*.85))return -1;
++        String n=AdExitRules.normalize(c.text).replace(" ","");
++        if(!n.matches("0*[1-9][0-9]?s?"))return -1;
++        try{return Integer.parseInt(n.replace("s",""));}catch(NumberFormatException e){return -1;}
++    }
++    private static final class Track {
++        float x,y; int value;
++        long first,last,stamp,changed;
++        boolean decreasing;
++        Track(float x,float y,int v,long at,long stamp){this.x=x;this.y=y;value=v;first=last=changed=at;this.stamp=stamp;}
++        boolean protecting(long at){return at-(decreasing?changed:first)<GRACE_MS;}
++    }
++    static final class Gate {
++        private final ArrayList<Track> tracks=new ArrayList<>();
++        private AdExitRules.Scope scope;
++        void reset(){tracks.clear();scope=null;}
++        // Remove only stale *bare-number* candidates from the downstream
++        // static checks, leaving labeled countdowns and all other evidence.
++        boolean filter(List<AdExitRules.Caption> captions,int w,int h,AdExitRules.Evidence frame,boolean crown){
++            if(frame==null||frame.scope==null)return false;
++            if(scope==null||!scope.same(frame.scope)){reset();scope=frame.scope;}
++            boolean removed=false;
++            Iterator<Track> old=tracks.iterator();
++            while(old.hasNext())if(frame.at-old.next().last>GAP_MS)old.remove();
++            for(Iterator<AdExitRules.Caption> it=captions.iterator();it.hasNext();){
++                AdExitRules.Caption c=it.next();int v=value(c,w,h);
++                if(v<0||(crown&&RapidNextRules.scoreCaption(c,w,h)))continue;
++                float x=(c.left+c.right)*.5f/w,y=(c.top+c.bottom)*.5f/h;
++                Track match=null;for(Track t:tracks)if(Math.abs(t.x-x)<=.035&&Math.abs(t.y-y)<=.018){match=t;break;}
++                if(match==null){tracks.add(new Track(x,y,v,frame.at,frame.timestamp));continue;}
++                if(frame.timestamp>match.stamp){
++                    long elapsed=Math.max(0,frame.at-match.last);
++                    // Skip OCR-missed seconds but reject implausibly large jumps.
++                    if(v<match.value&&match.value-v<=Math.max(2,elapsed/1000+2)){
++                        match.decreasing=true;match.changed=frame.at;
++                    }else if(v>match.value)match.decreasing=false;
++                    match.value=v;match.last=frame.at;match.stamp=frame.timestamp;
++                }
++                if(!match.protecting(frame.at)){it.remove();removed=true;}
++            }
++            return removed;
++        }
++    }
++}
+--- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
++++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+@@ -138,6 +138,8 @@
+         ScreenCheck cb=verificationCallback;
+         verificationCallback=null; verificationBoard=null; awaitingFrame=false; busy=false;
+         AdExitRules.Detection detection=AutoPlaceService.adDetection(ad);
++        DiagnosticReport.leaderboardFrame(screen,board!=null||screen>CompletionDetector.NONE||
++            screen==CatTrayRules.LOADING_SCREEN||detection.visible||detection.target!=null);
+         if(detection.lastChance)DiagnosticReport.screenState(ScreenStateTiming.State.WARNING);
+         else if(board!=null)DiagnosticReport.screenState(ScreenStateTiming.State.PUZZLE);
+         else if(screen>CompletionDetector.NONE)DiagnosticReport.screenState(ScreenStateTiming.State.NAVIGATION);
+@@ -192,6 +194,8 @@
+         ScreenCheck cb=transitionCallback;
+         transitionCallback=null; lightweightAdProbe=false; fastBadgeProbe=false; playoutProbe=false; completionMonitor=false; scopedAdConfirmation=false; awaitingFrame=false; busy=false;
+         AdExitRules.Detection detection=AutoPlaceService.adDetection(ad);
++        DiagnosticReport.leaderboardFrame(screen,board!=null||screen>CompletionDetector.NONE||
++            screen==CatTrayRules.LOADING_SCREEN||detection.visible||detection.target!=null);
+         if(detection.lastChance)DiagnosticReport.screenState(ScreenStateTiming.State.WARNING);
+         else if(board!=null)DiagnosticReport.screenState(ScreenStateTiming.State.PUZZLE);
+         else if(screen>CompletionDetector.NONE)DiagnosticReport.screenState(ScreenStateTiming.State.NAVIGATION);
+@@ -692,6 +696,7 @@
+                         handler.post(()->{
+                             if(finished || !busy)return;
+                             unknownFrames.reset();
++                            DiagnosticReport.leaderboardFrame(CompletionDetector.NONE,true);
+                             DiagnosticReport.screenState(ScreenStateTiming.State.PUZZLE);
+                             deliver(result.board);
+                         });
+@@ -699,6 +704,7 @@
+                     }
+                     handler.post(()->{
+                         if(finished || !busy)return;
++                        DiagnosticReport.leaderboardFrame(result.screen,result.screen>CompletionDetector.NONE||result.screen==CatTrayRules.LOADING_SCREEN);
+                         if(result.screen==CatTrayRules.LOADING_SCREEN) {
+                             unknownFrames.reset();
+                             DiagnosticReport.screenState(ScreenStateTiming.State.LOADING);
+--- a/app/src/main/java/com/meowdoku/helper/StalledAdReveal.java
++++ b/app/src/main/java/com/meowdoku/helper/StalledAdReveal.java
+@@ -49,6 +49,9 @@
+     }
+ 
+     static final class Gate {
++        private final long waitMs;
++        Gate(){this(WAIT_MS);}
++        Gate(long waitMs){this.waitMs=Math.max(10000L,waitMs);}
+         private long since=-1;
+         private int observations;
+         private AdExitRules.Target pending;
+@@ -63,7 +66,7 @@
+                 since=now;observations=0;pending=candidate;
+             }
+             observations++;
+-            if(observations<2 || now-since<WAIT_MS)return false;
++            if(observations<2 || now-since<waitMs)return false;
+             attempted=true;return true;
+         }
+     }
+--- a/app/src/main/java/com/meowdoku/helper/VerificationStatistics.java
++++ b/app/src/main/java/com/meowdoku/helper/VerificationStatistics.java
+@@ -57,6 +57,11 @@
+     private String average(long total,long count) {
+         return count==0?"n/a":String.format(Locale.US,"%.2f s",total/(1000.0*count));
+     }
++    synchronized String summary(){
++        long puzzles=n("puzzles");
++        return "Verified puzzles: "+puzzles+"\nAverage solve: "+average(n("puzzle_ms"),puzzles)+
++            "\nPlacement safety anomalies: "+n(Outcome.SAFETY_ANOMALY.name());
++    }
+     synchronized String report() {
+         long started=n("started"),finished=n("finished"),accepted=n(Outcome.ACCEPTED.name()),
+             retried=n("accepted_after_retry"), puzzles=n("puzzles");
+--- /dev/null
++++ b/tests/Upgrade93Test.java
+@@ -0,0 +1,46 @@
++package com.meowdoku.helper;
++import java.util.*;
++public final class Upgrade93Test {
++    private static void check(boolean b,String m){if(!b)throw new AssertionError(m);}
++    static AdExitRules.Caption number(String n){return new AdExitRules.Caption(n,1290,220,1330,270,false,false);}
++    static AdExitRules.Evidence frame(long t){return new AdExitRules.Evidence(new AdExitRules.Scope(9,3,5),t,t);}
++    static boolean stale(NumericCountdownRules.Gate g,String n,long t){
++        List<AdExitRules.Caption> list=new ArrayList<>();list.add(number(n));
++        boolean removed=g.filter(list,1440,3120,frame(t),false);
++        check(removed==list.isEmpty(),"stale filtering agrees with captions");return removed;
++    }
++    public static void main(String[] args){
++        NumericCountdownRules.Gate g=new NumericCountdownRules.Gate();
++        check(!stale(g,"99",0),"initial number grace");check(!stale(g,"99",2000),"short grace");
++        check(stale(g,"99",4500),"game score is not countdown");check(stale(g,"99",7000),"no repeated grace");
++        g.reset();check(!stale(g,"12",0),"timer candidate");check(!stale(g,"10",2000),"decreasing");
++        check(!stale(g,"7",5000),"valid timer retains protection");
++        check(stale(g,"7",9500),"stalled timer expires");
++        g.reset();check(!stale(g,"8",0),"initial");check(stale(g,"9",5000),"increasing score expires");
++        List<AdExitRules.Caption> explicit=new ArrayList<>();explicit.add(number("Skip in 8"));
++        check(!g.filter(explicit,1440,3120,frame(10000),false)&&explicit.size()==1,"explicit controls protected");
++        AdFocusRecovery focus=new AdFocusRecovery();
++        check(!focus.shouldTry(0,true,false,false,frame(0)),"not immediately");
++        check(!focus.shouldTry(25000,true,true,false,frame(25000)),"never during countdown");
++        check(!focus.shouldTry(25000,true,false,false,frame(0)),"stale frame rejected");
++        check(focus.shouldTry(25000,true,false,false,frame(25000)),"sustained ad recovery");
++        focus.attempted();check(!focus.shouldTry(50000,true,false,true,frame(50000)),"one per episode");
++        focus.reset();check(focus.shouldTry(900,true,false,true,frame(900)),"bounded verified exit exhausted");
++        focus.reset();check(!focus.shouldTry(900,false,false,true,frame(900)),"not outside recognized ad");
++        LeaderboardRules.Timing timing=new LeaderboardRules.Timing();
++        timing.frame(true,false,1000);timing.tap();timing.frame(true,false,1200);timing.tap();
++        timing.frame(false,false,1300);check(timing.completed==0,"unknown frame not clearance");
++        timing.frame(false,true,1400);check(timing.completed==1&&timing.total==400&&timing.retries==1,"leaderboard verified dismissal and retry");
++        check(!LeaderboardRules.matches(720,1560,(x,y)->0xff222222),"dark blank is not leaderboard");
++        check(LeaderboardRules.matches(720,1560,(x,y)->{
++            double a=x/720.,b=y/1560.;
++            if(b>.898&&b<.922&&a>.34&&a<.66&&((x/7)%2)==0)return 0xffffde77;
++            if(b>.385&&b<.495&&a>.055&&a<.305)return 0xff719cdc;
++            if(b>.37&&b<.51&&a>.355&&a<.65)return 0xffffcc63;
++            if(b>.385&&b<.495&&a>.70&&a<.94)return 0xffe98043;
++            if(a>.055&&a<.945&&(b>.53&&b<.59||b>.615&&b<.67))return 0xfffaf0df;
++            return 0xff222222;
++        }),"podiums and lower prompt independent of heading");
++        System.out.println("Upgrade93: countdown, guarded focus, leaderboard timing passed");
++    }
++}
