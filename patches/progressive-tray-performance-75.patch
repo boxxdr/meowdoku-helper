@@ -697,7 +697,7 @@ index 4979fc4..4dc6dac 100644
          info.setText("Enable the floating cat, open Meowdoku, and tap the cat to scan.");
 diff --git a/app/src/main/java/com/meowdoku/helper/PerformanceDiagnostics.java b/app/src/main/java/com/meowdoku/helper/PerformanceDiagnostics.java
 new file mode 100644
-index 0000000..4cb61fd
+index 0000000..2730e07
 --- /dev/null
 +++ b/app/src/main/java/com/meowdoku/helper/PerformanceDiagnostics.java
 @@ -0,0 +1,157 @@
@@ -851,7 +851,7 @@ index 0000000..4cb61fd
 +            .append("; interrupted=").append(adPartial).append("; waiting/probing ms=").append(adWaitMs+(adSince>=0&&!adActive?Math.max(0,now-adPhaseSince):0))
 +            .append("; active dispatch ms=").append(adActiveMs+(adSince>=0&&adActive?Math.max(0,now-adPhaseSince):0)).append('\n');
 +        b.append("Ad method: attempts / gesture completed / rejected or cancelled / last method before observed exit (not proof of causation)\n");
-+        for(var e:ads.entrySet())b.append(e.getKey()).append(": ").append(Arrays.toString(e.getValue())).append('\n');
++        for(java.util.Map.Entry<String,long[]> e:ads.entrySet())b.append(e.getKey()).append(": ").append(Arrays.toString(e.getValue())).append('\n');
 +        b.append("Analyzed fresh image reads=").append(fresh).append("; identical consecutive image timestamp=").append(duplicates)
 +            .append("; missing reads=").append(misses).append("; mean interval between analyzed reads ms=").append(mean(intervalMs,intervals)).append('\n');
 +        b.append("Animation changes=").append(animationChanges).append("; redundant changes suppressed=").append(animationSuppressed).append('\n');
