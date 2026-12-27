@@ -1,0 +1,546 @@
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 89
+-        versionName '0.89'
++        versionCode 90
++        versionName '0.90'
+     }
+ }
+ 
+--- a/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+@@ -24,7 +24,7 @@
+         VideoPillRules.Reading videoPill;
+         boolean rapidWrapper,rapidReveal,rapidCountdown,crownHud;
+         AdExitRules.Target crownBlank;
+-        boolean compactEndCard,infoBadge;
++        boolean compactEndCard,infoBadge,galleryBadge;
+         int[] compactButton;
+         boolean adChoices,footerCloseMark,footerReadyTick,homeAllowed,busPlayable,visualInspected,videoHeader,videoCTA;
+         Scan(int w,int h) { width=w; height=h; }
+@@ -358,6 +358,8 @@
+             if(scan.labeledNext==null)
+                 scan.labeledNext=CompactAdRules.labeledNext(scan.captions,scan.width,scan.height,scan.next,playableFooter);
+             scan.cross=AdExitRules.findCross(luminance,w,h,scan.width,scan.height);
++            if(scan.rapidWrapper&&scan.cross!=null)
++                scan.galleryBadge=WebsiteAdRules.galleryBadge(scan.width,scan.height,scan.cross,bitmap::getPixel);
+             if(shopping)scan.shoppingCross=ShoppingCardRules.boxedCross(pixels,w,h,scan.width,scan.height,scan.cross,
+                 ShoppingCardRules.installEvidence(scan.captions,scan.width,scan.height));
+         } finally { if(small!=bitmap) small.recycle(); }
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -242,6 +242,22 @@
+         } catch(RuntimeException e) {
+             DiagnosticReport.event("Website exit touch withheld: "+e.getClass().getSimpleName());
+             return false;
++        } finally {root.recycle();}
++    }
++    static boolean tapVerifiedGalleryClose(AdExitRules.Target target,java.util.function.Consumer<Boolean> callback) {
++        AutoPlaceService a=active;
++        AdExitRules.Evidence frame=ScreenCaptureService.freshAdEvidence();
++        if(a==null||a.running||frame==null||!WebsiteAdRules.galleryTarget(target)||!a.inGame())return false;
++        AccessibilityNodeInfo root=a.getRootInActiveWindow();
++        if(root==null)return false;
++        try {
++            if(!StoreExitRules.GAME.equals(packageOf(root))||root.getWindowId()!=frame.scope.window)return false;
++            AdExitDetector.Scan live=new AdExitDetector.Scan(target.width,target.height);
++            collectAdCaptions(root,live,new int[]{0},0);
++            if(!WebsiteAdRules.safeLiveGallery(live.captions,target)||ScreenCaptureService.freshAdEvidence()!=frame)return false;
++            return tapOnce(target.x,target.y,callback);
++        } catch(RuntimeException e) {
++            DiagnosticReport.event("Gallery exit touch withheld: "+e.getClass().getSimpleName());return false;
+         } finally {root.recycle();}
+     }
+     public static boolean tapOnce(float x,float y,java.util.function.Consumer<Boolean> callback) {
+@@ -471,6 +487,7 @@
+             return AdExitRules.Detection.NONE;
+         } finally { root.recycle(); }
+         boolean website=WebsiteAdRules.evidence(scan.captions,scan.width,scan.height,scan.adChoices);
++        String gallery=WebsiteAdRules.galleryEvidence(scan.captions,scan.width,scan.height,scan.rapidWrapper);
+         // Respect a positive countdown before ANY specialized or generic
+         // exit action. Only independently recognized ads qualify, so game
+         // numbers alone never stop ordinary puzzle/home navigation.
+@@ -491,6 +508,14 @@
+             DiagnosticReport.recognition("Game ad",scan,null,
+                 "Verified ad countdown (including numeric corner control); all exit actions withheld");
+             return new AdExitRules.Detection(true,null,true,false);
++        }
++        if(gallery!=null) {
++            AdExitRules.Target close=WebsiteAdRules.galleryChoose(scan.captions,scan.width,scan.height,
++                gallery,scan.galleryBadge,scan.cross);
++            DiagnosticReport.recognition("Game ad",scan,close,close!=null?
++                "Verified gallery header, domain, card layout, circular visual X and OCR X":
++                "Website gallery: waiting for independently verified X; no artwork taps");
++            return new AdExitRules.Detection(true,close,false,false);
+         }
+         if(website) {
+             boolean countdown=WebsiteAdRules.countdown(scan.captions,scan.width,scan.height);
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -56,10 +56,14 @@
+             DiagnosticReport.monitor(active);
+             int completed=levelsCompleted;
+             if(!stallWatchdog.tick(active,completed,android.os.SystemClock.elapsedRealtime()))return;
++            final long ticket=stallWatchdog.expiryTicket(completed);
++            if(ticket<0||!watchdogActive()||!stallWatchdog.expired(completed,ticket))return;
+             String reason="No verified puzzle progress for "+(StallWatchdog.STALL_MS/1000)+" seconds";
++            // Independent worker still reports true stalls even if the UI is
++            // blocked, but a newly recognized board invalidates queued help.
+             DiagnosticReport.saveWatchdog(this,lastStatus,completed,reason);
+             handler.post(()->{
+-                if(watchdogActive() && stallWatchdog.expired(completed))
++                if(watchdogActive() && stallWatchdog.expired(completed,ticket))
+                     askForHelp(reason,false,true);
+             });
+         } catch(RuntimeException | OutOfMemoryError e) {
+@@ -375,7 +379,7 @@
+         continuousRunning=autoArmed && getSharedPreferences("detective",0).getBoolean("advance",false);
+         persistentRunning=continuousRunning && getSharedPreferences("detective",0).getBoolean("persistent",false);
+         if(continuousRunning) {
+-            continuousToken++; levelsCompleted=0; phase=0; navigationTaps=0; unfamiliarCycles=0;
++            continuousToken++; levelsCompleted=0; completedRegions=null; phase=0; navigationTaps=0; unfamiliarCycles=0;
+             AutoPlaceService.beginContinuousAdRecovery();
+         }
+                             stallWatchdog.restart(levelsCompleted,android.os.SystemClock.elapsedRealtime());
+@@ -500,7 +504,8 @@
+                     else watchFastBadge(active,recheck,stop,4);
+                 }
+             };
+-            boolean accepted=full?ScreenCaptureService.requestTransition(result):
++            boolean accepted=full?(adGate.scopedPending()?
++                ScreenCaptureService.requestScopedAdConfirmation(result):ScreenCaptureService.requestTransition(result)):
+                 ScreenCaptureService.requestAdProbe(result);
+             if(!accepted) {
+                 adBack.interrupt();
+@@ -718,6 +723,13 @@
+             scheduleAdProbe(active,recheck,stop,1500,true);return;
+         }
+         if(!home)DiagnosticReport.adAttempt(actionLabel);
++        if(WebsiteAdRules.galleryTarget(ad)) {
++            if(!AutoPlaceService.tapVerifiedGalleryClose(ad,afterTap)){
++                DiagnosticReport.event("Gallery close withheld: live layout, destination or scope changed");
++                afterTap.accept(false);
++            }
++            return;
++        }
+         if(WebsiteAdRules.accessibleTarget(ad)) {
+             if(websiteTouch) {
+                 String control=WebsiteAdRules.close(ad)?"Close":"Skip";
+@@ -884,6 +896,18 @@
+         showBubble(reason);
+     }
+ 
++    private void watchdogBoard(BoardAnalyzer.Result board) {
++        if(board==null||board.regions==null||board.fixedColumns==null||board.solution==null)return;
++        if(continuousRunning&&java.util.Arrays.equals(board.regions,completedRegions))return;
++        int cats=0;for(int col:board.fixedColumns)if(col>=0)cats++;
++        if(stallWatchdog.boardRecognized(levelsCompleted,board.regions,cats,android.os.SystemClock.elapsedRealtime()))
++            DiagnosticReport.event("Watchdog renewed: new verified "+board.size+"x"+board.size+" board");
++    }
++    private void watchdogCats(PlacementRecovery plan) {
++        if(plan!=null&&stallWatchdog.catsVerified(levelsCompleted,plan.regions,plan.confirmedCount(),
++            android.os.SystemClock.elapsedRealtime()))
++            DiagnosticReport.event("Watchdog renewed: "+plan.confirmedCount()+" positively verified cats");
++    }
+     private void beginVerification(BoardAnalyzer.Result board) {
+         DiagnosticReport.screenState(ScreenStateTiming.State.PUZZLE);
+         finishFirstCat(VerificationStatistics.Outcome.INTERRUPTED,"Replaced by a new verification");
+@@ -899,6 +923,7 @@
+         puzzleTiming=new PuzzleTiming(board.size,board.analysisStartMs,android.os.SystemClock.elapsedRealtime(),board.recognitionMs,board.mathMs);
+         DiagnosticReport.puzzleStart(board,PlacementSpeedSettings.get(this));
+         recovery=new PlacementRecovery(board.size,board.regions,board.solution,board.fixedColumns);
++        watchdogBoard(board);
+         phase=5; scanInProgress=true; autoArmed=false; navigationTaps=0;
+         // Do not tap from the first recognition. Confirm against a new frame
+         // using the full locator, not the previous grid geometry.
+@@ -1045,6 +1070,7 @@
+                 DiagnosticReport.preflightAccepted(board);
+                 verificationBoard=board;
+                 recovery=new PlacementRecovery(board.size,board.regions,board.solution,board.fixedColumns);
++                watchdogCats(recovery);
+                 firstRow=HelpRecoveryRules.firstMissing(board.solution);
+                 if(firstRow<0) {verifiedComplete();return;}
+                 if(mode!=BoardReadyRules.PlacementMode.FIRST_CAT) {
+@@ -1140,7 +1166,7 @@
+                 askForHelp("Life counter changed during batch — please check the board",true);return;
+             }
+             boolean progressed=recovery.confirmedCount()>before;
+-            if(progressed) verificationChecks=0;
++            if(progressed) {verificationChecks=0;watchdogCats(recovery);}
+             // After a no-progress pass, wait and take another fresh screenshot
+             // rather than tapping coordinates from a frame that may be stale.
+             if(!progressed && !retryBackoff) {
+@@ -1494,6 +1520,7 @@
+             if(board!=null || screen!=CompletionDetector.NONE) resetAdState();
+             if(board!=null && !java.util.Arrays.equals(board.regions,completedRegions)) {
+                 for(int col:board.solution) if(col>=0) {
++                    watchdogBoard(board);
+                     phase=0; handler.postDelayed(()->scanNext(token),350); return;
+                 }
+             }
+--- a/app/src/main/java/com/meowdoku/helper/FrameRecoveryRules.java
++++ b/app/src/main/java/com/meowdoku/helper/FrameRecoveryRules.java
+@@ -24,6 +24,15 @@
+             return Action.REPLACE_READER;
+         return Action.POLL;
+     }
++    // A scoped candidate already has one positive observation. Request a
++    // new composition sooner, still only once per request and never use
++    // a cached image or relax the foreground/mapping requirements.
++    static Action decideScopedAd(int misses,boolean tried,long now,long lastRefresh,boolean canRefresh) {
++        if(misses>=MAX_READS)return Action.UNAVAILABLE;
++        if(canRefresh&&!tried&&misses>=2&&(lastRefresh<0||now-lastRefresh>=1500L))
++            return Action.REPLACE_READER;
++        return Action.POLL;
++    }
+     static boolean temporary(String status) {
+         return status!=null && (status.startsWith(NO_FRAME) || status.startsWith(HIDDEN) ||
+             status.startsWith("No screen image received"));
+--- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
++++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+@@ -43,7 +43,7 @@
+     private ScreenCheck transitionCallback;
+     private Runnable storeCallback;
+     private int storeWindowId=-1;
+-    private boolean lightweightAdProbe,fastBadgeProbe,playoutProbe,completionMonitor;
++    private boolean lightweightAdProbe,fastBadgeProbe,playoutProbe,completionMonitor,scopedAdConfirmation;
+     private int capturedW,capturedH;
+     private boolean captureVisible=true,mappingReady;
+     private static long nextAdCaptureEpoch;
+@@ -159,6 +159,11 @@
+     public static boolean requestTransition(ScreenCheck cb) {
+         return requestTransition(cb,false,false);
+     }
++    public static boolean requestScopedAdConfirmation(ScreenCheck cb) {
++        if(!requestTransition(cb,false,false))return false;
++        active.scopedAdConfirmation=true;
++        return true;
++    }
+     public static boolean requestCompletionMonitor(ScreenCheck cb) {
+         if(!requestTransition(cb,false,false))return false;
+         active.completionMonitor=true;
+@@ -177,7 +182,7 @@
+     private static boolean requestTransition(ScreenCheck cb,boolean light,boolean fast) {
+         ScreenCaptureService a=active;
+         if(a==null || a.finished || a.busy || !AutoPlaceService.gameVisible()) return false;
+-        a.transitionCallback=cb; a.lightweightAdProbe=light; a.fastBadgeProbe=fast; a.playoutProbe=false; a.completionMonitor=false;
++        a.transitionCallback=cb; a.lightweightAdProbe=light; a.fastBadgeProbe=fast; a.playoutProbe=false; a.completionMonitor=false; a.scopedAdConfirmation=false;
+         a.busy=true; a.awaitingFrame=true; a.resetFrameAttempts();
+         a.drainForDiagnostics();
+         a.handler.postDelayed(a::readImage,fast?85:100);
+@@ -185,7 +190,7 @@
+     }
+     private void deliverTransition(int screen,BoardAnalyzer.Result board,AdExitDetector.Scan ad) {
+         ScreenCheck cb=transitionCallback;
+-        transitionCallback=null; lightweightAdProbe=false; fastBadgeProbe=false; playoutProbe=false; completionMonitor=false; awaitingFrame=false; busy=false;
++        transitionCallback=null; lightweightAdProbe=false; fastBadgeProbe=false; playoutProbe=false; completionMonitor=false; scopedAdConfirmation=false; awaitingFrame=false; busy=false;
+         AdExitRules.Detection detection=AutoPlaceService.adDetection(ad);
+         if(detection.lastChance)DiagnosticReport.screenState(ScreenStateTiming.State.WARNING);
+         else if(board!=null)DiagnosticReport.screenState(ScreenStateTiming.State.PUZZLE);
+@@ -317,9 +322,11 @@
+             if(!readerRefreshTried && AutoPlaceService.gameVisible())refreshReader();
+             handler.postDelayed(this::readImage,100);return;
+         }
+-        FrameRecoveryRules.Action action=FrameRecoveryRules.decide(attempts,readerRefreshTried,
+-            now(),lastReaderRefreshAt,captureVisible && display!=null && projection!=null && reader!=null,
+-            lightweightAdProbe && !fastBadgeProbe);
++        boolean canRefresh=captureVisible && display!=null && projection!=null && reader!=null;
++        FrameRecoveryRules.Action action=scopedAdConfirmation?
++            FrameRecoveryRules.decideScopedAd(attempts,readerRefreshTried,now(),lastReaderRefreshAt,canRefresh):
++            FrameRecoveryRules.decide(attempts,readerRefreshTried,now(),lastReaderRefreshAt,canRefresh,
++                lightweightAdProbe && !fastBadgeProbe);
+         if(action==FrameRecoveryRules.Action.UNAVAILABLE) {
+             DiagnosticReport.event(cause+" after "+attempts+" attempts; no actionable image");
+             updateDiagnosticCaptureState();
+--- a/app/src/main/java/com/meowdoku/helper/StallWatchdog.java
++++ b/app/src/main/java/com/meowdoku/helper/StallWatchdog.java
+@@ -9,12 +9,43 @@
+     static final int RETAIN=50;
+     private boolean running,reported;
+     private int completed;
+-    private long since;
++    private long since,generation;
++    // Track a bounded set of distinct region partitions per completed level.
++    // A rescan, moving animation, failed gesture or repeating old layout
++    // cannot renew the clock indefinitely.
++    private static final int MAX_BOARDS_PER_LEVEL=3;
++    private final java.util.ArrayList<int[]> seenBoards=new java.util.ArrayList<>();
++    private int[] activeBoard;
++    private int confirmedCats;
++    private void clearBoards(){seenBoards.clear();activeBoard=null;confirmedCats=0;}
++    private void renew(long now){since=now;reported=false;generation++;}
++    private void resetCase(int levels,long now){
++        running=true;completed=levels;clearBoards();renew(now);
++    }
++    synchronized boolean boardRecognized(int levels,int[] regions,int cats,long now) {
++        if(!running||completed!=levels||regions==null||cats<0||now<since)return false;
++        int n=(int)Math.sqrt(regions.length);
++        if(n<7||n>12||n*n!=regions.length||cats>n)return false;
++        for(int[] seen:seenBoards)if(java.util.Arrays.equals(seen,regions))return false;
++        if(seenBoards.size()>=MAX_BOARDS_PER_LEVEL)return false;
++        activeBoard=regions.clone();seenBoards.add(activeBoard);confirmedCats=cats;
++        renew(now);return true;
++    }
++    synchronized boolean catsVerified(int levels,int[] regions,int cats,long now) {
++        if(!running||completed!=levels||activeBoard==null||!java.util.Arrays.equals(activeBoard,regions)||
++            cats<=confirmedCats||cats>(int)Math.sqrt(activeBoard.length)||now<since)return false;
++        confirmedCats=cats;renew(now);return true;
++    }
++    // Expiration ticket distinguishes a queued old help callback from a
++    // later stall at the same completed-puzzle count.
++    synchronized long expiryTicket(int levels){return expired(levels)?generation:-1;}
++    synchronized boolean expired(int levels,long ticket){return ticket>=0&&generation==ticket&&expired(levels);}
+     synchronized boolean tick(boolean active,int levels,long now) {
+-        if(!active) {running=false;reported=false;return false;}
+-        if(!running || completed!=levels || now<since) {
+-            running=true;completed=levels;since=now;reported=false;
++        if(!active) {
++            if(running){running=false;reported=false;clearBoards();generation++;}
++            return false;
+         }
++        if(!running || completed!=levels || now<since)resetCase(levels,now);
+         if(reported || now-since<STALL_MS)return false;
+         reported=true;
+         return true;
+@@ -27,11 +58,11 @@
+         return (int)((STALL_MS-age+999)/1000);
+     }
+     synchronized void restart(int levels,long now) {
+-        running=true;reported=false;completed=levels;since=now;
++        resetCase(levels,now);
+     }
+     synchronized boolean expired(int levels) {return running && reported && completed==levels;}
+     synchronized void progress(int levels,long now) {
+         if(!running)return;
+-        completed=levels;since=now;reported=false;
++        resetCase(levels,now);
+     }
+ }
+--- a/app/src/main/java/com/meowdoku/helper/WebsiteAdRules.java
++++ b/app/src/main/java/com/meowdoku/helper/WebsiteAdRules.java
+@@ -5,9 +5,13 @@
+ /** Website creatives may contain X-like logos and full-image links. Do not
+  * treat AdChoices plus a commerce footer as proof that artwork is an exit. */
+ final class WebsiteAdRules {
+-    static final String AX_CLOSE="website-ax-close", AX_SKIP="website-ax-skip", VISUAL_CLOSE="website-visual-x";
++    static final String AX_CLOSE="website-ax-close", AX_SKIP="website-ax-skip", VISUAL_CLOSE="website-visual-x",
++        GALLERY_CLOSE="website-gallery-close";
++    static boolean galleryTarget(AdExitRules.Target t){
++        return t!=null&&GALLERY_CLOSE.equals(t.label)&&t.identity!=null;
++    }
+     static boolean target(AdExitRules.Target t) {
+-        return t!=null && t.identity!=null && (AX_CLOSE.equals(t.label)||AX_SKIP.equals(t.label)||VISUAL_CLOSE.equals(t.label));
++        return t!=null && t.identity!=null && (AX_CLOSE.equals(t.label)||AX_SKIP.equals(t.label)||VISUAL_CLOSE.equals(t.label)||GALLERY_CLOSE.equals(t.label));
+     }
+     static boolean accessibleTarget(AdExitRules.Target t) {
+         return target(t)&&(AX_CLOSE.equals(t.label)||AX_SKIP.equals(t.label));
+@@ -83,6 +87,111 @@
+         if(commercialFooter&&adChoices&&(image||AdExitRules.hasHeaderCountdown(captions,w,h)))return true;
+         return wide&&(adChoices||image||!visitFooter&&nested&&(AdExitRules.hasHeaderCountdown(captions,w,h)||exit));
+     }
++    // Gallery creatives have a separate header (advertiser name + domain),
++    // pairs of similarly sized AX images in a two-column grid and a compact
++    // clickable commercial CTA near the bottom. No known image URL or AX
++    // Close node is exposed in this SDK variant.
++    private static boolean galleryDomain(AdExitRules.Caption c,int w,int h) {
++        return valid(c,w,h)&&!c.clickable&&x(c)>=w*.18&&x(c)<=w*.64&&
++            y(c)>=h*.075&&y(c)<=h*.16&&c.right-c.left<=w*.50&&c.bottom-c.top<=h*.06&&
++            AdExitRules.normalize(c.text).matches("[a-z0-9][a-z0-9.-]*\\.[a-z]{2,12}");
++    }
++    private static boolean galleryTile(AdExitRules.Caption c,int w,int h,boolean left) {
++        return valid(c,w,h)&&c.accessible&&c.text!=null&&c.text.trim().length()>=4&&
++            c.right-c.left>=w*.34&&c.right-c.left<=w*.48&&
++            c.bottom-c.top>=h*.15&&c.bottom-c.top<=h*.27&&
++            c.top>=h*.18&&c.top<=h*.72&&(left?c.left<=w*.10&&c.right<=w*.51:
++                c.left>=w*.49&&c.right>=w*.90);
++    }
++    private static String galleryLayout(List<AdExitRules.Caption> captions,int w,int h,boolean requireOcr) {
++        if(w<=0||h<=w)return null;
++        boolean cta=false;
++        for(AdExitRules.Caption c:captions)
++            if(footer(c,w,h)&&c.accessible&&c.clickable&&c.left>=w*.10&&c.right<=w*.90&&
++                c.right-c.left>=w*.30&&c.bottom-c.top>=h*.035&&c.bottom-c.top<=h*.12)cta=true;
++        if(!cta)return null;
++        float first=Float.MAX_VALUE,last=-1;
++        for(AdExitRules.Caption a:captions)if(galleryTile(a,w,h,true))
++            for(AdExitRules.Caption b:captions)if(galleryTile(b,w,h,false)&&
++                Math.abs(a.top-b.top)<=h*.025&&Math.abs(a.bottom-b.bottom)<=h*.025){
++                first=Math.min(first,a.top);last=Math.max(last,a.top);break;
++            }
++        if(last-first<h*.15f||first>h*.38f)return null;
++        for(AdExitRules.Caption d:captions)if(d.accessible&&galleryDomain(d,w,h)){
++            boolean name=false,ocr=false;
++            for(AdExitRules.Caption c:captions){
++                if(c.accessible&&!c.clickable&&valid(c,w,h)&&c.text!=null&&
++                    c.text.trim().length()>=2&&c.text.trim().length()<=60&&
++                    !galleryDomain(c,w,h)&&Math.abs(c.left-d.left)<=w*.07&&
++                    c.top>=h*.045&&c.bottom<=d.top+h*.025&&y(c)<y(d))name=true;
++                if(!c.accessible&&galleryDomain(c,w,h)&&
++                    AdExitRules.normalize(c.text).equals(AdExitRules.normalize(d.text))&&
++                    Math.abs(x(c)-x(d))<=w*.06&&Math.abs(y(c)-y(d))<=h*.02)ocr=true;
++            }
++            if(name&&(!requireOcr||ocr))return "gallery:"+AdExitRules.normalize(d.text);
++        }
++        return null;
++    }
++    static String galleryEvidence(List<AdExitRules.Caption> captions,int w,int h,boolean wrapper) {
++        return wrapper?galleryLayout(captions,w,h,true):null;
++    }
++    private static int galleryLum(int p){return ((p>>16&255)*77+(p>>8&255)*150+(p&255)*29)>>8;}
++    private static int circleSample(java.util.function.IntBinaryOperator pixel,int w,int h,
++            float x,float y,double radians,double radius) {
++        int xx=Math.max(0,Math.min(w-1,Math.round(x+(float)(Math.cos(radians)*radius))));
++        int yy=Math.max(0,Math.min(h-1,Math.round(y+(float)(Math.sin(radians)*radius))));
++        return galleryLum(pixel.applyAsInt(xx,yy));
++    }
++    // A thin circular outline around the isolated X independently
++    // corroborates its being a button, not an X in the advertiser artwork.
++    static boolean galleryBadge(int w,int h,AdExitRules.Target cross,java.util.function.IntBinaryOperator pixel) {
++        if(cross==null||cross.width!=w||cross.height!=h||!AdExitRules.crossLabel(cross.label)||
++            cross.x<w*.86||cross.x>w*.96||cross.y<h*.045||cross.y>h*.13||w<300)return false;
++        int contrast=0,diagonals=0;
++        for(int i=0;i<4;i++){
++            double axis=i*Math.PI/2, diagonal=axis+Math.PI/4;
++            int bright=circleSample(pixel,w,h,cross.x,cross.y,diagonal,w*.013);
++            int dark=circleSample(pixel,w,h,cross.x,cross.y,axis,w*.013);
++            if(bright-dark>=80)diagonals++;
++        }
++        if(diagonals<3)return false;
++        for(int i=0;i<12;i++){
++            double a=i*Math.PI/6;
++            int inner=circleSample(pixel,w,h,cross.x,cross.y,a,w*.027);
++            int outer=circleSample(pixel,w,h,cross.x,cross.y,a,w*.049);
++            if(inner>165||outer>165||Math.abs(inner-outer)>35)continue;
++            int rim=0;
++            for(double f=.033;f<=.043;f+=.001)
++                rim=Math.max(rim,circleSample(pixel,w,h,cross.x,cross.y,a,w*f));
++            if(rim-Math.max(inner,outer)>=5)contrast++;
++        }
++        return contrast>=9;
++    }
++    private static boolean galleryPointSafe(List<AdExitRules.Caption> captions,AdExitRules.Target t) {
++        if(countdown(captions,t.width,t.height)||destinationAt(captions,t.width,t.height,t))return false;
++        for(AdExitRules.Caption c:captions){
++            if(!valid(c,t.width,t.height)||!contains(c,t.x,t.y))continue;
++            if(c.accessible&&c.clickable&&!explicitCompactClose(c,t.width,t.height))return false;
++            if(!c.accessible&&!exitLabel(c.text))return false;
++        }
++        return true;
++    }
++    static AdExitRules.Target galleryChoose(List<AdExitRules.Caption> captions,int w,int h,
++            String identity,boolean badge,AdExitRules.Target cross) {
++        if(identity==null||!badge||cross==null||cross.width!=w||cross.height!=h||
++            !AdExitRules.crossLabel(cross.label)||!Float.isFinite(cross.x)||!Float.isFinite(cross.y)||
++            cross.x<w*.86||cross.x>w*.96||cross.y<h*.045||cross.y>h*.13)return null;
++        boolean ocrX=false;
++        for(AdExitRules.Caption c:captions)
++            if(!c.accessible&&smallCorner(c,w,h)&&c.right-c.left<=w*.08&&c.bottom-c.top<=h*.05&&
++                AdExitRules.crossLabel(AdExitRules.normalize(c.text))&&contains(c,cross.x,cross.y))ocrX=true;
++        if(!ocrX||!galleryPointSafe(captions,cross))return null;
++        return new AdExitRules.Target(GALLERY_CLOSE,cross.x,cross.y,w,h,128,identity);
++    }
++    static boolean safeLiveGallery(List<AdExitRules.Caption> captions,AdExitRules.Target t){
++        return galleryTarget(t)&&t.identity.equals(galleryLayout(captions,t.width,t.height,false))&&
++            galleryPointSafe(captions,t);
++    }
+     static boolean countdown(List<AdExitRules.Caption> captions,int w,int h) {
+         return AdExitRules.hasHeaderCountdown(captions,w,h);
+     }
+--- /dev/null
++++ b/tests/WatchdogGallery90Test.java
+@@ -0,0 +1,91 @@
++package com.meowdoku.helper;
++import java.util.*;
++import java.util.function.IntBinaryOperator;
++public final class WatchdogGallery90Test {
++    static final int W=1440,H=3120;
++    static void check(boolean ok,String why){if(!ok)throw new AssertionError(why);}
++    static AdExitRules.Caption c(String s,int l,int t,int r,int b,boolean ax,boolean click){
++        return new AdExitRules.Caption(s,l,t,r,b,ax,click);
++    }
++    static List<AdExitRules.Caption> report(){
++        return new ArrayList<>(List.of(
++            c("MyIQ",329,217,528,319,true,false),c("myiq.com",329,319,600,393,true,false),
++            c("myiq.com",337,335,595,389,false,false),
++            c("Discover your IQ score in three simple steps.",85,461,1124,528,true,false),
++            c("Unlock Your Full Potential",60,648,704,1293,true,false),
++            c("Test Your IQ Online in Minutes",735,648,1380,1293,true,false),
++            c("Discover Your Cognitive Strengths",60,1496,704,2141,true,false),
++            c("Boost Your Memory & Focus",735,1496,1380,2141,true,false),
++            c("Track Your Progress Over Time",60,2344,704,2988,true,false),
++            c("Sharpen Your Mind with Smart Exercises",735,2344,1380,2988,true,false),
++            c("Learn More",348,2824,1091,3008,true,true),c("Learn More",570,2890,869,2940,false,false),
++            c("X",1304,210,1342,247,false,false)));
++    }
++    // Synthetic button geometry, not an advertiser image or asset.
++    static IntBinaryOperator badge(boolean rim,boolean glyph){
++        return (x,y)->{
++            double dx=x-1323,dy=y-228,r=Math.hypot(dx,dy);
++            if(glyph&&Math.abs(dx)<17&&Math.abs(dy)<17&&Math.abs(Math.abs(dx)-Math.abs(dy))<=2)return 0xffffff;
++            if(rim&&Math.abs(r-55)<=2)return 0x323d4e;
++            return r<55?0x212d40:0x202f47;
++        };
++    }
++    static int[] regions(int n,int tweak) {
++        int[] r=new int[n*n];for(int i=0;i<r.length;i++)r[i]=(i/n+tweak*(i%n))%n;return r;
++    }
++    public static void main(String[] args){
++        var clock=new StallWatchdog();int[] board=regions(10,0);
++        clock.restart(1,0);
++        check(clock.boardRecognized(1,board,0,69300),"New board renews 5.7 s before old expiration");
++        check(clock.countdownSeconds(75000)==-1&&!clock.tick(true,1,75000),"First report would no longer fire");
++        check(!clock.boardRecognized(1,board.clone(),0,85000),"Same board never renews again");
++        check(clock.catsVerified(1,board,5,90000),"Five verified cats renew clock");
++        check(!clock.catsVerified(1,board,5,100000)&&!clock.catsVerified(1,board,4,105000),"Same count or fewer cats never renew");
++        check(!clock.catsVerified(1,regions(10,1),8,110000),"Unrelated grid cannot authorize progress");
++        check(clock.tick(true,1,165000),"Stalled placement still generates report");
++        long old=clock.expiryTicket(1);
++        check(clock.catsVerified(1,board,6,165100)&&!clock.expired(1,old),"Genuine progress cancels queued old help");
++        check(clock.tick(true,1,240100)&&!clock.expired(1,old),"New same-level stall has different ticket");
++        clock.progress(2,240200);
++        check(clock.boardRecognized(2,board,0,240500),"Completed puzzle renews next board allowance");
++        check(clock.boardRecognized(2,regions(10,1),0,241000),"Different board recognized");
++        check(clock.boardRecognized(2,regions(10,2),0,242000),"Third distinct board allowed");
++        check(!clock.boardRecognized(2,regions(10,3),0,243000),"Bound runaway board churn");
++        check(!clock.boardRecognized(2,board,0,244000),"Old layout cannot renew again");
++        var captions=report();var cross=new AdExitRules.Target("x",1323,228,W,H,20);
++        String identity=WebsiteAdRules.galleryEvidence(captions,W,H,true);
++        check("gallery:myiq.com".equals(identity),"Exact report AX/OCR identity + two-column cards");
++        check(WebsiteAdRules.galleryEvidence(captions,W,H,false)==null,"SDK wrapper mandatory");
++        boolean ring=WebsiteAdRules.galleryBadge(W,H,cross,badge(true,true));
++        check(ring,"Isolated circular close button");
++        check(!WebsiteAdRules.galleryBadge(W,H,cross,badge(false,true)),"Artwork X lacks circular border");
++        check(!WebsiteAdRules.galleryBadge(W,H,cross,badge(true,false)),"Ring alone isn't a close button");
++        var target=WebsiteAdRules.galleryChoose(captions,W,H,identity,ring,cross);
++        check(WebsiteAdRules.galleryTarget(target)&&AdExitRules.scopedExit(target),"Scoped gallery close accepted");
++        var live=new ArrayList<>(captions);live.removeIf(c->!c.accessible);
++        check(WebsiteAdRules.safeLiveGallery(live,target),"Live AX-only gallery layout retained");
++        live.add(c("click",1150,150,1400,300,true,true));
++        check(!WebsiteAdRules.safeLiveGallery(live,target),"Overlapping clickable destination blocks tap");
++        captions.add(c("3",1290,145,1330,190,false,false));
++        check(WebsiteAdRules.galleryChoose(captions,W,H,identity,ring,cross)==null,"Positive countdown blocks every tap");
++        captions.remove(captions.size()-1);captions.removeIf(c->!c.accessible&&c.text.equals("X"));
++        check(WebsiteAdRules.galleryChoose(captions,W,H,identity,ring,cross)==null,"OCR X independently required");
++        captions=report();captions.removeIf(c->c.accessible&&c.top==1496);
++        check(WebsiteAdRules.galleryEvidence(captions,W,H,true)==null,"Not a verified multirow gallery");
++        var gate=new AdExitRules.Gate();var scope=new AdExitRules.Scope(18380,5,3);
++        var e1=new AdExitRules.Evidence(scope,1,1000);var e2=new AdExitRules.Evidence(scope,2,3500);
++        check(gate.observeExplore(target,e1,1000)==AdExitRules.Gate.WAIT,"First fresh image only");
++        check(gate.observeExplore(target,e1,1001)==AdExitRules.Gate.WAIT,"Duplicate image no permission");
++        check(gate.retainOnFrameLoss(scope,3000),"Short static capture gap preserves pending observation");
++        check(gate.observeExplore(target,e2,3500)==AdExitRules.Gate.TAP,"Second fresh matching image permits bounded tap");
++        gate.reset();check(gate.observeExplore(target,e1,1000)==AdExitRules.Gate.WAIT,"New case");
++        var changed=new AdExitRules.Evidence(new AdExitRules.Scope(18381,6,3),2,3500);
++        check(gate.observeExplore(target,changed,3500)==AdExitRules.Gate.WAIT,"Changed game window revokes confirmation");
++        check(FrameRecoveryRules.decideScopedAd(1,false,1000,-1,true)==FrameRecoveryRules.Action.POLL,"Allow natural redraw");
++        check(FrameRecoveryRules.decideScopedAd(2,false,1000,-1,true)==FrameRecoveryRules.Action.REPLACE_READER,"Faster fresh composition");
++        check(FrameRecoveryRules.decideScopedAd(2,false,2000,1000,true)==FrameRecoveryRules.Action.POLL,"Cooldown retained");
++        check(FrameRecoveryRules.decideScopedAd(3,true,5000,1000,true)==FrameRecoveryRules.Action.POLL,"One replacement per request");
++        check(FrameRecoveryRules.decideScopedAd(12,false,5000,-1,true)==FrameRecoveryRules.Action.UNAVAILABLE,"Bounded recovery");
++        System.out.println("v0.90 watchdog milestones, gallery exit, live scope and static-frame recovery passed.");
++    }
++}
