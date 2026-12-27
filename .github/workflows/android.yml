@@ -3027,6 +3027,19 @@ jobs:
           javac -d /tmp/meow-v74-metrics tests/metrics/android/content/*.java "$root"/{VerificationStatistics,FirstCatSettings}.java tests/metrics/VerificationStatisticsTest.java
           java -cp /tmp/meow-v74-metrics com.meowdoku.helper.VerificationStatisticsTest
 
+      - name: Progressive tray, six speeds and performance diagnostics (0.75)
+        run: |
+          set -euo pipefail
+          patch --batch --forward --fuzz=0 -p1 < patches/progressive-tray-performance-75.patch
+          mkdir -p /tmp/meow-v75-tests /tmp/meow-v75-metrics
+          root=app/src/main/java/com/meowdoku/helper
+          javac -d /tmp/meow-v75-tests "$root"/{AdExitRules,AdBackRecovery,PlacementRecovery,PlayableAdFlow,StoreExitRules,HomeScreenRules,SkipNextRules,FastPlayableRules,CaptureFrameRules,CompactAdRules,RapidNextRules,StallWatchdog,CircleSkipRules,ReportNoticeRules,HelpRecoveryRules,FooterCloseRules,PlayablePuzzleExitRules,BoardReadyRules,FirstCatRecovery,FrameRecoveryRules,ExploreNextRules,InMobiRules,KnownPlanRules,AccessibleSkipRules,PuzzleTiming,InfoBadgeRules,StalledAdReveal,PlayoutRevealRules,GoldenFishRules,PlacementSpeedRules,ScreenRecognitionRules,ScreenStateTiming,CatTrayRules,PerformanceDiagnostics}.java tests/*.java
+          for test in tests/*Test.java; do
+            java -cp /tmp/meow-v75-tests com.meowdoku.helper."$(basename "$test" .java)"
+          done
+          javac -d /tmp/meow-v75-metrics tests/metrics/android/content/*.java "$root"/{VerificationStatistics,FirstCatSettings}.java tests/metrics/VerificationStatisticsTest.java
+          java -cp /tmp/meow-v75-metrics com.meowdoku.helper.VerificationStatisticsTest
+
       - name: Build APK
         run: |
           set -euo pipefail

@@ -1,0 +1,1180 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 33176c3..01efb10 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@ android {
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 74
+-        versionName '0.74'
++        versionCode 75
++        versionName '0.75'
+     }
+ }
+ 
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 4ff3609..181d2a7 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -4,6 +4,8 @@
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
+ 
++    <queries><package android:name="com.oakever.meowdoku"/></queries>
++
+     <application android:icon="@mipmap/ic_launcher"
+         android:theme="@android:style/Theme.Material.Light.NoActionBar"
+         android:label="Meowdoku Helper">
+diff --git a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+index 5a68f20..4bc0aeb 100644
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -8,7 +8,7 @@ import android.view.accessibility.AccessibilityEvent;
+ import android.view.accessibility.AccessibilityNodeInfo;
+ public class AutoPlaceService extends AccessibilityService {
+     private int placementSpeed() {
+-        return getSharedPreferences("detective",0).getInt("speed",0);
++        return PlacementSpeedSettings.get(this);
+     }
+     private static AutoPlaceService active;
+     private final Handler h = new Handler(Looper.getMainLooper());
+@@ -545,18 +545,20 @@ public class AutoPlaceService extends AccessibilityService {
+         Path p=new Path(); p.moveTo(xs[i],ys[i]);
+         final int speed=placementSpeed();
+         final int duration=PlacementSpeedRules.tapDuration(speed);
++        DiagnosticReport.gesture(speed,0);
+         GestureDescription g=new GestureDescription.Builder()
+             .addStroke(new GestureDescription.StrokeDescription(p,0,duration))
+             .addStroke(new GestureDescription.StrokeDescription(p,PlacementSpeedRules.secondTapStart(speed),duration)).build();
+         boolean accepted=dispatchGesture(g,new GestureResultCallback(){
+             @Override public void onCompleted(GestureDescription d) {
+                 if(token!=generation || !running) return;
++                DiagnosticReport.gesture(speed,1);
+                 if(placed!=null) placed.accept(i+1);
+                 if(i+1==xs.length) stopRun();
+                 else h.postDelayed(()->next(xs,ys,i+1,token,false),PlacementSpeedRules.betweenCats(speed));
+             }
+-            @Override public void onCancelled(GestureDescription d) { if(token==generation) stopRun(); }
++            @Override public void onCancelled(GestureDescription d) { if(token==generation) {DiagnosticReport.gesture(speed,2);stopRun();} }
+         },h);
+-        if(!accepted) stopRun();
++        if(!accepted) {DiagnosticReport.gesture(speed,2);stopRun();}
+     }
+ }
+diff --git a/app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java b/app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java
+index fd0c9bb..d0b8be6 100644
+--- a/app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java
++++ b/app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java
+@@ -19,7 +19,7 @@ public class BoardAnalyzer {
+         int[] appearance, lives;
+         int goldenFishHeader;
+         boolean goldenFishReward;
+-        boolean trayReady, trayDirect;
++        boolean trayReady, trayDirect, planReused;
+     }
+ 
+     private static class Sample {
+@@ -62,6 +62,14 @@ public class BoardAnalyzer {
+         if(fallback!=null)fallback.trayReady=fallback.size==tray.size;
+         return fallback;
+     }
++    // Speculative math/geometry only; this result is never delivered to the
++    // overlay, and is reusable only after fresh region/fixed-cat validation.
++    static Result prepareTray(Bitmap bitmap,CatTrayRules.Reading tray) {
++        if(!tray.progressive)return null;
++        solveNanos.get()[0]=0;
++        Result found=detectDirect(tray.size,bitmap,message->{},null);
++        return found==null?null:describe(bitmap,found);
++    }
+     private static Result locate(Bitmap bitmap, java.util.function.Consumer<String> progress,Result previous) {
+         int width = bitmap.getWidth(), height = bitmap.getHeight();
+         Result best = null;
+@@ -368,6 +376,7 @@ public class BoardAnalyzer {
+         int[] canonical=PlacementRecovery.canonicalRegions(regions,n);
+         int[] solution = previous==null?null:KnownPlanRules.suggestions(
+             previous.regions,canonical,previous.solution,previous.fixedColumns,fixed,n);
++        boolean reused=solution!=null;
+         if(solution==null) {
+             long mathStart = System.nanoTime();
+             solution=solve(n,regions,fixed);
+@@ -378,6 +387,7 @@ public class BoardAnalyzer {
+         Result result = new Result();
+         result.size = n;
+         result.mathNanos = solveNanos.get()[0];
++        result.planReused=reused;
+         result.solution = solution;
+         result.regions = canonical;
+         result.fixedColumns = new int[n];
+diff --git a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+index 214bc42..9047ad4 100644
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -92,7 +92,9 @@ public class CatOverlayService extends Service {
+         if(discardScan || verifyingPlacement) return;
+     String progressMessage=intent.getStringExtra("message");
+     if(progressMessage!=null && progressMessage.startsWith("Recognizing screen")) { adGate.forgetPending(); homeGate.forgetPending(); }
+-    showBubble(progressMessage);
++    // Scanning hides the bubble to avoid obscuring the captured board.
++    // Do not flash it again on every automatic polling frame.
++    if(!continuousRunning && !singleAdRecovery && !autoArmed)showBubble(progressMessage);
+ } else if ("com.meowdoku.helper.CAPTURE_STATUS".equals(action)) {
+         if(discardScan) { discardScan=false; scanInProgress=false; return; }
+         String captureMessage=intent.getStringExtra("message");
+@@ -238,6 +240,7 @@ public class CatOverlayService extends Service {
+                     board.goldenFishHeader=intent.getIntExtra("goldenFishHeader",GoldenFishRules.NONE);
+                     board.goldenFishReward=intent.getBooleanExtra("goldenFishReward",false);
+                     board.trayReady=intent.getBooleanExtra("trayReady",false);
++                    board.trayDirect=intent.getBooleanExtra("trayDirect",false);
+                     board.analysisStartMs=intent.getLongExtra("analysisStarted",-1);
+                     board.recognitionMs=intent.getLongExtra("recognitionMs",0);
+                     board.mathMs=intent.getLongExtra("mathMs",0);
+@@ -594,7 +597,8 @@ public class CatOverlayService extends Service {
+             if(adBack.observe(now,detection.backEligible,detection.countdown,false)) {
+                 stalledReveal.interrupt();
+                 showBubble("Attempting Back button...");
+-                AutoPlaceService.backFromAd();
++                DiagnosticReport.adAttempt("Guarded Back");
++                DiagnosticReport.adResult("Guarded Back",AutoPlaceService.backFromAd());
+                 scheduleAdProbe(active,recheck,stop,1200,true);
+                 return;
+             }
+@@ -606,9 +610,12 @@ public class CatOverlayService extends Service {
+                 if(reveal!=null && safeRevealPoint(reveal) && AutoPlaceService.gameVisible()) {
+                     if(bubble!=null)bubble.setVisibility(View.INVISIBLE);
+                     DiagnosticReport.event("One-time stalled playable reveal tap at "+reveal.x+","+reveal.y);
++                    DiagnosticReport.adAttempt("Stalled playable reveal");
+                     if(AutoPlaceService.tapOnce(reveal.x,reveal.y,ok->{
++                        DiagnosticReport.adResult("Stalled playable reveal",ok);
+                         if(active.getAsBoolean())scheduleAdProbe(active,recheck,stop,ok?700:1300,true);
+                     }))return;
++                    DiagnosticReport.adResult("Stalled playable reveal",false);
+                 }
+                 DiagnosticReport.event("Stalled playable reveal withheld; point or foreground not safe");
+             }
+@@ -646,13 +653,17 @@ public class CatOverlayService extends Service {
+         }
+         if(PlayableAdFlow.SKIP.equals(ad.label) || fast) {
+             showBubble("Skipping recognized playable ad...");
++            final String method=ad.label;
++            DiagnosticReport.adAttempt(method);
+             java.util.function.Consumer<Boolean> done=ok->{
++                DiagnosticReport.adResult(method,ok);
+                 if(active.getAsBoolean()) handler.postDelayed(()->watchExpectedStore(active,recheck,stop),500);
+                 else AutoPlaceService.cancelStoreRecovery();
+             };
+             boolean sent=FastPlayableRules.storeBus(ad)?
+                 AutoPlaceService.tapBusSkip(ad.x,ad.y,done):PlayableAdFlow.SKIP.equals(ad.label)?
+                 AutoPlaceService.tapPlayableSkip(ad.x,ad.y,done):AutoPlaceService.tapGenericAdSkip(ad.x,ad.y,done);
++            if(!sent)DiagnosticReport.adResult(method,false);
+             if(!sent) scheduleAdProbe(active,recheck,stop,1000,true);
+             return;
+         }
+@@ -666,16 +677,19 @@ public class CatOverlayService extends Service {
+         else tastyPlayable=false;
+         // Verified ad-exit gestures can also trigger a Play panel. Grant only
+         // the strict short-lived panel lease; never for home or gameplay reveal.
++        final String actionLabel=ad.label;
+         java.util.function.Consumer<Boolean> afterTap=ok->{
+             if(!active.getAsBoolean()) return;
++            if(!home)DiagnosticReport.adResult(actionLabel,ok);
+             if(ok) { transitionTries=0; verificationChecks=0; adWaitStarted=0; }
+             if(ok && reveal) watchFastBadge(active,recheck,stop,5);
+             else if(ok && rapid) handler.postDelayed(()->watchFastBadge(active,recheck,stop,4),450);
+             else scheduleAdProbe(active,recheck,stop,ok?ScreenRecognitionRules.NAVIGATION_SETTLE_MS:1500,true);
+         };
++        if(!home)DiagnosticReport.adAttempt(actionLabel);
+         boolean sent=home || reveal ? AutoPlaceService.tapOnce(ad.x,ad.y,afterTap):
+             AutoPlaceService.tapGenericAdSkip(ad.x,ad.y,afterTap);
+-        if(!sent) scheduleAdProbe(active,recheck,stop,1500,true);
++        if(!sent) {if(!home)DiagnosticReport.adResult(actionLabel,false);scheduleAdProbe(active,recheck,stop,1500,true);}
+     }
+     private void watchPlayout(java.util.function.BooleanSupplier active,Runnable recheck,Runnable stop,long deadline) {
+         handler.postDelayed(()->{
+@@ -722,11 +736,14 @@ public class CatOverlayService extends Service {
+                 if(safeRevealPoint(d.target)&&AutoPlaceService.gameWindowId()==window){
+                     if(bubble!=null)bubble.setVisibility(View.INVISIBLE);
+                     DiagnosticReport.event("Playout transient arrow confirmed at "+d.target.x+","+d.target.y+"; reveal attempts="+playoutGate.attempts());
++                    DiagnosticReport.adAttempt("Playout transient arrow");
+                     if(AutoPlaceService.tapGenericAdSkip(d.target.x,d.target.y,ok->{
++                        DiagnosticReport.adResult("Playout transient arrow",ok);
+                         if(!active.getAsBoolean())return;
+                         if(ok){playoutGate.advanced();DiagnosticReport.event("Playout transient advance dispatched");}
+                         scheduleAdProbe(active,recheck,stop,ok?500:150,true);
+                     }))return;
++                    DiagnosticReport.adResult("Playout transient arrow",false);
+                 }
+                 playoutGate.missing();
+             }
+@@ -740,12 +757,15 @@ public class CatOverlayService extends Service {
+             if(bubble!=null)bubble.setVisibility(View.INVISIBLE);
+             playoutGate.revealed(now);
+             DiagnosticReport.event("Playout blank reveal attempt "+playoutGate.attempts()+" at "+d.stalledReveal.x+","+d.stalledReveal.y);
++            DiagnosticReport.adAttempt("Playout blank reveal");
+             if(AutoPlaceService.tapOnce(d.stalledReveal.x,d.stalledReveal.y,ok->{
++                DiagnosticReport.adResult("Playout blank reveal",ok);
+                 if(active.getAsBoolean()){
+                     if(ok)watchPlayout(active,recheck,stop,android.os.SystemClock.elapsedRealtime()+PlayoutRevealRules.WINDOW_MS);
+                     else scheduleAdProbe(active,recheck,stop,500,true);
+                 }
+             }))return;
++            DiagnosticReport.adResult("Playout blank reveal",false);
+         }
+         showBubble(playoutGate.exhausted()?"Playout reveal limit reached. Watching for exit...":"Playout ad detected. Watching for exit...");
+         scheduleAdProbe(active,recheck,stop,playoutGate.exhausted()?1500:700,true);
+@@ -789,6 +809,7 @@ public class CatOverlayService extends Service {
+ 
+     private void invalidateVerification() {
+         finishFirstCat(VerificationStatistics.Outcome.INTERRUPTED,"Verification stopped or replaced");
++        DiagnosticReport.puzzleInterrupted();
+         verifyingPlacement=false; retryBackoff=false; verificationToken++; resetAdState();
+         verificationBoard=null; recovery=null; changedBoard=null; placementSummary=null; puzzleTiming=null;
+         preflightPending=false; cautiousPreflight=false; fastBatchLives=null; verificationDisabledBatch=false; goldenFishBoard=false; firstRow=-1; firstColumn=-1; firstRecovery=null; firstCatStarted=-1; firstCatMissing=false;
+@@ -818,6 +839,7 @@ public class CatOverlayService extends Service {
+         verificationToken++; verificationChecks=0;
+         verificationBoard=board; changedBoard=null; placementSummary=null;
+         puzzleTiming=new PuzzleTiming(board.size,board.analysisStartMs,android.os.SystemClock.elapsedRealtime(),board.recognitionMs,board.mathMs);
++        DiagnosticReport.puzzleStart(board,PlacementSpeedSettings.get(this));
+         recovery=new PlacementRecovery(board.size,board.regions,board.solution,board.fixedColumns);
+         phase=5; scanInProgress=true; autoArmed=false; navigationTaps=0;
+         // Do not tap from the first recognition. Confirm against a new frame
+@@ -927,6 +949,7 @@ public class CatOverlayService extends Service {
+             }
+             changedBoard=null;
+             if(puzzleTiming!=null)puzzleTiming.scan(board.recognitionMs,board.mathMs);
++            DiagnosticReport.puzzleScan();
+             if(preflightPending) {
+                 // Both independent captures agree on the region partition.
+                 // The newest fixed positions and solution are authoritative.
+@@ -960,6 +983,7 @@ public class CatOverlayService extends Service {
+                 goldenFishBoard=GoldenFishRules.confirmed(previous.goldenFishHeader,board.goldenFishHeader);
+                 if(goldenFishBoard)DiagnosticReport.event("Golden Fish: two stable positive header observations");
+                 preflightPending=false;
++                DiagnosticReport.preflightAccepted(board);
+                 verificationBoard=board;
+                 recovery=new PlacementRecovery(board.size,board.regions,board.solution,board.fixedColumns);
+                 firstRow=HelpRecoveryRules.firstMissing(board.solution);
+@@ -1012,6 +1036,7 @@ public class CatOverlayService extends Service {
+                     String details=why+"; "+firstRecovery.stopDetail()+"fixed="+java.util.Arrays.toString(board.fixedColumns)+
+                         "; solution="+java.util.Arrays.toString(board.solution);
+                     DiagnosticReport.event("First-cat STOP: "+details);
++                    if(outcome==VerificationStatistics.Outcome.SAFETY_ANOMALY)DiagnosticReport.placementAnomaly();
+                     finishFirstCat(outcome,details);
+                     askForHelp("First cat not accepted or board/lives changed — please check the board",true);return;
+                 }
+@@ -1040,6 +1065,7 @@ public class CatOverlayService extends Service {
+             int before=recovery.confirmedCount();
+             int[] missing=recovery.missing(board.fixedColumns);
+             if(missing==null) {
++                DiagnosticReport.placementAnomaly();
+                 askForHelp("Unexpected cat placement — please check the board",true);
+                 return;
+             }
+@@ -1051,6 +1077,7 @@ public class CatOverlayService extends Service {
+             // If a fast batch lost a life, do not blindly repeat any
+             // remaining gestures. The last-chance detector still runs first.
+             if(!goldenFishBoard && fastBatchLives!=null && !BoardReadyRules.livesUnchanged(fastBatchLives,board.lives)) {
++                DiagnosticReport.placementAnomaly();
+                 askForHelp("Life counter changed during batch — please check the board",true);return;
+             }
+             boolean progressed=recovery.confirmedCount()>before;
+@@ -1077,6 +1104,7 @@ public class CatOverlayService extends Service {
+             finishFirstCat(VerificationStatistics.Outcome.ACCEPTED,"Verified completion");
+         }
+         if(puzzleTiming!=null) {
++            DiagnosticReport.puzzleCompleted(puzzleTiming.elapsed(now));
+             statistics.puzzle(puzzleTiming.elapsed(now),fastBatchLives!=null && !verificationDisabledBatch,verificationDisabledBatch);
+             DiagnosticReport.puzzleTiming(puzzleTiming.completed(now));
+         }
+@@ -1128,11 +1156,11 @@ public class CatOverlayService extends Service {
+         } else if(puzzleTiming!=null) {
+             puzzleTiming.remainingBatchStarted(android.os.SystemClock.elapsedRealtime());
+         }
++        DiagnosticReport.batch(columns,PlacementSpeedSettings.get(this));
+         if(AutoPlaceService.start(xs,ys,first,placed->{
+             if(!verifyingPlacement || token!=verificationToken) return;
+-            setCatState(R.drawable.cat_solved);
+-            sadReset=()->{sadReset=null;setCatState(R.drawable.cat_happy);};
+-            handler.postDelayed(sadReset,220);
++            // Keep the celebratory animation running for the entire batch.
++            // Per-cat gesture callbacks no longer restart the artwork.
+         },()->{
+             // Gesture completion (or interruption) is not proof of placement.
+             // An explicit stop invalidates the token before cancelling gestures.
+@@ -1507,17 +1535,30 @@ public class CatOverlayService extends Service {
+             }
+         });
+         android.widget.TextView speedLabel=new android.widget.TextView(this);
+-        speedLabel.setText("Cat placement speed");
++        speedLabel.setText("Cat placement speed: "+PlacementSpeedSettings.get(this)+"×");
+         menu.addView(speedLabel);
+-        android.widget.RadioGroup speeds=new android.widget.RadioGroup(this);
+-        String[] labels={"Normal (1x)","Fast (3x)","Turbo (6x)"};
+-        for(int i=0;i<3;i++){
+-            android.widget.RadioButton choice=new android.widget.RadioButton(this);
+-            choice.setId(100+i); choice.setText(labels[i]); speeds.addView(choice);
+-        }
+-        speeds.check(100+getSharedPreferences("detective",0).getInt("speed",0));
+-        speeds.setOnCheckedChangeListener((g,id)->getSharedPreferences("detective",0).edit().putInt("speed",id-100).apply());
++        android.widget.SeekBar speeds=new android.widget.SeekBar(this);
++        speeds.setMax(5);
++        speeds.setProgress(PlacementSpeedSettings.get(this)-1);
++        speeds.setContentDescription("Cat placement speed, 1 to 6 times");
++        speeds.setTickMark(getDrawable(R.drawable.speed_tick));
+         menu.addView(speeds);
++        android.widget.LinearLayout marks=new android.widget.LinearLayout(this);
++        marks.setOrientation(android.widget.LinearLayout.HORIZONTAL);
++        for(int i=1;i<=6;i++) {
++            android.widget.TextView mark=new android.widget.TextView(this);
++            mark.setText(i+"×");mark.setGravity(Gravity.CENTER);mark.setTextSize(12);
++            marks.addView(mark,new android.widget.LinearLayout.LayoutParams(0,-2,1));
++        }
++        menu.addView(marks);
++        speeds.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
++            public void onProgressChanged(android.widget.SeekBar bar,int value,boolean fromUser) {
++                speedLabel.setText("Cat placement speed: "+(value+1)+"×");
++                if(fromUser)PlacementSpeedSettings.set(CatOverlayService.this,value+1);
++            }
++            public void onStartTrackingTouch(android.widget.SeekBar bar){}
++            public void onStopTrackingTouch(android.widget.SeekBar bar){}
++        });
+         auto.setOnCheckedChangeListener((button, enabled) -> {
+             autoPlace=enabled;
+             if (!enabled) {
+@@ -1687,9 +1728,12 @@ public class CatOverlayService extends Service {
+     }
+ 
+     private Runnable sadReset;
++    private int currentCatResource;
+     private void setCatState(int resource) {
+         if (sadReset != null) { handler.removeCallbacks(sadReset); sadReset = null; }
+         if(cat==null)return;
++        if(currentCatResource==resource){DiagnosticReport.animation(false);return;}
++        currentCatResource=resource;DiagnosticReport.animation(true);
+         // Keep normal animated art; badge is drawn independently.
+         for (android.graphics.drawable.Drawable d : cat.getCompoundDrawables()) {
+             if (d instanceof android.graphics.drawable.Animatable) ((android.graphics.drawable.Animatable)d).stop();
+@@ -1812,8 +1856,9 @@ public class CatOverlayService extends Service {
+ 
+     private void showBubble(String message) {
+         if (message == null || bubble == null) return;
++        if(message.equals(lastStatus) && bubble.getVisibility()==View.VISIBLE)return;
++        if(!message.equals(lastStatus))DiagnosticReport.event(message);
+         lastStatus=message;
+-        DiagnosticReport.event(message);
+         if (hideBubble != null) handler.removeCallbacks(hideBubble);
+         bubble.setText(message);
+         positionBubble();
+diff --git a/app/src/main/java/com/meowdoku/helper/CatTrayRules.java b/app/src/main/java/com/meowdoku/helper/CatTrayRules.java
+index b8bd9dd..5b3f224 100644
+--- a/app/src/main/java/com/meowdoku/helper/CatTrayRules.java
++++ b/app/src/main/java/com/meowdoku/helper/CatTrayRules.java
+@@ -6,15 +6,20 @@ import java.util.function.IntBinaryOperator;
+  * A positive reading is a scheduling/size hint, never authority to tap. */
+ final class CatTrayRules {
+     static final int LOADING_SCREEN=-2;
+-    static final String LOADING_STATUS="Puzzle loading: grey cat tray";
++    static final String LOADING_STATUS="Puzzle loading: cat tray preparing";
+     static final long POLL_MS=125, PREFLIGHT_SETTLE_MS=125;
+     enum State { NONE, LOADING, READY }
+     static final class Reading {
+         final State state;
+-        final int size;
++        final int size,grey,colored,completed;
++        final boolean progressive;
+         final double bodyY,pitch;
+         Reading(State state,int size,double bodyY,double pitch) {
++            this(state,size,bodyY,pitch,state==State.LOADING?size:0,state==State.READY?size:0,0,false);
++        }
++        Reading(State state,int size,double bodyY,double pitch,int grey,int colored,int completed,boolean progressive) {
+             this.state=state;this.size=size;this.bodyY=bodyY;this.pitch=pitch;
++            this.grey=grey;this.colored=colored;this.completed=completed;this.progressive=progressive;
+         }
+         static final Reading NONE=new Reading(State.NONE,0,0,0);
+     }
+@@ -53,8 +58,30 @@ final class CatTrayRules {
+         }
+         return false;
+     }
++    private static boolean dark(int p){return max(p)<145;}
++    // Completed cat has dark ears and face, a pale muzzle and a coloured
++    // region dot at lower right. It is not a plain filled silhouette.
++    private static boolean face(int w,int h,IntBinaryOperator pixel,double x,double y,double pitch) {
++        double ey=y-.35*pitch;
++        if(!dark(at(w,h,pixel,x-.18*pitch,ey)) ||
++           !dark(at(w,h,pixel,x+.18*pitch,ey)) ||
++           !white(at(w,h,pixel,x,ey)))return false;
++        int darkCount=0,lightCount=0;
++        for(double dx:new double[]{-.22,-.1,0,.1,.22}) {
++            for(double dy:new double[]{-.15,0,.17,.30}) {
++                int p=at(w,h,pixel,x+dx*pitch,y+dy*pitch);
++                if(dark(p))darkCount++;
++                if(min(p)>175 && max(p)-min(p)<45)lightCount++;
++            }
++        }
++        boolean dot=colored(at(w,h,pixel,x+.33*pitch,y+.27*pitch)) ||
++            colored(at(w,h,pixel,x+.30*pitch,y+.35*pitch));
++        return darkCount>=3 && lightCount>=3 && dot &&
++            white(at(w,h,pixel,x,y+.54*pitch));
++    }
+     private static boolean extraHead(int w,int h,IntBinaryOperator pixel,double x,double y,double pitch) {
+         if(x-pitch*.5<0 || x+pitch*.5>=w)return false;
++        if(face(w,h,pixel,x,y,pitch))return true;
+         boolean body=ink(at(w,h,pixel,x,y)) &&
+             ink(at(w,h,pixel,x-pitch*.17,y)) &&
+             ink(at(w,h,pixel,x+pitch*.17,y));
+@@ -71,21 +98,28 @@ final class CatTrayRules {
+     }
+     private static Reading row(int w,int h,IntBinaryOperator pixel,int n,double y,double pitch) {
+         double left=(w-1)*.5-(n-1)*pitch*.5;
+-        int gray=0,color=0,ears=0,bottom=0,body=0;
+-        // Quickly reject wrong alignment before the complete silhouette pass.
++        int gray=0,color=0,completed=0,ears=0,bottom=0,body=0;
++        boolean nonGreySeen=false,progressive=true;
++        // Completed faces cluster at the start but ordinary colour order is
++        // irrelevant: the game reorders the tray after every placement.
+         for(int i:new int[]{0,n/2,n-1}) {
+             double x=left+i*pitch;
+-            if(!ink(at(w,h,pixel,x,y)))return Reading.NONE;
++            if(!ink(at(w,h,pixel,x,y)) && !face(w,h,pixel,x,y,pitch))return Reading.NONE;
+             if(i<n-1 && !white(at(w,h,pixel,x+pitch*.5,y)))return Reading.NONE;
+         }
+         for(int i=0;i<n;i++) {
+             double x=left+i*pitch;
++            if(i<n-1 && !white(at(w,h,pixel,x+pitch*.5,y)))return Reading.NONE;
++            if(face(w,h,pixel,x,y,pitch)) {
++                completed++;ears++;bottom++;body++;
++                if(gray+color>0)progressive=false;
++                continue;
++            }
+             int c=at(w,h,pixel,x,y);
+-            if(grey(c))gray++;else if(colored(c))color++;else return Reading.NONE;
++            if(grey(c)){gray++;if(nonGreySeen)progressive=false;}
++            else if(colored(c)){color++;nonGreySeen=true;}
++            else return Reading.NONE;
+             if(ink(at(w,h,pixel,x-.17*pitch,y)) && ink(at(w,h,pixel,x+.17*pitch,y)))body++;
+-            if(i<n-1 && !white(at(w,h,pixel,x+pitch*.5,y)))return Reading.NONE;
+-            // Both raised ears and the white center notch; rectangles,
+-            // circular badges and regular board tiles do not meet this test.
+             double ey=y-.35*pitch;
+             boolean ear=ink(at(w,h,pixel,x-.18*pitch,ey)) &&
+                 ink(at(w,h,pixel,x+.18*pitch,ey)) &&
+@@ -96,11 +130,13 @@ final class CatTrayRules {
+             if(beneath)bottom++;
+         }
+         if(body<n-1 || ears<Math.max(5,n-2) || bottom<n-2)return Reading.NONE;
+-        if(gray!=n && color!=n)return Reading.NONE; // partial/transition: ordinary recognition
++        // Even an unusual mixed order is non-actionable if genuine grey
++        // silhouettes remain. Only the observed right-to-left sequence
++        // qualifies for speculative preparation.
+         // Never count just the inner 7–10 heads of a longer centered tray.
+         if(n<12 && (extraHead(w,h,pixel,left-pitch,y,pitch) ||
+             extraHead(w,h,pixel,left+n*pitch,y,pitch)))return Reading.NONE;
+-        return new Reading(gray==n?State.LOADING:State.READY,n,y,pitch);
++        return new Reading(gray>0?State.LOADING:State.READY,n,y,pitch,gray,color,completed,progressive && gray>0 && color>0);
+     }
+     static Reading inspect(int w,int h,IntBinaryOperator pixel) {
+         if(w<300 || h<=w)return Reading.NONE;
+diff --git a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+index d68e7bf..8d6628e 100644
+--- a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
++++ b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+@@ -23,18 +23,43 @@ final class DiagnosticReport {
+     private static final ArrayDeque<String> events=new ArrayDeque<>();
+     private static final PuzzleTiming.History timings=new PuzzleTiming.History();
+     private static final ScreenStateTiming screenTimings=new ScreenStateTiming();
++    private static PerformanceDiagnostics performance=new PerformanceDiagnostics();
+     private static final String HISTORY_PREFS="detective-run-history";
+     private static final String HISTORY_KEY="last-run-text-v73";
+     private static String previousRun="";
+     static synchronized void screenState(ScreenStateTiming.State state) {
+-        if(sessionOpen && monitoring)screenTimings.state(state,SystemClock.elapsedRealtime());
++        if(sessionOpen && monitoring){long now=SystemClock.elapsedRealtime();screenTimings.state(state,now);performance.screen(state,now);}
+     }
+     static synchronized void screenWork(ScreenStateTiming.Work work,long ms) {
+         if(sessionOpen && monitoring)screenTimings.work(work,ms);
+     }
+-    static synchronized void trayFrame(CatTrayRules.State state) {
+-        if(sessionOpen && monitoring)screenTimings.trayFrame(state);
++    static synchronized void trayFrame(CatTrayRules.Reading tray) {
++        if(sessionOpen && monitoring){screenTimings.trayFrame(tray.state);performance.tray(tray,SystemClock.elapsedRealtime());}
+     }
++    static synchronized void preparation(boolean ok,long ms){if(sessionOpen&&monitoring)performance.preparation(ok,ms);}
++    static synchronized void preparedReuse(boolean ok){if(sessionOpen&&monitoring)performance.preparedReuse(ok);}
++    static synchronized void boardAttempt(CatTrayRules.Reading tray,BoardAnalyzer.Result board){
++        if(sessionOpen&&monitoring)performance.boardAttempt(tray.size,board==null?0:board.size,
++            tray.state==CatTrayRules.State.READY,board!=null&&board.trayDirect,tray.state==CatTrayRules.State.READY);
++    }
++    static synchronized void preflightAttempt(CatTrayRules.Reading tray,BoardAnalyzer.Result board){
++        if(sessionOpen&&monitoring&&tray.state==CatTrayRules.State.READY&&board==null)event("Ready tray "+tray.size+" but preflight grid locator failed");
++    }
++    private static int fixed(BoardAnalyzer.Result b){int n=0;if(b.fixedColumns!=null)for(int c:b.fixedColumns)if(c>=0)n++;return n;}
++    static synchronized void puzzleStart(BoardAnalyzer.Result board,int speed){if(sessionOpen)performance.start(board.size,speed,board.trayDirect,fixed(board));}
++    static synchronized void preflightAccepted(BoardAnalyzer.Result board){if(sessionOpen)performance.preflight(fixed(board));}
++    static synchronized void puzzleScan(){if(sessionOpen)performance.scan();}
++    static synchronized void batch(int[] columns,int speed){if(sessionOpen)performance.batch(columns,speed);}
++    static synchronized void gesture(int speed,int outcome){if(sessionOpen)performance.gesture(speed,outcome);}
++    static synchronized void placementAnomaly(){if(sessionOpen)performance.anomaly();}
++    static synchronized void puzzleCompleted(long ms){if(sessionOpen)performance.completed(ms);}
++    static synchronized void puzzleInterrupted(){if(sessionOpen)performance.interrupted();}
++    static synchronized void freshFrame(long timestamp){if(sessionOpen&&monitoring)performance.fresh(timestamp,SystemClock.elapsedRealtime());}
++    static synchronized void captureMiss(){if(sessionOpen&&monitoring)performance.captureMiss();}
++    static synchronized void animation(boolean changed){if(sessionOpen)performance.animation(changed);}
++    static synchronized void adAttempt(String label){if(sessionOpen&&monitoring)performance.adAttempt(label,SystemClock.elapsedRealtime());}
++    static synchronized void adResult(String label,boolean ok){if(sessionOpen&&monitoring)performance.adResult(label,ok,SystemClock.elapsedRealtime());}
++
+     static synchronized void trayResult(boolean direct) {
+         if(sessionOpen && monitoring)screenTimings.trayResult(direct);
+     }
+@@ -49,6 +74,7 @@ final class DiagnosticReport {
+             .append("Completed puzzles: ").append(completed).append("\n")
+             .append("Last status: ").append(status).append("\n")
+             .append(screenTimings.report(SystemClock.elapsedRealtime()))
++            .append(performance.report(SystemClock.elapsedRealtime()))
+             .append("\nLast 10 completed puzzle timings:\n").append(timings.report())
+             .append("\nRecent decisions:\n");
+         for(String e:events)text.append(e).append('\n');
+@@ -92,6 +118,10 @@ final class DiagnosticReport {
+             status,completed,cachedCapture,cachedAccess,reason);
+     }
+     private static Bitmap lastFrame, boardFrame;
++    // Two low-resolution prior permitted frames, spaced at least one second
++    // apart. RAM only; not used for recognition or gestures.
++    private static final ArrayDeque<Bitmap> priorFrames=new ArrayDeque<>();
++    private static long lastPriorAt=-1;
+     private static String boardPlan="No verified placement plan";
+     static synchronized void plan(Bitmap b,BoardAnalyzer.Result result) {
+         if(!monitoring || b==null || result==null)return;
+@@ -103,6 +133,7 @@ final class DiagnosticReport {
+             }
+         } catch(RuntimeException | OutOfMemoryError ignored){}
+         boardPlan="Grid: "+result.size+"x"+result.size+
++            "\nGrid method: "+(result.trayDirect?"direct tray size":result.trayReady?"tray fallback":"conventional/known geometry")+"; reused plan: "+result.planReused+
+             "\nGolden Fish header: "+result.goldenFishHeader+"; reward: "+result.goldenFishReward+
+             "\nRegions: "+Arrays.toString(result.regions)+
+             "\nExisting cats: "+Arrays.toString(result.fixedColumns)+
+@@ -117,23 +148,26 @@ final class DiagnosticReport {
+     // or a new overlay session explicitly begins.
+     static synchronized void monitor(boolean active) {
+         boolean next=sessionOpen && active;
+-        if(monitoring && !next)screenTimings.state(ScreenStateTiming.State.IDLE,SystemClock.elapsedRealtime());
++        if(monitoring && !next){screenTimings.state(ScreenStateTiming.State.IDLE,SystemClock.elapsedRealtime());performance.screen(ScreenStateTiming.State.IDLE,SystemClock.elapsedRealtime());}
+         else if(!monitoring && next)screenTimings.state(ScreenStateTiming.State.RECOGNIZING,SystemClock.elapsedRealtime());
+         monitoring=next;
+     }
+     static synchronized void endSession(Context context,int completed,String status) {
+         screenTimings.state(ScreenStateTiming.State.IDLE,SystemClock.elapsedRealtime());
++        performance.screen(ScreenStateTiming.State.IDLE,SystemClock.elapsedRealtime());
+         checkpoint(context,completed,status);
+         monitoring=false;sessionOpen=false;clearCache();
+     }
+     private static void clearCache() {
+         if(lastFrame!=null){lastFrame.recycle();lastFrame=null;}
+         if(boardFrame!=null){boardFrame.recycle();boardFrame=null;}
++        while(!priorFrames.isEmpty())priorFrames.removeFirst().recycle();
++        lastPriorAt=-1;
+         boardPlan="No verified placement plan";
+         lastFrameAt=-1;lastPlanAt=-1;lastRecognitionAt=-1;recognition="No recognition yet";
+         lastFrameSource="No permitted frame";
+         cachedCapture="Capture state not observed";cachedAccess="Accessibility state not observed";
+-        events.clear();timings.clear();screenTimings.clear();
++        events.clear();timings.clear();screenTimings.clear();performance=new PerformanceDiagnostics();
+     }
+     static synchronized void event(String s) {
+         if(!sessionOpen || s==null)return;
+@@ -181,7 +215,20 @@ final class DiagnosticReport {
+             if(!b.isRecycled())b.recycle();
+             return;
+         }
+-        if(lastFrame!=null)lastFrame.recycle();
++        if(lastFrame!=null) {
++            if(lastPriorAt<0 || lastFrameAt-lastPriorAt>=1000) {
++                try {
++                    int w=Math.min(720,lastFrame.getWidth()),h=Math.max(1,lastFrame.getHeight()*w/lastFrame.getWidth());
++                    Bitmap small=Bitmap.createScaledBitmap(lastFrame,w,h,true);
++                    if(small==lastFrame)small=lastFrame.copy(Bitmap.Config.ARGB_8888,false);
++                    if(small!=null){
++                        if(priorFrames.size()>=2)priorFrames.removeFirst().recycle();
++                        priorFrames.addLast(small);lastPriorAt=lastFrameAt;
++                    }
++                }catch(RuntimeException | OutOfMemoryError ignored){}
++            }
++            lastFrame.recycle();
++        }
+         lastFrame=b;lastFrameAt=SystemClock.elapsedRealtime();lastFrameSource=source;
+     }
+     static synchronized void save(Context context,Bitmap fresh,String frameState,String status,int completed,
+@@ -206,6 +253,11 @@ final class DiagnosticReport {
+         try {if(boardFrame!=null)before=boardFrame.copy(Bitmap.Config.ARGB_8888,false);}
+         catch(RuntimeException | OutOfMemoryError ignored){}
+         final Bitmap planImage=before;
++        final java.util.ArrayList<Bitmap> previousImages=new java.util.ArrayList<>(2);
++        for(Bitmap prior:priorFrames)try {
++            Bitmap copy=prior.copy(Bitmap.Config.ARGB_8888,false);
++            if(copy!=null)previousImages.add(copy);
++        }catch(RuntimeException | OutOfMemoryError ignored){}
+         String version="unknown";
+         try {version=app.getPackageManager().getPackageInfo(app.getPackageName(),0).versionName;}
+         catch(Exception ignored){}
+@@ -214,11 +266,13 @@ final class DiagnosticReport {
+         body.append("Reason: ").append(reason).append('\n');
+         body.append("Completed puzzles: ").append(completed).append("\nLast helper status: ").append(status).append('\n');
+         body.append(captureState).append('\n').append(accessState).append('\n').append(source).append('\n');
++        body.append("Prior permitted frame thumbnails: ").append(previousImages.size()).append(" (oldest first; RAM ring, not live screenshots)\n");
+         body.append("Last recognition age: ").append(lastRecognitionAt<0?"none":(now-lastRecognitionAt)+" ms").append("\n");
+         body.append("Last board plan age: ").append(lastPlanAt<0?"none":(now-lastPlanAt)+" ms").append("\n");
+         body.append("\nFirst-cat verification setting: ").append(FirstCatSettings.enabled(app)?"ON":"OFF").append('\n');
+         body.append(VerificationStatistics.get(app).report()).append("\n");
+         body.append(screenTimings.report(now)).append("\n");
++        body.append(performance.report(now)).append("\n");
+         if(!previousRun.isEmpty())body.append("Previous saved overlay session (text only):\n").append(previousRun).append("\n");
+         body.append(boardPlan).append("\n").append(recognition).append("\nLast 10 completed puzzle timings:\n").append(timings.report()).append("\nRecent decisions:\n");
+         for(String e:events)body.append(e).append('\n');
+@@ -229,11 +283,11 @@ final class DiagnosticReport {
+                 if(!dir.isDirectory() && !dir.mkdirs())throw new java.io.IOException("Cannot create local report directory");
+                 temp=new File(dir,base+".tmp");
+                 try {
+-                    writeZip(temp,body.toString(),planImage,image);
++                    writeZip(temp,body.toString(),planImage,image,previousImages);
+                 } catch(Exception | OutOfMemoryError imageError) {
+                     // Image compression must never prevent the useful text log
+                     // from being saved. Rewrite the temporary ZIP from scratch.
+-                    writeZip(temp,body.toString()+"\nImage write failed; recovered metadata-only report. "+imageError.getClass().getSimpleName()+"\n",null,null);
++                    writeZip(temp,body.toString()+"\nImage write failed; recovered metadata-only report. "+imageError.getClass().getSimpleName()+"\n",null,null,java.util.Collections.emptyList());
+                 }
+                 synchronized(DiagnosticReport.class) {
+                     if(!temp.renameTo(new File(dir,base+".zip")))throw new java.io.IOException("Report rename failed");
+@@ -252,10 +306,11 @@ final class DiagnosticReport {
+             } finally {
+                 if(image!=null)image.recycle();
+                 if(planImage!=null)planImage.recycle();
++                for(Bitmap prior:previousImages)prior.recycle();
+             }
+         });
+     }
+-    private static void writeZip(File file,String body,Bitmap plan,Bitmap image) throws java.io.IOException {
++    private static void writeZip(File file,String body,Bitmap plan,Bitmap image,java.util.List<Bitmap> prior) throws java.io.IOException {
+         try(ZipOutputStream zip=new ZipOutputStream(new FileOutputStream(file))) {
+             zip.putNextEntry(new ZipEntry("report.txt"));
+             zip.write(body.getBytes(StandardCharsets.UTF_8));zip.closeEntry();
+@@ -264,6 +319,11 @@ final class DiagnosticReport {
+                 if(!plan.compress(Bitmap.CompressFormat.PNG,100,zip))throw new java.io.IOException("Board PNG write failed");
+                 zip.closeEntry();
+             }
++            for(int i=0;i<prior.size();i++){
++                zip.putNextEntry(new ZipEntry("prior-"+(i+1)+".png"));
++                if(!prior.get(i).compress(Bitmap.CompressFormat.PNG,100,zip))throw new java.io.IOException("Prior PNG write failed");
++                zip.closeEntry();
++            }
+             if(image!=null) {
+                 zip.putNextEntry(new ZipEntry("screen.png"));
+                 if(!image.compress(Bitmap.CompressFormat.PNG,100,zip))throw new java.io.IOException("PNG write failed");
+diff --git a/app/src/main/java/com/meowdoku/helper/MainActivity.java b/app/src/main/java/com/meowdoku/helper/MainActivity.java
+index 4979fc4..4dc6dac 100644
+--- a/app/src/main/java/com/meowdoku/helper/MainActivity.java
++++ b/app/src/main/java/com/meowdoku/helper/MainActivity.java
+@@ -54,6 +54,21 @@ public class MainActivity extends Activity {
+         version.setPadding(0, 0, 0, 18);
+         layout.addView(version);
+ 
++        Button openGame = new Button(this);
++        openGame.setText("Open Meowdoku");
++        layout.addView(openGame);
++        openGame.setOnClickListener(v -> {
++            Intent launch=getPackageManager().getLaunchIntentForPackage(StoreExitRules.GAME);
++            if(launch==null) {
++                android.widget.Toast.makeText(this,"Meowdoku is not installed or cannot be opened.",android.widget.Toast.LENGTH_LONG).show();
++                return;
++            }
++            try { startActivity(launch); }
++            catch(RuntimeException e) {
++                android.widget.Toast.makeText(this,"Unable to open Meowdoku.",android.widget.Toast.LENGTH_SHORT).show();
++            }
++        });
++
+         TextView info = new TextView(this);
+         info.setTextSize(17);
+         info.setText("Enable the floating cat, open Meowdoku, and tap the cat to scan.");
+diff --git a/app/src/main/java/com/meowdoku/helper/PerformanceDiagnostics.java b/app/src/main/java/com/meowdoku/helper/PerformanceDiagnostics.java
+new file mode 100644
+index 0000000..4cb61fd
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/PerformanceDiagnostics.java
+@@ -0,0 +1,157 @@
++package com.meowdoku.helper;
++
++import java.util.LinkedHashMap;
++import java.util.Arrays;
++
++/** Fixed-size counters. All callers synchronize through DiagnosticReport.
++ * A completed gesture is NOT necessarily an accepted game placement. */
++final class PerformanceDiagnostics {
++    private final long[][] sizes=new long[13][9], speeds=new long[7][11];
++    private final LinkedHashMap<String,long[]> ads=new LinkedHashMap<>();
++    private long trayPartial,trayCompletedFrames,trayUnusual,loadingSince=-1,loadingTime,loadingRuns;
++    private long prepareAttempts,prepareSuccess,prepareMs,preparedUsed,preparedRejected;
++    private long lastImage=-1,lastFrame=-1,fresh,duplicates,misses,intervals,intervalMs;
++    private long animationChanges,animationSuppressed,adSince=-1,adEpisodes,adMs,adPartial;
++    private String lastAd="";
++    private long adWaitMs,adActiveMs,adPhaseSince=-1;
++    private boolean adActive;
++    private int size,speed,initial,scans;
++    private boolean direct,mixed;
++    private int plannedRows;
++    private long unresolved,aborted,mixedCompleted,unknownLocatorMiss;
++    private int lastGrey,lastColored,lastCompleted,lastSize;
++
++    void tray(CatTrayRules.Reading r,long now) {
++        if(r.state!=CatTrayRules.State.NONE) {
++            lastGrey=r.grey;lastColored=r.colored;lastCompleted=r.completed;lastSize=r.size;
++        }
++        if(r.completed>0)trayCompletedFrames++;
++        if(r.state==CatTrayRules.State.LOADING) {
++            if(loadingSince<0)loadingSince=now;
++            if(r.grey>0 && r.colored>0){trayPartial++;if(!r.progressive)trayUnusual++;}
++        } else {
++            if(r.state==CatTrayRules.State.READY && loadingSince>=0) {
++                loadingRuns++;loadingTime+=Math.max(0,now-loadingSince);
++            }
++            loadingSince=-1;
++        }
++    }
++    void preparation(boolean success,long ms){prepareAttempts++;if(success)prepareSuccess++;prepareMs+=ms;}
++    void preparedReuse(boolean reused){if(reused)preparedUsed++;else preparedRejected++;}
++    void boardAttempt(int hintedSize,int actualSize,boolean ready,boolean direct,boolean fallback) {
++        if(actualSize>=7 && actualSize<=12) {
++            long[] a=sizes[actualSize];a[direct?0:fallback?1:2]++;
++        } else if(ready && hintedSize>=7 && hintedSize<=12)sizes[hintedSize][3]++;
++        else unknownLocatorMiss++;
++    }
++    void start(int n,int multiplier,boolean trayDirect,int fixed){
++        interrupted();
++        size=n;speed=PlacementSpeedRules.clamp(multiplier);initial=fixed;direct=trayDirect;
++        scans=0;mixed=false;plannedRows=0;
++    }
++    void scan(){if(size>0)scans++;}
++    void preflight(int fixed){if(size>0){initial=fixed;}}
++    void batch(int[] columns,int multiplier){
++        if(size==0)return;
++        int m=PlacementSpeedRules.clamp(multiplier);
++        if(m!=speed)mixed=true;
++        for(int row=0;row<columns.length;row++)if(columns[row]>=0) {
++            speeds[m][3]++;
++            if((plannedRows&(1<<row))!=0)speeds[m][4]++;
++            plannedRows|=1<<row;
++        }
++    }
++    void gesture(int multiplier,int outcome) {
++        int m=PlacementSpeedRules.clamp(multiplier);
++        if(size>0 && m!=speed)mixed=true;
++        speeds[m][outcome==0?0:outcome==1?1:2]++;
++    }
++    void anomaly(){if(size>0){unresolved++;if(!mixed)speeds[speed][8]++;}}
++    void completed(long ms) {
++        if(size<7 || size>12)return;
++        long[] a=sizes[size];a[4]++;a[5]+=Math.max(0,ms);if(direct)a[6]++;if(initial>0)a[7]++;a[8]+=initial;
++        if(mixed)mixedCompleted++;
++        else {
++            long[] b=speeds[speed];b[5]++;b[6]+=Math.max(0,ms);b[7]+=Math.max(0,size-initial);b[9]+=scans;
++        }
++        size=0;
++    }
++    void interrupted(){if(size>0){aborted++;if(!mixed)speeds[speed][10]++;}size=0;}
++    void fresh(long timestamp,long now) {
++        fresh++;
++        if(lastImage==timestamp)duplicates++;
++        if(lastFrame>=0){intervals++;intervalMs+=Math.max(0,now-lastFrame);}
++        lastImage=timestamp;lastFrame=now;
++    }
++    void captureMiss(){misses++;}
++    void animation(boolean changed){if(changed)animationChanges++;else animationSuppressed++;}
++    private long[] ad(String label) {
++        if(!ads.containsKey(label) && ads.size()>=24)label="Other methods";
++        return ads.computeIfAbsent(label,k->new long[4]);
++    }
++    void adAttempt(String label,long now) {
++        ad(label)[0]++;lastAd=label;adPhase(true,now);
++    }
++    void adResult(String label,boolean completed,long now) {
++        ad(label)[completed?1:2]++;adPhase(false,now);
++    }
++    void adPhase(boolean active,long now) {
++        if(adSince<0)return;
++        if(adPhaseSince>=0){
++            if(adActive)adActiveMs+=Math.max(0,now-adPhaseSince);
++            else adWaitMs+=Math.max(0,now-adPhaseSince);
++        }
++        adActive=active;adPhaseSince=now;
++    }
++    void screen(ScreenStateTiming.State state,long now) {
++        if(state==ScreenStateTiming.State.AD && adSince<0) {
++            adSince=now;adPhaseSince=now;adActive=false;lastAd="";
++        } else if(adSince>=0 && (state==ScreenStateTiming.State.PUZZLE ||
++                state==ScreenStateTiming.State.LOADING || state==ScreenStateTiming.State.HOME ||
++                state==ScreenStateTiming.State.NAVIGATION || state==ScreenStateTiming.State.IDLE)) {
++            adPhase(false,now);
++            if(state==ScreenStateTiming.State.IDLE)adPartial++;
++            else {
++                adEpisodes++;adMs+=Math.max(0,now-adSince);
++                if(!lastAd.isEmpty())ad(lastAd)[3]++;
++            }
++            adSince=-1;adPhaseSince=-1;
++        }
++    }
++    private static String mean(long total,long count){return count==0?"n/a":Long.toString(total/count);}
++    String report(long now) {
++        StringBuilder b=new StringBuilder("Extended session performance (v0.75):\n");
++        b.append("Last confident tray: size=").append(lastSize).append(", grey=").append(lastGrey)
++            .append(", colored=").append(lastColored).append(", completed=").append(lastCompleted)
++            .append("; partial frames=").append(trayPartial).append("; unusual mixed frames=").append(trayUnusual)
++            .append("; completed-face frames=").append(trayCompletedFrames)
++            .append("; observed loading-to-ready episodes=").append(loadingRuns)
++            .append("; mean observed loading ms=").append(mean(loadingTime,loadingRuns)).append('\n');
++        b.append("Early math preparation: attempts=").append(prepareAttempts).append("; valid plans=").append(prepareSuccess)
++            .append("; work ms=").append(prepareMs).append("; fresh-plan reuses=").append(preparedUsed)
++            .append("; fresh validation rejected=").append(preparedRejected).append('\n');
++        b.append("Per size: direct / tray fallback / no-tray locator successes / hinted misses / solved / mean solve ms / solved direct / puzzles with preplaced cats / preplaced cats\n");
++        for(int n=7;n<=12;n++){
++            long[] a=sizes[n];b.append(n).append("x").append(n).append(": ");
++            for(int i=0;i<9;i++)b.append(i==5?mean(a[5],a[4]):a[i]).append(i==8?"\n":" / ");
++        }
++        b.append("Unclassified locator misses: ").append(unknownLocatorMiss).append('\n');
++        b.append("Per multiplier: gesture attempts / gesture completed / cancelled or rejected / planned targets / repeat targets / solved / mean solve ms / verified new cats in completed puzzles / safety anomalies / additional verified scans / interrupted puzzles\n");
++        for(int m=1;m<=6;m++){
++            long[] a=speeds[m];b.append(m).append("x: ");
++            for(int i=0;i<11;i++)b.append(i==6?mean(a[6],a[5]):a[i]).append(i==10?"\n":" / ");
++        }
++        b.append("Mixed-speed completed puzzles (excluded from per-speed solve totals): ").append(mixedCompleted)
++            .append("; interrupted puzzles=").append(aborted).append("; placement safety anomalies=").append(unresolved).append('\n');
++        b.append("Repeat targets are recovery attempts, not proof a previous tap failed; gesture completion is not game verification.\n");
++        b.append("Ad episodes with observed exit=").append(adEpisodes).append("; mean episode ms=").append(mean(adMs,adEpisodes))
++            .append("; interrupted=").append(adPartial).append("; waiting/probing ms=").append(adWaitMs+(adSince>=0&&!adActive?Math.max(0,now-adPhaseSince):0))
++            .append("; active dispatch ms=").append(adActiveMs+(adSince>=0&&adActive?Math.max(0,now-adPhaseSince):0)).append('\n');
++        b.append("Ad method: attempts / gesture completed / rejected or cancelled / last method before observed exit (not proof of causation)\n");
++        for(var e:ads.entrySet())b.append(e.getKey()).append(": ").append(Arrays.toString(e.getValue())).append('\n');
++        b.append("Analyzed fresh image reads=").append(fresh).append("; identical consecutive image timestamp=").append(duplicates)
++            .append("; missing reads=").append(misses).append("; mean interval between analyzed reads ms=").append(mean(intervalMs,intervals)).append('\n');
++        b.append("Animation changes=").append(animationChanges).append("; redundant changes suppressed=").append(animationSuppressed).append('\n');
++        return b.toString();
++    }
++}
+diff --git a/app/src/main/java/com/meowdoku/helper/PlacementSpeedRules.java b/app/src/main/java/com/meowdoku/helper/PlacementSpeedRules.java
+index b5ea3de..5ab12e6 100644
+--- a/app/src/main/java/com/meowdoku/helper/PlacementSpeedRules.java
++++ b/app/src/main/java/com/meowdoku/helper/PlacementSpeedRules.java
+@@ -1,12 +1,10 @@
+ package com.meowdoku.helper;
+ 
+-/** Only placement gestures use these timings; ad/navigation/scan delays do not. */
++/** Six explicit multipliers. Keep legacy Normal, Fast and Turbo timings. */
+ final class PlacementSpeedRules {
+-    static int tapDuration(int speed) { return speed>=1?15:45; }
+-    static int secondTapStart(int speed) {
+-        return Math.round(125/(speed==2?6f:speed==1?3f:1f));
+-    }
+-    static int betweenCats(int speed) {
+-        return Math.round(350/(speed==2?6f:speed==1?3f:1f));
+-    }
++    static int clamp(int speed){return Math.max(1,Math.min(6,speed));}
++    static int migrate(int legacy){return legacy==2?6:legacy==1?3:1;}
++    static int tapDuration(int speed){return Math.max(15,Math.round(45f/clamp(speed)));}
++    static int secondTapStart(int speed){return Math.round(125f/clamp(speed));}
++    static int betweenCats(int speed){return Math.round(350f/clamp(speed));}
+ }
+diff --git a/app/src/main/java/com/meowdoku/helper/PlacementSpeedSettings.java b/app/src/main/java/com/meowdoku/helper/PlacementSpeedSettings.java
+new file mode 100644
+index 0000000..8adcb05
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/PlacementSpeedSettings.java
+@@ -0,0 +1,12 @@
++package com.meowdoku.helper;
++import android.content.Context;
++final class PlacementSpeedSettings {
++    static int get(Context c) {
++        android.content.SharedPreferences p=c.getSharedPreferences("detective",0);
++        return p.contains("speedMultiplier")?PlacementSpeedRules.clamp(p.getInt("speedMultiplier",1)):
++            PlacementSpeedRules.migrate(p.getInt("speed",0));
++    }
++    static void set(Context c,int speed) {
++        c.getSharedPreferences("detective",0).edit().putInt("speedMultiplier",PlacementSpeedRules.clamp(speed)).apply();
++    }
++}
+diff --git a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+index 5497b20..d2424e2 100644
+--- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
++++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+@@ -49,6 +49,22 @@ public class ScreenCaptureService extends Service {
+     private android.graphics.Rect mappedBounds;
+     private ScreenCheck verificationCallback;
+     private BoardAnalyzer.Result verificationBoard;
++    // Serialized recognition workers access this short-lived hint only; never
++    // store a bitmap, return it as a solution, or authorize a gesture from it.
++    private BoardAnalyzer.Result preparedTray;
++    private long preparedAt=-1,prepareAttemptAt=-1,lastLoadingAt=-1;
++    private void clearPreparedTray(){preparedTray=null;preparedAt=-1;prepareAttemptAt=-1;}
++    private void prepareIfProgressive(Bitmap frame,CatTrayRules.Reading tray) {
++        long t=now();
++        if(!tray.progressive || (preparedTray!=null && t-preparedAt<1500) ||
++            (prepareAttemptAt>=0 && t-prepareAttemptAt<300))return;
++        prepareAttemptAt=t;
++        long started=now();
++        BoardAnalyzer.Result plan=BoardAnalyzer.prepareTray(frame,tray);
++        DiagnosticReport.preparation(plan!=null,now()-started);
++        if(plan!=null){preparedTray=plan;preparedAt=now();}
++    }
++
+     private boolean verificationRelocate;
+     private long firstCatReserveUntil=-1;
+     private ImageReader firstCatReader;
+@@ -277,6 +293,7 @@ public class ScreenCaptureService extends Service {
+ 
+     private void missingFrame(String cause) {
+         attempts++;
++        DiagnosticReport.captureMiss();
+         mappingReady=false;
+         // In a bounded reveal window request fresh composition immediately
+         // rather than waiting the normal static-ad timeout. Never reuse pixels.
+@@ -517,6 +534,7 @@ public class ScreenCaptureService extends Service {
+             if(image==null) {missingFrame("ImageReader supplied no fresh image");return;}
+ 
+             lastFreshImageAt=now();
++            DiagnosticReport.freshFrame(image.getTimestamp());
+             if(readerRefreshTried)DiagnosticReport.event("Capture recovery: new image received");
+             frameVerified = true;
+             if (prepareOnly) {
+@@ -586,6 +604,7 @@ public class ScreenCaptureService extends Service {
+                                 previous==null?BoardAnalyzer.analyze(screenshot):relocate?
+                                 BoardAnalyzer.relocate(screenshot,previous):BoardAnalyzer.recheck(screenshot,previous)) : null;
+                         if(tray.state==CatTrayRules.State.READY)DiagnosticReport.trayResult(board!=null && board.trayDirect);
++                        if(relocate)DiagnosticReport.preflightAttempt(tray,board);
+                         stampTiming(board,recognitionStart);
+                         AdExitDetector.Scan ad=screen==CompletionDetector.NONE && board==null ?
+                             AdExitDetector.inspect(screenshot):null;
+@@ -705,14 +724,19 @@ public class ScreenCaptureService extends Service {
+         long started=now();
+         CatTrayRules.Reading tray=CatTrayRules.inspect(screenshot.getWidth(),screenshot.getHeight(),screenshot::getPixel);
+         DiagnosticReport.screenWork(ScreenStateTiming.Work.CAT_TRAY_CHECK,now()-started);
+-        DiagnosticReport.trayFrame(tray.state);
++        DiagnosticReport.trayFrame(tray);
+         return tray;
+     }
+     private BoardAnalyzer.Result inspectBoard(Bitmap screenshot,CatTrayRules.Reading tray) {
+         long started=now();
+         try {
++            BoardAnalyzer.Result hint=tray.state==CatTrayRules.State.READY && preparedTray!=null &&
++                tray.size==preparedTray.size && now()-preparedAt<1500?preparedTray:null;
++            clearPreparedTray();
+             BoardAnalyzer.Result board=tray.state==CatTrayRules.State.READY?
+-                BoardAnalyzer.analyzeTray(screenshot,tray,null):BoardAnalyzer.analyze(screenshot);
++                BoardAnalyzer.analyzeTray(screenshot,tray,hint):BoardAnalyzer.analyze(screenshot);
++            if(hint!=null)DiagnosticReport.preparedReuse(board!=null && board.planReused);
++            DiagnosticReport.boardAttempt(tray,board);
+             if(tray.state==CatTrayRules.State.READY)DiagnosticReport.trayResult(board!=null && board.trayDirect);
+             stampTiming(board,started);
+             return board!=null && board.solution!=null?board:null;
+@@ -736,19 +760,34 @@ public class ScreenCaptureService extends Service {
+         // puzzle hint is a scheduling hint, not a new solver or tap rule.
+         out.screen=lookForAd?CompletionDetector.detect(frame):CompletionDetector.NONE;
+         if(out.screen!=CompletionDetector.NONE) {
++            clearPreparedTray();lastLoadingAt=-1;
+             DiagnosticReport.screenWork(ScreenStateTiming.Work.QUICK_SCREEN_CHECK,now()-started);
+             return out;
+         }
+         boolean dim=lookForAd && CompletionDetector.dim(frame);
+         CatTrayRules.Reading tray=!dim?inspectTray(frame):CatTrayRules.Reading.NONE;
+         if(tray.state==CatTrayRules.State.LOADING) {
+-            // The full grid is visible but the all-grey, shaped tray is
+-            // still initializing. No OCR, solving, or gestures from this frame.
++            lastLoadingAt=now();
++            // A grey indicator means no gestures; a partially coloured
++            // right-to-left sequence can prepare math against a valid grid.
+             out.screen=CatTrayRules.LOADING_SCREEN;
+             DiagnosticReport.screenWork(ScreenStateTiming.Work.QUICK_SCREEN_CHECK,now()-started);
++            if(!tray.progressive)clearPreparedTray();
++            else prepareIfProgressive(frame,tray);
+             return out;
+         }
+         boolean ready=tray.state==CatTrayRules.State.READY;
++        // A single blurred/uncertain transition frame immediately after a
++        // positive loading reading should not kick off ordinary placement.
++        // Bound this guard so a missing tray never blocks legacy recognition.
++        if(!ready && !dim && lastLoadingAt>=0 && now()-lastLoadingAt<600 &&
++            ScreenRecognitionRules.boardHint(frame.getWidth(),frame.getHeight(),frame::getPixel)) {
++            out.screen=CatTrayRules.LOADING_SCREEN;
++            DiagnosticReport.screenWork(ScreenStateTiming.Work.QUICK_SCREEN_CHECK,now()-started);
++            return out;
++        }
++        lastLoadingAt=-1;
++        if(!ready)clearPreparedTray();
+         boolean hint=!dim && (ready || !lookForAd || ScreenRecognitionRules.boardHint(frame.getWidth(),frame.getHeight(),frame::getPixel));
+         if(continuous)out.fingerprint=ScreenRecognitionRules.fingerprint(frame.getWidth(),frame.getHeight(),frame::getPixel);
+         DiagnosticReport.screenWork(ScreenStateTiming.Work.QUICK_SCREEN_CHECK,now()-started);
+@@ -852,6 +891,7 @@ public class ScreenCaptureService extends Service {
+                 solution.putExtra("goldenFishHeader",result.goldenFishHeader);
+                 solution.putExtra("goldenFishReward",result.goldenFishReward);
+                 solution.putExtra("trayReady",result.trayReady);
++                solution.putExtra("trayDirect",result.trayDirect);
+                 solution.putExtra("left", result.leftFraction);
+                 solution.putExtra("top", result.topFraction);
+                 solution.putExtra("side", result.sideFraction);
+diff --git a/app/src/main/res/drawable/speed_tick.xml b/app/src/main/res/drawable/speed_tick.xml
+new file mode 100644
+index 0000000..90a8c75
+--- /dev/null
++++ b/app/src/main/res/drawable/speed_tick.xml
+@@ -0,0 +1,4 @@
++<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="oval">
++    <size android:width="4dp" android:height="4dp"/>
++    <solid android:color="#99777777"/>
++</shape>
+diff --git a/tests/CatTray74Test.java b/tests/CatTray74Test.java
+index 1e5dfcc..3db1eb5 100644
+--- a/tests/CatTray74Test.java
++++ b/tests/CatTray74Test.java
+@@ -46,8 +46,8 @@ public final class CatTray74Test {
+             "No corroborating first grid row");
+         check(CatTrayRules.inspect(w,h,frame(w,h,10,8,true,true,false,true,.31)).state==CatTrayRules.State.NONE,
+             "Mismatched grid and tray size");
+-        check(CatTrayRules.inspect(w,h,frame(w,h,10,10,false,true,true,true,.31)).state==CatTrayRules.State.NONE,
+-            "Mixed tray remains on general recognition fallback");
++        check(CatTrayRules.inspect(w,h,frame(w,h,10,10,false,true,true,true,.31)).state==CatTrayRules.State.LOADING,
++            "Confident mixed tray remains non-actionable");
+         check(CatTrayRules.inspect(w,h,(x,y)->0xf8f2ef).state==CatTrayRules.State.NONE,"Blank screen");
+         check(CatTrayRules.inspect(w,h,(x,y)->COLORS[(x/90)%COLORS.length]).state==CatTrayRules.State.NONE,"Color stripes not cats");
+         check(CatTrayRules.inspect(w,h,frame(w,h,11,11,false,true,false,true,.25)).size==11,"Tray moves vertically");
+diff --git a/tests/CatTray75Test.java b/tests/CatTray75Test.java
+new file mode 100644
+index 0000000..7f531ce
+--- /dev/null
++++ b/tests/CatTray75Test.java
+@@ -0,0 +1,52 @@
++package com.meowdoku.helper;
++import java.util.function.IntBinaryOperator;
++public final class CatTray75Test {
++    static void check(boolean result,String why){if(!result)throw new AssertionError(why);}
++    static IntBinaryOperator tray(int w,int h,int n,int completed,int grey,boolean reverse){
++        var base=CatTray74Test.frame(w,h,n,n,false,true,false,true,.31);
++        double pitch=w*.064,y0=h*.31,x0=(w-1)*.5-(n-1)*pitch*.5;
++        return (x,y)->{
++            int px=base.applyAsInt(x,y);
++            if(Math.abs(y-y0)>.65*pitch)return px;
++            int i=(int)Math.round((x-x0)/pitch);
++            if(i<0||i>=n)return px;
++            double dx=(x-x0-i*pitch)/pitch,dy=(y-y0)/pitch;
++            if(i<completed){
++                if(px==CatTray74Test.COLORS[i]) {
++                    if(dy<-.25)return 0x303034;
++                    if(dy>.18 && dx>.22)return 0x9a84c4;
++                    if(dy>.12 || Math.abs(dx)<.05)return 0xe5e1e1;
++                    return 0x303034;
++                }
++            }else if((reverse?i>=n-grey:i<completed+grey)&&px==CatTray74Test.COLORS[i])return 0xf3e9e3;
++            return px;
++        };
++    }
++    public static void main(String[] args){
++        for(int w:new int[]{709,1080,1440}){
++            int h=(int)(w*2.167);
++            for(int n=7;n<=12;n++){
++                for(int completed:new int[]{0,1,3,n}) {
++                    var r=CatTrayRules.inspect(w,h,tray(w,h,n,completed,0,false));
++                    check(r.state==CatTrayRules.State.READY && r.size==n && r.completed==completed,
++                          "Completed row "+n+" with "+completed+" at "+w+" got "+r.state+" "+r.size+" "+r.completed);
++                }
++                for(int g=1;g<n;g++){
++                    var r=CatTrayRules.inspect(w,h,tray(w,h,n,0,g,false));
++                    check(r.state==CatTrayRules.State.LOADING&&r.size==n&&r.grey==g&&r.progressive,
++                        "Right-to-left "+n+"/"+g+" at "+w+" got "+r.state+" "+r.size+" "+r.grey);
++                }
++                var r=CatTrayRules.inspect(w,h,tray(w,h,n,1,2,false));
++                check(r.state==CatTrayRules.State.LOADING&&r.size==n&&r.completed==1&&r.grey==2&&r.progressive,"Placed face with progressive loading");
++                r=CatTrayRules.inspect(w,h,tray(w,h,n,0,2,true));
++                check(r.state==CatTrayRules.State.LOADING&&!r.progressive,"Reversed animation waits without early preparation");
++            }
++        }
++        for(int m=1;m<=6;m++){
++            check(PlacementSpeedRules.secondTapStart(m)>PlacementSpeedRules.tapDuration(m),"No overlapping taps at "+m);
++            if(m>1)check(PlacementSpeedRules.betweenCats(m)<PlacementSpeedRules.betweenCats(m-1),"Speed strictly increases");
++        }
++        check(PlacementSpeedRules.migrate(0)==1&&PlacementSpeedRules.migrate(1)==3&&PlacementSpeedRules.migrate(2)==6,"Migration preserves old speeds");
++        System.out.println("CatTray75Test passed.");
++    }
++}
+diff --git a/tests/GoldenFish72Test.java b/tests/GoldenFish72Test.java
+index 7b02583..a8905c6 100644
+--- a/tests/GoldenFish72Test.java
++++ b/tests/GoldenFish72Test.java
+@@ -20,11 +20,11 @@ public final class GoldenFish72Test {
+         };
+     }
+     public static void main(String[] args) {
+-        check(PlacementSpeedRules.tapDuration(0)==45 && PlacementSpeedRules.secondTapStart(0)==125 &&
+-              PlacementSpeedRules.betweenCats(0)==350,"Normal unchanged");
+-        check(PlacementSpeedRules.tapDuration(1)==15 && PlacementSpeedRules.secondTapStart(1)==42 &&
+-              PlacementSpeedRules.betweenCats(1)==117,"Fast at 3x");
+-        int dur=PlacementSpeedRules.tapDuration(2),second=PlacementSpeedRules.secondTapStart(2),gap=PlacementSpeedRules.betweenCats(2);
++        check(PlacementSpeedRules.tapDuration(1)==45 && PlacementSpeedRules.secondTapStart(1)==125 &&
++              PlacementSpeedRules.betweenCats(1)==350,"Normal unchanged");
++        check(PlacementSpeedRules.tapDuration(3)==15 && PlacementSpeedRules.secondTapStart(3)==42 &&
++              PlacementSpeedRules.betweenCats(3)==117,"Fast at 3x");
++        int dur=PlacementSpeedRules.tapDuration(6),second=PlacementSpeedRules.secondTapStart(6),gap=PlacementSpeedRules.betweenCats(6);
+         check(dur==15 && second==21 && gap==58 && second>dur,"Turbo strokes do not overlap");
+         check((63+45+175)/(double)(dur+second+gap)>2.95,"Triple previous Turbo nominal cadence");
+         int active=GoldenFishRules.header(W,H,frame(0xeaa12a,false,0,true));
+diff --git a/tests/Performance75Test.java b/tests/Performance75Test.java
+new file mode 100644
+index 0000000..5dc6d81
+--- /dev/null
++++ b/tests/Performance75Test.java
+@@ -0,0 +1,27 @@
++package com.meowdoku.helper;
++public final class Performance75Test {
++    static void check(boolean result,String why){if(!result)throw new AssertionError(why);}
++    public static void main(String[] args){
++        var p=new PerformanceDiagnostics();
++        p.tray(new CatTrayRules.Reading(CatTrayRules.State.LOADING,10,0,0,5,5,0,true),100);
++        p.preparation(true,12);p.preparedReuse(true);
++        p.tray(new CatTrayRules.Reading(CatTrayRules.State.READY,10,0,0,0,9,1,false),350);
++        p.boardAttempt(10,10,true,true,true);
++        p.start(10,3,true,1);p.preflight(1);p.scan();
++        p.batch(new int[]{0,1,-1},3);p.gesture(3,0);p.gesture(3,1);
++        p.batch(new int[]{-1,1,-1},3);p.gesture(3,0);p.gesture(3,2);
++        p.completed(1000);p.interrupted();
++        p.start(7,1,false,0);p.gesture(2,0);p.completed(500);
++        p.screen(ScreenStateTiming.State.AD,1000);p.adAttempt("close",1100);p.adResult("close",true,1200);
++        p.screen(ScreenStateTiming.State.PUZZLE,1500);
++        p.fresh(1,100);p.fresh(1,200);p.captureMiss();p.animation(false);
++        String report=p.report(1600);
++        check(report.contains("partial frames=1")&&report.contains("mean observed loading ms=250")&&report.contains("fresh-plan reuses=1"),"Tray metrics");
++        check(report.contains("10x10: 1 / 0 / 0 / 0 / 1 / 1000 / 1 / 1 / 1"),"Per-size metrics");
++        check(report.contains("3x: 2 / 1 / 1 / 3 / 1 / 1 / 1000 / 9 / 0 / 1 / 0"),"Per-speed metrics");
++        check(report.contains("Mixed-speed completed puzzles (excluded from per-speed solve totals): 1"),"Mixed speed not misattributed");
++        check(report.contains("mean episode ms=500")&&report.contains("close: [1, 1, 0, 1]"),"Ad metrics");
++        check(report.contains("identical consecutive image timestamp=1")&&report.contains("redundant changes suppressed=1"),"Frame and animation metrics");
++        System.out.println("Performance75Test passed.");
++    }
++}
+diff --git a/tests/ScreenRecognition73Test.java b/tests/ScreenRecognition73Test.java
+index b9d1df0..ceab07f 100644
+--- a/tests/ScreenRecognition73Test.java
++++ b/tests/ScreenRecognition73Test.java
+@@ -33,13 +33,13 @@ public final class ScreenRecognition73Test {
+         check(gate.fullBoardFallback(0) && !gate.fullBoardFallback(250) && gate.fullBoardFallback(1200),"Rate-limited weak-hint full solver fallback");
+         gate.reset();
+         check(gate.shouldInspect(base,500) && gate.fullBoardFallback(500),"Reset does not suppress first recognition of new session");
+-        check(PlacementSpeedRules.tapDuration(1)==15 && PlacementSpeedRules.secondTapStart(1)==42 &&
+-              PlacementSpeedRules.betweenCats(1)==117,"Fast 3x, no overlapping strokes");
+-        int normal=PlacementSpeedRules.tapDuration(0)+PlacementSpeedRules.secondTapStart(0)+PlacementSpeedRules.betweenCats(0);
+-        int fast=PlacementSpeedRules.tapDuration(1)+PlacementSpeedRules.secondTapStart(1)+PlacementSpeedRules.betweenCats(1);
++        check(PlacementSpeedRules.tapDuration(3)==15 && PlacementSpeedRules.secondTapStart(3)==42 &&
++              PlacementSpeedRules.betweenCats(3)==117,"Fast 3x, no overlapping strokes");
++        int normal=PlacementSpeedRules.tapDuration(1)+PlacementSpeedRules.secondTapStart(1)+PlacementSpeedRules.betweenCats(1);
++        int fast=PlacementSpeedRules.tapDuration(3)+PlacementSpeedRules.secondTapStart(3)+PlacementSpeedRules.betweenCats(3);
+         check(normal/(double)fast>2.95 && normal/(double)fast<3.05,"Nominal Fast cadence triples");
+-        check(PlacementSpeedRules.tapDuration(2)==15 && PlacementSpeedRules.secondTapStart(2)==21 &&
+-              PlacementSpeedRules.betweenCats(2)==58,"Turbo unchanged");
++        check(PlacementSpeedRules.tapDuration(6)==15 && PlacementSpeedRules.secondTapStart(6)==21 &&
++              PlacementSpeedRules.betweenCats(6)==58,"Turbo unchanged");
+         var timing=new ScreenStateTiming();
+         timing.state(ScreenStateTiming.State.UNKNOWN,0);
+         timing.state(ScreenStateTiming.State.UNKNOWN,100);
