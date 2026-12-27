@@ -1,0 +1,509 @@
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 90
+-        versionName '0.90'
++        versionCode 91
++        versionName '0.91'
+     }
+ }
+ 
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -190,6 +190,14 @@
+         if(root==null)return false;
+         try {
+             if(!StoreExitRules.GAME.equals(packageOf(root)))return false;
++            if(WebsiteAdRules.openShellTarget(target)){
++                AdExitRules.Evidence frame=ScreenCaptureService.freshAdEvidence();
++                if(frame==null||root.getWindowId()!=frame.scope.window)return false;
++                AdExitDetector.Scan live=new AdExitDetector.Scan(target.width,target.height);
++                collectAdCaptions(root,live,new int[]{0},0);
++                if(!WebsiteAdRules.safeLiveOpenShell(live.captions,target)||
++                    ScreenCaptureService.freshAdEvidence()!=frame)return false;
++            }
+             return a.clickGameCloseNode(root,target,root.getWindowId(),new int[]{0},true);
+         } catch(RuntimeException e) {
+             DiagnosticReport.event("Game Close AX action unavailable: "+e.getClass().getSimpleName());
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -54,6 +54,7 @@
+         try {
+             boolean active=watchdogActive();
+             DiagnosticReport.monitor(active);
++            if(active)DiagnosticReport.streakHeartbeat();
+             int completed=levelsCompleted;
+             if(!stallWatchdog.tick(active,completed,android.os.SystemClock.elapsedRealtime()))return;
+             final long ticket=stallWatchdog.expiryTicket(completed);
+@@ -380,6 +381,7 @@
+         persistentRunning=continuousRunning && getSharedPreferences("detective",0).getBoolean("persistent",false);
+         if(continuousRunning) {
+             continuousToken++; levelsCompleted=0; completedRegions=null; phase=0; navigationTaps=0; unfamiliarCycles=0;
++            DiagnosticReport.streakStart();
+             AutoPlaceService.beginContinuousAdRecovery();
+         }
+                             stallWatchdog.restart(levelsCompleted,android.os.SystemClock.elapsedRealtime());
+@@ -909,7 +911,6 @@
+             DiagnosticReport.event("Watchdog renewed: "+plan.confirmedCount()+" positively verified cats");
+     }
+     private void beginVerification(BoardAnalyzer.Result board) {
+-        DiagnosticReport.screenState(ScreenStateTiming.State.PUZZLE);
+         finishFirstCat(VerificationStatistics.Outcome.INTERRUPTED,"Replaced by a new verification");
+         if(board.regions==null || board.fixedColumns==null) {
+             scanInProgress=false; autoArmed=false;
+@@ -917,6 +918,8 @@
+             else showBubble("Board verification unavailable");
+             return;
+         }
++        if(continuousRunning)DiagnosticReport.streakStart();
++        DiagnosticReport.screenState(ScreenStateTiming.State.PUZZLE);
+         verifyingPlacement=true; retryBackoff=false;
+         verificationToken++; verificationChecks=0;
+         verificationBoard=board; changedBoard=null; placementSummary=null;
+@@ -952,7 +955,7 @@
+                     ()->scheduleVerification(token,0),()->askForHelp("Play ad panel could not be verified",false));
+                 return;
+             }
+-            if(persistentRunning) scheduleVerification(token,3000);
++            if(persistentRunning) { DiagnosticReport.streakEnd(); scheduleVerification(token,3000); }
+             else stopVerification("Game not in foreground");
+             return;
+         }
+@@ -1200,6 +1203,14 @@
+         handler.postDelayed(sadReset,3000);
+         if(continuousRunning) {
+             levelsCompleted++;
++            if(DiagnosticReport.streakComplete()) {
++                DiagnosticReport.event("100 consecutive verified puzzles without a help pause!");
++                android.widget.Toast.makeText(this,"100 puzzles! Detective mission accomplished!",android.widget.Toast.LENGTH_SHORT).show();
++                try {
++                    android.os.Vibrator v=(android.os.Vibrator)getSystemService(VIBRATOR_SERVICE);
++                    if(v!=null&&v.hasVibrator())v.vibrate(android.os.VibrationEffect.createWaveform(new long[]{0,110,90,110,90,250},-1));
++                }catch(RuntimeException ignored){}
++            }
+             stallWatchdog.progress(levelsCompleted,android.os.SystemClock.elapsedRealtime());
+             DiagnosticReport.checkpoint(this,levelsCompleted,lastStatus);
+             waitForCompletion();
+@@ -1351,6 +1362,7 @@
+     private void recoverContinuous(String reason) {
+         if(!continuousRunning) return;
+         if(!persistentRunning && !AutoPlaceService.storeRecoveryPending()) { stopContinuous(reason); return; }
++        if(!AutoPlaceService.gameVisible()&&!AutoPlaceService.storeRecoveryPending())DiagnosticReport.streakEnd();
+         beginScreenRecovery();
+     }
+     private void forgetFrameEvidence() {
+@@ -1391,6 +1403,7 @@
+                 return;
+             }
+             if(!persistentRunning) { stopContinuous("Game not in foreground"); return; }
++            DiagnosticReport.streakEnd();
+             showBubble(AutoPlaceService.playStoreForeground()?
+                 "Play ad not verified. Long-press cat to retry.":
+                 "Persistent mode: waiting for Meowdoku...");
+@@ -1478,6 +1491,7 @@
+         if(!continuousRunning) return;
+         DiagnosticReport.screenState(ScreenStateTiming.State.IDLE);
+         DiagnosticReport.checkpoint(this,levelsCompleted,reason);
++        DiagnosticReport.streakEnd();
+         continuousRunning=false; continuousToken++;
+         invalidateVerification();
+         if(phase==0 && scanInProgress && !AutoPlaceService.busy()) discardScan=true;
+@@ -1595,6 +1609,11 @@
+         android.widget.LinearLayout menu = new android.widget.LinearLayout(this);
+         menu.setOrientation(android.widget.LinearLayout.VERTICAL);
+         menu.setPadding(16, 8, 16, 8);
++        TextView streakText=new TextView(this);
++        streakText.setText(StreakStatistics.get(this).summary());
++        streakText.setTextSize(13);
++        streakText.setPadding(4,8,4,8);
++        menu.addView(streakText);
+         android.widget.Switch auto = new android.widget.Switch(this);
+         auto.setText("Automatic cat placement");
+         auto.setChecked(autoPlace);
+@@ -2086,6 +2105,7 @@
+         destroyed=true; watchdogClock.shutdownNow();
+         cancelHelp();
+         DiagnosticReport.endSession(this,levelsCompleted,lastStatus);
++        DiagnosticReport.streakEnd();
+         AutoPlaceService.cancelStoreRecovery();
+         continuousRunning=false; continuousToken++;
+         singleAdRecovery=false; singleAdToken++;
+--- a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
++++ b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+@@ -27,8 +27,16 @@
+     private static final String HISTORY_PREFS="detective-run-history";
+     private static final String HISTORY_KEY="last-run-text-v73";
+     private static String previousRun="";
++    private static StreakStatistics streak;
++    private static String streakVersion="unknown";
++    static synchronized void streakStart(){if(sessionOpen&&streak!=null)streak.start(SystemClock.elapsedRealtime());}
++    static synchronized void streakEnd(){if(streak!=null)streak.end(SystemClock.elapsedRealtime());}
++    static synchronized void streakHeartbeat(){if(streak!=null)streak.heartbeat(SystemClock.elapsedRealtime());}
++    static synchronized boolean streakComplete(){
++        return sessionOpen&&streak!=null&&streak.complete(SystemClock.elapsedRealtime(),System.currentTimeMillis(),streakVersion);
++    }
+     static synchronized void screenState(ScreenStateTiming.State state) {
+-        if(sessionOpen && monitoring){long now=SystemClock.elapsedRealtime();screenTimings.state(state,now);performance.screen(state,now);}
++        if(sessionOpen && monitoring){long now=SystemClock.elapsedRealtime();screenTimings.state(state,now);performance.screen(state,now);if(streak!=null)streak.screen(state.name(),now);}
+     }
+     static synchronized void screenWork(ScreenStateTiming.Work work,long ms) {
+         if(sessionOpen && monitoring)screenTimings.work(work,ms);
+@@ -89,6 +97,7 @@
+         StringBuilder text=new StringBuilder("Run checkpoint: "+new java.util.Date()+"\n")
+             .append("Completed puzzles: ").append(completed).append("\n")
+             .append("Last status: ").append(status).append("\n")
++            .append(StreakStatistics.get(context).report(SystemClock.elapsedRealtime()))
+             .append(screenTimings.report(SystemClock.elapsedRealtime()))
+             .append(performance.report(SystemClock.elapsedRealtime()))
+             .append("\nLast 10 completed puzzle timings:\n").append(timings.report())
+@@ -107,6 +116,9 @@
+     private static final java.util.Map<String,Integer> reportNotices=new java.util.HashMap<>();
+     static synchronized void beginSession(Context context) {
+         previousRun=context.getSharedPreferences(HISTORY_PREFS,0).getString(HISTORY_KEY,"");
++        streak=StreakStatistics.get(context);streak.end(SystemClock.elapsedRealtime());
++        try {streakVersion=context.getPackageManager().getPackageInfo(context.getPackageName(),0).versionName;}
++        catch(Exception ignored){streakVersion="unknown";}
+         clearCache();
+         monitoring=false;sessionOpen=true;
+         session=new ReportNoticeRules.Session();
+@@ -291,6 +303,7 @@
+         body.append("Last board plan age: ").append(lastPlanAt<0?"none":(now-lastPlanAt)+" ms").append("\n");
+         body.append("\nFirst-cat verification setting: ").append(FirstCatSettings.enabled(app)?"ON":"OFF").append('\n');
+         body.append(VerificationStatistics.get(app).report()).append("\n");
++        body.append(StreakStatistics.get(app).report(now)).append("\n");
+         body.append(screenTimings.report(now)).append("\n");
+         body.append(performance.report(now)).append("\n");
+         if(!previousRun.isEmpty())body.append("Previous saved overlay session (text only):\n").append(previousRun).append("\n");
+--- a/app/src/main/java/com/meowdoku/helper/MainActivity.java
++++ b/app/src/main/java/com/meowdoku/helper/MainActivity.java
+@@ -10,13 +10,14 @@
+ import android.widget.TextView;
+ 
+ public class MainActivity extends Activity {
+-    private TextView captureStatus;
++    private TextView captureStatus,streakStatus;
+     private final android.os.Handler captureUi = new android.os.Handler(android.os.Looper.getMainLooper());
+     private final Runnable refreshCapture = new Runnable() {
+         public void run() {
+             int state = ScreenCaptureService.captureState();
+             captureStatus.setText(state == 2 ? "Screen capture active and ready" : state == 1 ? "Testing screen capture..." : "Screen capture not active");
+             captureStatus.setTextColor(state == 2 ? 0xFF237A36 : 0xFF666666);
++            if(streakStatus!=null)streakStatus.setText(StreakStatistics.get(MainActivity.this).summary());
+             captureUi.postDelayed(this, 500);
+         }
+     };
+@@ -53,6 +54,11 @@
+         }
+         version.setPadding(0, 0, 0, 18);
+         layout.addView(version);
++        streakStatus=new TextView(this);
++        streakStatus.setTextSize(14);
++        streakStatus.setText(StreakStatistics.get(this).summary());
++        streakStatus.setPadding(0,0,0,12);
++        layout.addView(streakStatus);
+ 
+         Button openGame = new Button(this);
+         openGame.setText("Open Meowdoku");
+@@ -117,6 +123,8 @@
+         stop.setOnClickListener(v ->
+             stopService(new Intent(this, CatOverlayService.class)));
+ 
+-        setContentView(layout);
++        android.widget.ScrollView scroll=new android.widget.ScrollView(this);
++        scroll.addView(layout);
++        setContentView(scroll);
+     }
+ }
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/StreakStatistics.java
+@@ -0,0 +1,106 @@
++package com.meowdoku.helper;
++
++import android.content.Context;
++import android.content.SharedPreferences;
++import java.util.Date;
++import java.util.Locale;
++
++/** Local, persistent no-help records. A session total is not an unattended
++ * streak. Never restore a live streak after process death or an app update. */
++final class StreakStatistics {
++    private static final String PREFS="detective-streak-v1";
++    static final int GOAL=100;
++    private static StreakStatistics instance;
++    private final SharedPreferences prefs;
++    private long started=-1,lastHeartbeat=-1;
++    private long current,ads;
++    private boolean pendingAd,ownsRecord;
++    private long best,bestAds,bestDate,longestMs,lastCount,lastAds,lastMs;
++    private String bestVersion;
++    static synchronized StreakStatistics get(Context c){
++        if(instance==null)instance=new StreakStatistics(c);
++        return instance;
++    }
++    private StreakStatistics(Context c){
++        prefs=c.getApplicationContext().getSharedPreferences(PREFS,Context.MODE_PRIVATE);
++        best=prefs.getLong("best",0);bestAds=prefs.getLong("best_ads",0);
++        bestDate=prefs.getLong("best_date",0);bestVersion=prefs.getString("best_version","");
++        longestMs=prefs.getLong("longest_ms",0);
++        lastCount=prefs.getLong("last_count",0);lastAds=prefs.getLong("last_ads",0);lastMs=prefs.getLong("last_ms",0);
++    }
++    synchronized void start(long now){
++        if(started>=0)return;
++        started=now;lastHeartbeat=now;current=ads=0;pendingAd=false;ownsRecord=false;
++    }
++    synchronized void end(long now){
++        if(started<0)return;
++        updateDuration(now);checkpointLast(now);persist();
++        started=-1;current=ads=0;pendingAd=false;ownsRecord=false;
++    }
++    synchronized boolean complete(long now,long wall,String version){
++        if(started<0)return false;
++        current++;
++        if(current>best){
++            best=current;bestAds=ads;bestDate=wall;bestVersion=version;ownsRecord=true;
++        }
++        updateDuration(now);checkpointLast(now);persist();
++        return current==GOAL;
++    }
++    // Count one observed ad exit, not one click, even across retries and
++    // intermediate ad phases. An interrupted ad cannot be credited afterward.
++    synchronized void screen(String state,long now){
++        if(started<0)return;
++        if("AD".equals(state)){pendingAd=true;return;}
++        if(!pendingAd)return;
++        if("IDLE".equals(state)){pendingAd=false;return;}
++        if("PUZZLE".equals(state)||"LOADING".equals(state)||"HOME".equals(state)||"NAVIGATION".equals(state)){
++            pendingAd=false;ads++;
++            if(ownsRecord&&current==best)bestAds=ads;
++            updateDuration(now);checkpointLast(now);persist();
++        }
++    }
++    synchronized void heartbeat(long now){
++        if(started>=0&&current>0&&now-lastHeartbeat>=15000){
++            lastHeartbeat=now;
++            updateDuration(now);checkpointLast(now);persist();
++        }
++    }
++    private boolean updateDuration(long now){
++        if(current==0||started<0)return false;
++        long elapsed=Math.max(0,now-started);
++        if(elapsed<=longestMs)return false;
++        longestMs=elapsed;return true;
++    }
++    private void checkpointLast(long now){
++        if(current>0||ads>0){lastCount=current;lastAds=ads;lastMs=Math.max(0,now-started);}
++    }
++    private void persist(){
++        prefs.edit().putLong("best",best).putLong("best_ads",bestAds)
++            .putLong("best_date",bestDate).putString("best_version",bestVersion)
++            .putLong("longest_ms",longestMs).putLong("last_count",lastCount)
++            .putLong("last_ads",lastAds).putLong("last_ms",lastMs).apply();
++    }
++    private static String duration(long ms){
++        long seconds=Math.max(0,ms)/1000;
++        return String.format(Locale.US,"%dh %02dm %02ds",seconds/3600,(seconds%3600)/60,seconds%60);
++    }
++    synchronized String summary(){
++        return "Current: "+current+" / "+GOAL+" • Best: "+best+" / "+GOAL+
++            "\nAds cleared this streak: "+ads+" • Longest: "+duration(longestMs)+
++            (best>0?"\nRecord: v"+bestVersion+" • "+new java.text.SimpleDateFormat("MMM d, yyyy",Locale.US).format(new Date(bestDate)):"");
++    }
++    synchronized String report(long now){
++        return "No-help streak tracking (introduced v0.91):\n"+
++            "Current consecutive verified puzzles: "+current+" / "+GOAL+
++            "\nCurrent streak active: "+(started>=0)+
++            "; duration: "+duration(started<0?0:now-started)+
++            "; observed ad exits: "+ads+
++            "\nAll-time no-help puzzle record: "+best+
++            (best>0?" (v"+bestVersion+", "+new Date(bestDate)+")":" (not yet set)")+
++            "\nObserved ad exits during record streak: "+bestAds+
++            "\nLongest tracked no-help run: "+duration(longestMs)+
++            "\nLast saved streak checkpoint: "+lastCount+" puzzles; "+lastAds+" observed ad exits; "+duration(lastMs)+
++            "\nHelp pauses, stops, and recognized foreground interruptions end the streak. "+
++            "Unobserved manual touches cannot be distinguished reliably. Historical session totals are not imported.\n";
++    }
++}
+--- a/app/src/main/java/com/meowdoku/helper/WebsiteAdRules.java
++++ b/app/src/main/java/com/meowdoku/helper/WebsiteAdRules.java
+@@ -42,8 +42,9 @@
+             s.equals("try now")||s.equals("visit now")||s.equals("get offer")||
+             s.equals("see offers")||s.equals("view offers")||s.equals("discover more");
+     }
++    private static boolean openLabel(String text){return AdExitRules.normalize(text).equals("open");}
+     private static boolean footer(AdExitRules.Caption c,int w,int h) {
+-        return valid(c,w,h)&&commercialCTA(c.text)&&y(c)>=h*.80&&y(c)<=h*.99;
++        return valid(c,w,h)&&(commercialCTA(c.text)||openLabel(c.text))&&y(c)>=h*.80&&y(c)<=h*.99;
+     }
+     // The shared web-ad SDK has an almost full-width clickable bottom bar.
+     // Ordinary short words/icons in other ad families are not this wrapper.
+@@ -60,11 +61,30 @@
+             s.contains("https://")||s.contains("http://")||s.contains("https%3a")||
+             s.contains("http%3a")||s.contains("%3f")||s.matches(".*\\.[a-z]{2,12}(?:/.*)?");
+     }
++    // "Open" is too generic to recognize an ad on its own. The Reddit
++    // information sheet exposes a background image tracking link, a wide
++    // SDK footer with matching nested text, and an explicit corner Close.
++    // This family has semantic Close only; never tap the overlapping link.
++    private static boolean openShell(List<AdExitRules.Caption> captions,int w,int h) {
++        boolean image=false,close=false,open=false;
++        for(AdExitRules.Caption c:captions) {
++            image|=imageLink(c,w,h);
++            close|=explicitCompactClose(c,w,h);
++            if(wideFooter(c,w,h)&&openLabel(c.text)) {
++                for(AdExitRules.Caption child:captions)
++                    if(child!=c&&child.accessible&&valid(child,w,h)&&openLabel(child.text)&&
++                        child.right-child.left<w*.50&&child.bottom-child.top<h*.08&&
++                        contains(c,x(child),y(child)))open=true;
++            }
++        }
++        return image&&close&&open;
++    }
+     static boolean evidence(List<AdExitRules.Caption> captions,int w,int h,boolean adChoices) {
+         if(w<=0||h<=w)return false;
++        if(openShell(captions,w,h))return true;
+         boolean visitFooter=false,commercialFooter=false,clickableFooter=false,image=false,wide=false,nested=false,exit=false;
+         for(AdExitRules.Caption c:captions) {
+-            if(footer(c,w,h)) {
++            if(footer(c,w,h)&&!openLabel(c.text)) {
+                 visitFooter|=visit(c.text);
+                 commercialFooter=true;clickableFooter|=c.accessible&&c.clickable;
+                 if(wideFooter(c,w,h)) {
+@@ -218,8 +238,19 @@
+         return label.equals("skip")||label.equals("skip ad")||label.equals("skip advertisement")||
+             label.equals("skip video");
+     }
++    static boolean openShellTarget(AdExitRules.Target t){
++        return close(t)&&t.identity.startsWith("open-shell:");
++    }
++    static boolean safeLiveOpenShell(List<AdExitRules.Caption> captions,AdExitRules.Target t){
++        if(!openShellTarget(t)||countdown(captions,t.width,t.height)||
++            !openShell(captions,t.width,t.height)||
++            !t.identity.equals("open-shell:"+identity(captions,t.width,t.height)))return false;
++        for(AdExitRules.Caption c:captions)if(matchesAccessibleTarget(t,c))return true;
++        return false;
++    }
+     static boolean matchesAccessibleTarget(AdExitRules.Target t,AdExitRules.Caption c) {
+         if(!accessibleTarget(t)||!contains(c,t.x,t.y))return false;
++        if(openShellTarget(t))return explicitCompactClose(c,t.width,t.height);
+         // A Skip approval never authorizes a different Close control, or
+         // vice versa, even if the SDK reuses the same location.
+         return AX_SKIP.equals(t.label)?accessibleSkip(c,t.width,t.height):
+@@ -236,7 +267,7 @@
+             (x(c)<=w*.15||x(c)>=w*.85)&&y(c)<=h*.16;
+     }
+     static boolean safeLiveExit(List<AdExitRules.Caption> captions,AdExitRules.Target t) {
+-        if(!accessibleTarget(t)||!(skip(t)?t.visualSkip:t.visualClose)||countdown(captions,t.width,t.height)||
++        if(!accessibleTarget(t)||openShellTarget(t)||!(skip(t)?t.visualSkip:t.visualClose)||countdown(captions,t.width,t.height)||
+             destinationAt(captions,t.width,t.height,t))return false;
+         boolean match=false;
+         for(AdExitRules.Caption c:captions) {
+@@ -271,7 +302,7 @@
+     // to Close. A new action needs two fresh observations of THIS control.
+     static AdExitRules.Target corroborateClose(AdExitRules.Target t,List<AdExitRules.Caption> captions,
+             boolean adChoices,AdExitRules.Target cross) {
+-        if(!close(t)||!adChoices||cross==null||!AdExitRules.crossLabel(cross.label)||
++        if(!close(t)||openShellTarget(t)||!adChoices||cross==null||!AdExitRules.crossLabel(cross.label)||
+             cross.width!=t.width||cross.height!=t.height||!Float.isFinite(cross.x)||!Float.isFinite(cross.y))return t;
+         for(AdExitRules.Caption c:captions) {
+             if(!explicitCompactClose(c,t.width,t.height)||!matchesAccessibleTarget(t,c)||
+@@ -350,6 +381,12 @@
+         if(!evidence(captions,w,h,adChoices)||countdown(captions,w,h))return null;
+         String identity=identity(captions,w,h);
+         if(identity==null)return null;
++        if(openShell(captions,w,h)) {
++            for(AdExitRules.Caption c:captions)
++                if(explicitCompactClose(c,w,h))
++                    return new AdExitRules.Target(AX_CLOSE,x(c),y(c),w,h,125,"open-shell:"+identity);
++            return null;
++        }
+         // A real compact enabled accessibility close is actionable only
+         // through its own AX action first. Skip fallback is independently corroborated.
+         for(AdExitRules.Caption c:captions) {
+--- /dev/null
++++ b/tests/RedditOpen91Test.java
+@@ -0,0 +1,42 @@
++package com.meowdoku.helper;
++import java.util.*;
++public final class RedditOpen91Test {
++    static final int W=1440,H=3120;
++    static final String LINK="%3Futm_source%3DUA%26utm_medium%3DDisplay_GoogleAds%26utm_campaign%3DUA_Demand_Gen_Mobile_Logged_In_CA_GoogleAds_Evergreen_Display%26utm_term%3Dmobileapp%253A%253A2-com.oakever";
++    static void check(boolean value,String why){if(!value)throw new AssertionError(why);}
++    static AdExitRules.Caption c(String s,int l,int t,int r,int b,boolean click){
++        return new AdExitRules.Caption(s,l,t,r,b,true,click);
++    }
++    static List<AdExitRules.Caption> report(){
++        return new ArrayList<>(List.of(c(LINK,37,168,1401,1533,true),c(LINK,603,1600,836,1833,true),
++            c("Ask about it",315,1923,1124,2103,true),c("It doesn't matter why you need it. If you need an answer right now, find it on Reddit",176,2212,1263,2771,true),
++            c("Open",37,2853,1401,3063,true),c("Open",201,2924,352,2992,false),c("Reddit",603,855,836,948,true),
++            c(LINK,360,1064,1080,1788,true),c("Ask about it",385,1904,1053,2040,true),
++            c("Open",344,2659,1095,2864,true),c("Open",629,2715,809,2808,false),c("Close",1260,213,1357,311,true)));
++    }
++    public static void main(String[] args){
++        var r=report();var t=WebsiteAdRules.choose(r,W,H,false,null);
++        check(WebsiteAdRules.openShellTarget(t),"Actual report recognized without visual X or AdChoices");
++        check(t.x==1308.5f&&t.y==262f,"Exact explicit AX Close");
++        check(WebsiteAdRules.safeLiveOpenShell(r,t),"Same current semantic close");
++        check(WebsiteAdRules.destinationAt(r,W,H,t),"Close overlaps tracked image: never a raw touch");
++        check(!WebsiteAdRules.safeLiveExit(r,t),"Semantic only");
++        var gate=new AdExitRules.Gate();var scope=new AdExitRules.Scope(18840,1,2);
++        var e1=new AdExitRules.Evidence(scope,1,1000);var e2=new AdExitRules.Evidence(scope,2,4500);
++        check(gate.observeWebsiteExit(t,e1,1000)==AdExitRules.Gate.WAIT,"Wait for fresh second frame");
++        check(gate.observeWebsiteExit(t,e1,1001)==AdExitRules.Gate.WAIT,"Duplicate frame insufficient");
++        check(gate.observeWebsiteExit(t,e2,4500)==AdExitRules.Gate.TAP,"Second independent frame permits AX action");
++        r.removeIf(x->x.text.equals("Close"));
++        r.add(c("X",1260,213,1357,311,true));
++        check(!WebsiteAdRules.safeLiveOpenShell(r,t)&&WebsiteAdRules.choose(r,W,H,false,null)==null,"Ambiguous X in linked art not authorized");
++        r=report();r.removeIf(x->x.text.equals(LINK));
++        check(!WebsiteAdRules.evidence(r,W,H,false),"Ordinary Open/Close without tracking image not recognized");
++        r=report();r.removeIf(x->x.text.equals("Open")&&x.left==201);
++        check(!WebsiteAdRules.evidence(r,W,H,false),"Nested full-width footer label independently required");
++        r=report();r.add(c("3",1280,145,1330,195,false));
++        check(!WebsiteAdRules.safeLiveOpenShell(r,t)&&WebsiteAdRules.choose(r,W,H,false,null)==null,"Positive countdown blocks all exit actions");
++        r=report();r.removeIf(x->x.text.equals(LINK));r.add(c("https://different.example",37,168,1401,1533,true));
++        check(!WebsiteAdRules.safeLiveOpenShell(r,t),"Changed link identity invalidates stale action");
++        System.out.println("v0.91 actual Reddit report and scoped semantic Close regression passed.");
++    }
++}
+--- /dev/null
++++ b/tests/metrics/StreakStatisticsTest.java
+@@ -0,0 +1,37 @@
++package com.meowdoku.helper;
++import android.content.Context;
++import android.content.SharedPreferences;
++import java.util.HashMap;
++import java.util.Map;
++public final class StreakStatisticsTest {
++    static void check(boolean value,String why){if(!value)throw new AssertionError(why);}
++    public static void main(String[] args)throws Exception{
++        Map<String,VerificationStatisticsTest.MemoryPrefs> preferences=new HashMap<>();
++        Context ctx=new Context(){public SharedPreferences getSharedPreferences(String n,int m){
++            return preferences.computeIfAbsent(n,key->new VerificationStatisticsTest.MemoryPrefs());
++        }};
++        var s=StreakStatistics.get(ctx);
++        check(!s.complete(100,100,"0.91"),"No active run cannot count manual scan");
++        s.start(1000);s.screen("AD",1500);s.screen("AD",1700);s.screen("UNKNOWN",1800);
++        s.screen("PUZZLE",2100);s.screen("PUZZLE",2200);
++        s.complete(3000,200000,"0.91");s.start(3500);s.complete(4000,200001,"0.91");
++        String report=s.report(4000);
++        check(report.contains("Current consecutive verified puzzles: 2 / 100")&&report.contains("observed ad exits: 1"),"One episode, idempotent start and two puzzles");
++        s.screen("AD",4500);s.end(5000);
++        s.screen("PUZZLE",6000);
++        check(s.report(6000).contains("Current consecutive verified puzzles: 0 / 100"),"Help/stop breaks live streak");
++        s.start(6000);s.screen("PUZZLE",6100);
++        for(int i=1;i<=101;i++)
++            check(s.complete(6000+i*9000,300000+i,"0.91")== (i==100),"Exactly one milestone per streak");
++        check(s.report(920000).contains("All-time no-help puzzle record: 101"),"Record continues beyond milestone");
++        s.end(925000);s.start(926000);s.complete(930000,400000,"0.91");s.end(931000);
++        check(s.report(931000).contains("Observed ad exits during record streak: 0"),"New run does not inherit prior ad");
++        VerificationStatistics.get(ctx).reset();
++        var instance=StreakStatistics.class.getDeclaredField("instance");instance.setAccessible(true);instance.set(null,null);
++        s=StreakStatistics.get(ctx);
++        check(s.report(940000).contains("All-time no-help puzzle record: 101 (v0.91")&&s.report(940000).contains("Current consecutive verified puzzles: 0 / 100"),"Persist record, not live run, independent of reset");
++        s.start(940000);s.complete(950000,500000,"0.92");
++        check(s.report(950000).contains("All-time no-help puzzle record: 101 (v0.91"),"Shorter later-version run cannot replace metadata");
++        System.out.println("v0.91 streak, interruption, ad episodes, milestone, persistence, and reset tests passed.");
++    }
++}
