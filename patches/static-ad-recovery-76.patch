@@ -1,0 +1,477 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 01efb10..becd526 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@ android {
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 75
+-        versionName '0.75'
++        versionCode 76
++        versionName '0.76'
+     }
+ }
+ 
+diff --git a/app/src/main/java/com/meowdoku/helper/AdExitRules.java b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+index a415d27..fd3a9e0 100644
+--- a/app/src/main/java/com/meowdoku/helper/AdExitRules.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+@@ -15,15 +15,20 @@ final class AdExitRules {
+         }
+     }
+     static final class Target {
+-        final String label;
++        final String label,identity;
+         final float x,y;
+         final int width,height;
+         final int priority;
+         Target(String label,float x,float y,int width,int height,int priority) {
+-            this.label=label; this.x=x; this.y=y; this.width=width; this.height=height; this.priority=priority;
++            this(label,x,y,width,height,priority,null);
++        }
++        Target(String label,float x,float y,int width,int height,int priority,String identity) {
++            this.label=label; this.x=x; this.y=y; this.width=width; this.height=height;
++            this.priority=priority;this.identity=identity;
+         }
+         boolean same(Target other) {
+-            return other!=null && label.equals(other.label) && width==other.width && height==other.height &&
++            return other!=null && label.equals(other.label) && java.util.Objects.equals(identity,other.identity) &&
++                width==other.width && height==other.height &&
+                 Math.abs(x-other.x)<=width*.035f && Math.abs(y-other.y)<=height*.025f;
+         }
+     }
+@@ -310,17 +315,69 @@ final class AdExitRules {
+         return best;
+     }
+ 
++    /** The game window, foreground epoch and visible projection must all remain
++     * unchanged while retaining evidence across a temporary ImageReader gap. */
++    static final class Scope {
++        final int window;
++        final long foreground,capture;
++        Scope(int window,long foreground,long capture) {
++            this.window=window;this.foreground=foreground;this.capture=capture;
++        }
++        boolean same(Scope other) {
++            return window>=0 && other!=null && window==other.window &&
++                foreground==other.foreground && capture==other.capture;
++        }
++    }
++    static final class Evidence {
++        final Scope scope;
++        final long timestamp,at;
++        Evidence(Scope scope,long timestamp,long at) {
++            this.scope=scope;this.timestamp=timestamp;this.at=at;
++        }
++    }
++
+     /** Two independent captures of the same label/location before each tap.
+      * Limit repeated taps on unchanged buttons and total taps per ad sequence. */
+     static final class Gate {
+         static final int WAIT=0,TAP=1,BLOCKED=2;
+         private Target pending,last;
++        private Evidence pendingEvidence;
++        static final long RECOVERY_EVIDENCE_MS=15000L;
++        boolean scopedPending() { return pending!=null && pendingEvidence!=null; }
++        boolean retainOnFrameLoss(Scope scope,long now) {
++            boolean keep=scopedPending() && pendingEvidence.scope.same(scope) &&
++                now>=pendingEvidence.at && now-pendingEvidence.at<=RECOVERY_EVIDENCE_MS;
++            if(!keep)forgetPending();
++            return keep;
++        }
++        // Only the strict Explore end card is eligible for this exception.
++        // Its text, domain, central CTA and corner arrow are re-recognized on
++        // the new image; neither a timer nor a cached image authorizes a tap.
++        int observeExplore(Target target,Evidence evidence,long now) {
++            if(target==null || !ExploreNextRules.NEXT.equals(target.label) || target.identity==null ||
++                evidence==null || evidence.scope==null || evidence.scope.window<0 ||
++                evidence.timestamp<0 || now<evidence.at || now-evidence.at>RECOVERY_EVIDENCE_MS) {
++                forgetPending();return WAIT;
++            }
++            retainOnFrameLoss(evidence.scope,now);
++            if(scopedPending() && (evidence.timestamp<=pendingEvidence.timestamp || evidence.at<=pendingEvidence.at)) {
++                if(!pending.same(target))forgetPending();
++                return WAIT;
++            }
++            int result=observeInternal(target);
++            pendingEvidence=result==WAIT && pending!=null?evidence:null;
++            return result;
++        }
+         private int total,repeats;
+         private boolean revealUsed,skipUsed;
+         boolean usedSpecial(Target target) {
+             return target!=null && ((FastPlayableRules.reveal(target) && revealUsed) || (FastPlayableRules.skip(target) && skipUsed));
+         }
+         int observe(Target target) {
++            if(scopedPending())forgetPending();
++            return observeInternal(target);
++        }
++        private int observeInternal(Target target) {
+             if(target==null) { pending=null; return WAIT; }
+             if(usedSpecial(target)) return BLOCKED;
+             // Multiple SDK Next stages may use exactly the same badge position.
+@@ -336,7 +393,7 @@ final class AdExitRules {
+             return TAP;
+         }
+         boolean hasTapped() { return total>0; }
+-        void reset() { pending=null; last=null; total=0; repeats=0; revealUsed=false; skipUsed=false; }
+-        void forgetPending() { pending=null; }
++        void reset() { forgetPending(); last=null; total=0; repeats=0; revealUsed=false; skipUsed=false; }
++        void forgetPending() { pending=null; pendingEvidence=null; }
+     }
+ }
+diff --git a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+index 4bc0aeb..b7cd698 100644
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -11,6 +11,19 @@ public class AutoPlaceService extends AccessibilityService {
+         return PlacementSpeedSettings.get(this);
+     }
+     private static AutoPlaceService active;
++    private static long adForegroundEpoch;
++    private String adForegroundPackage="";
++    private int adForegroundWindow=-1;
++    private void trackAdForeground(AccessibilityNodeInfo root) {
++        String pkg=packageOf(root);
++        int window=root==null?-1:root.getWindowId();
++        // Track actual foreground transitions, including away and back into
++        // the same window, without reading external-window content.
++        if(!pkg.equals(adForegroundPackage) || window!=adForegroundWindow) {
++            adForegroundPackage=pkg;adForegroundWindow=window;adForegroundEpoch++;
++        }
++    }
++    static long adForegroundEpoch() { return adForegroundEpoch; }
+     private final Handler h = new Handler(Looper.getMainLooper());
+     private int generation;
+     private final StoreExitRules.Session storeSession=new StoreExitRules.Session();
+@@ -62,7 +75,7 @@ public class AutoPlaceService extends AccessibilityService {
+         generation++; running=false; h.removeCallbacksAndMessages(null);
+         Runnable callback=done; done=null; placed=null; if(callback!=null) callback.run();
+     }
+-    @Override protected void onServiceConnected() { active=this; }
++    @Override protected void onServiceConnected() { active=this; adForegroundEpoch++; }
+     // All reads here are limited to the current package/window identity.
+     // Only an active continuous solve with a recent direct game-to-Play
+     // transition may create a generic, expiring, one-use panel lease.
+@@ -102,6 +115,12 @@ public class AutoPlaceService extends AccessibilityService {
+         }
+     }
+     @Override public void onAccessibilityEvent(AccessibilityEvent e) {
++        // Track actual window changes independently of the Play recovery lease.
++        if(e.getEventType()==AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
++                e.getEventType()==AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
++            AccessibilityNodeInfo root=getRootInActiveWindow();
++            try {trackAdForeground(root);}finally {if(root!=null)root.recycle();}
++        }
+         if(gameOrigin.enabled() || storeSession.active(now())) {
+             CharSequence eventPackage=e.getPackageName();
+             if(eventPackage!=null && eventPackage.length()>0) {
+@@ -131,6 +150,7 @@ public class AutoPlaceService extends AccessibilityService {
+         AutoPlaceService a=active;
+         if(a==null)return -1;
+         AccessibilityNodeInfo root=a.getRootInActiveWindow();
++        a.trackAdForeground(root);
+         if(root==null)return -1;
+         try {return StoreExitRules.GAME.equals(packageOf(root))?root.getWindowId():-1;}
+         finally {root.recycle();}
+@@ -525,6 +545,7 @@ public class AutoPlaceService extends AccessibilityService {
+ 
+     private boolean inGame() {
+         AccessibilityNodeInfo node=getRootInActiveWindow();
++        trackAdForeground(node);
+         if(node==null) return false;
+         try {
+             if(gameOrigin.enabled() || storeSession.active(now())) observeForeground(node);
+diff --git a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+index 9047ad4..5248314 100644
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -155,7 +155,7 @@ public class CatOverlayService extends Service {
+             AdExitRules.Target ad="Ad exit detected".equals(captureMessage)?
+                 new AdExitRules.Target(intent.getStringExtra("adLabel"),
+                     intent.getFloatExtra("adX",-1),intent.getFloatExtra("adY",-1),
+-                    intent.getIntExtra("adWidth",0),intent.getIntExtra("adHeight",0),0):null;
++                    intent.getIntExtra("adWidth",0),intent.getIntExtra("adHeight",0),0,intent.getStringExtra("adIdentity")):null;
+             AdExitRules.Target reveal=intent.hasExtra("revealX")?
+                 new AdExitRules.Target(intent.hasExtra("revealLabel")?intent.getStringExtra("revealLabel"):StalledAdReveal.LABEL,intent.getFloatExtra("revealX",-1),
+                     intent.getFloatExtra("revealY",-1),intent.getIntExtra("revealWidth",0),
+@@ -452,6 +452,7 @@ public class CatOverlayService extends Service {
+         handler.postDelayed(()->{
+             if(!active.getAsBoolean()) return;
+             if(!AutoPlaceService.gameVisible()) {
++                adGate.forgetPending();
+                 stalledReveal.interrupt();adBack.interrupt();playoutGate.reset();playoutWindow=-1;
+                 if(AutoPlaceService.storeRecoveryPending()) watchExpectedStore(active,recheck,stop);
+                 else recheck.run();
+@@ -463,6 +464,7 @@ public class CatOverlayService extends Service {
+             ScreenCaptureService.ScreenCheck result=(screen,board,ad)->{
+                 if(!active.getAsBoolean()) return;
+                 if(screen==CatTrayRules.LOADING_SCREEN) {
++                    adGate.forgetPending();
+                     recheck.run();return;
+                 }
+                 if(screen==FrameRecoveryRules.FRAME_UNAVAILABLE) {
+@@ -479,6 +481,8 @@ public class CatOverlayService extends Service {
+                     recheck.run();
+                     return;
+                 }
++                if(adGate.scopedPending() && (ad.target==null || !ExploreNextRules.NEXT.equals(ad.target.label)))
++                    adGate.forgetPending();
+                 if(full || PlayoutRevealRules.reveal(ad.stalledReveal) || PlayoutRevealRules.next(ad.target)) {
+                     handleAd(ad,active,recheck,stop);
+                 } else if(FastPlayableRules.fast(ad.target) || RapidNextRules.rapid(ad.target)) {
+@@ -565,6 +569,7 @@ public class CatOverlayService extends Service {
+         if(!active.getAsBoolean()) return;
+         AdExitRules.Target ad=detection.target;
+         if(PlayoutRevealRules.next(ad)||PlayoutRevealRules.reveal(detection.stalledReveal)){
++            if(adGate.scopedPending())adGate.forgetPending();
+             handlePlayout(detection,active,recheck,stop,0);return;
+         }
+         if(ad!=null || !detection.visible) {playoutGate.reset();playoutWindow=-1;}
+@@ -629,7 +634,13 @@ public class CatOverlayService extends Service {
+         adBack.interrupt(); stalledReveal.interrupt(); // Prefer a real exit over fallbacks.
+         if(bubble!=null) bubble.setVisibility(View.INVISIBLE);
+         setCatState(R.drawable.cat_scanning);
+-        int decision=(home?homeGate:adGate).observe(ad);
++        boolean explore=ExploreNextRules.NEXT.equals(ad.label);
++        boolean retained=explore && adGate.scopedPending();
++        int decision=explore?
++            adGate.observeExplore(ad,ScreenCaptureService.freshAdEvidence(),android.os.SystemClock.elapsedRealtime()):
++            (home?homeGate:adGate).observe(ad);
++        if(explore && retained && decision==AdExitRules.Gate.TAP)
++            DiagnosticReport.event("Explore end card confirmed from a distinct fresh image in the same window");
+         DiagnosticReport.event("Candidate "+ad.label+" @ "+ad.x+","+ad.y+
+             ": "+(decision==AdExitRules.Gate.TAP?"confirmed":decision==AdExitRules.Gate.WAIT?"waiting for second observation":"retry limit"));
+         if(decision==AdExitRules.Gate.BLOCKED) {
+@@ -686,6 +697,10 @@ public class CatOverlayService extends Service {
+             else if(ok && rapid) handler.postDelayed(()->watchFastBadge(active,recheck,stop,4),450);
+             else scheduleAdProbe(active,recheck,stop,ok?ScreenRecognitionRules.NAVIGATION_SETTLE_MS:1500,true);
+         };
++        if(explore && ScreenCaptureService.freshAdEvidence()==null) {
++            DiagnosticReport.event("Explore exit withheld: capture or foreground scope changed before dispatch");
++            scheduleAdProbe(active,recheck,stop,1500,true);return;
++        }
+         if(!home)DiagnosticReport.adAttempt(actionLabel);
+         boolean sent=home || reveal ? AutoPlaceService.tapOnce(ad.x,ad.y,afterTap):
+             AutoPlaceService.tapGenericAdSkip(ad.x,ad.y,afterTap);
+@@ -876,6 +891,7 @@ public class CatOverlayService extends Service {
+         if(!ScreenCaptureService.requestVerification(verificationBoard,preflightPending,firstRecovery!=null,(screen,board,ad)->{
+             if(!verifyingPlacement || token!=verificationToken) return;
+             if(screen==CatTrayRules.LOADING_SCREEN) {
++                adGate.forgetPending();
+                 // No initial or retry gesture from a gray input tray.
+                 scheduleVerification(token,CatTrayRules.POLL_MS);return;
+             }
+@@ -1269,7 +1285,12 @@ public class CatOverlayService extends Service {
+         beginScreenRecovery();
+     }
+     private void forgetFrameEvidence() {
+-        adGate.forgetPending();homeGate.forgetPending();adBack.interrupt();stalledReveal.interrupt();
++        boolean pendingExplore=adGate.scopedPending();
++        boolean retained=adGate.retainOnFrameLoss(ScreenCaptureService.adScope(),android.os.SystemClock.elapsedRealtime());
++        if(pendingExplore)DiagnosticReport.event(retained?
++            "Capture gap: retained Explore exit observation; a new matching image is still required":
++            "Capture gap: cleared Explore exit observation (scope changed or expired)");
++        homeGate.forgetPending();adBack.interrupt();stalledReveal.interrupt();
+         if(firstRecovery!=null)firstRecovery.interrupt();
+         changedBoard=null;
+     }
+@@ -1310,7 +1331,7 @@ public class CatOverlayService extends Service {
+         if(!ScreenCaptureService.requestAdProbe((screen,board,ad)->{
+             if(!continuousRunning || token!=continuousToken) return;
+             if(screen==CatTrayRules.LOADING_SCREEN) {
+-                phase=0;handler.postDelayed(()->scanNext(token),CatTrayRules.POLL_MS);return;
++                adGate.forgetPending();phase=0;handler.postDelayed(()->scanNext(token),CatTrayRules.POLL_MS);return;
+             }
+             if(screen==FrameRecoveryRules.FRAME_UNAVAILABLE) {
+                 forgetFrameEvidence();
+@@ -1318,6 +1339,8 @@ public class CatOverlayService extends Service {
+                 handler.postDelayed(()->recoverScreen(token),1500);return;
+             }
+             if(ad.visible || ad.target!=null) {
++                if(adGate.scopedPending() && (ad.target==null || !ExploreNextRules.NEXT.equals(ad.target.label)))
++                    adGate.forgetPending();
+                 // Reassessment is ad-first and non-actionable. Confirm with
+                 // a full scan before entering the actionable recovery loop.
+                 scheduleAdProbe(()->continuousRunning && token==continuousToken,
+@@ -1411,7 +1434,7 @@ public class CatOverlayService extends Service {
+         if(!ScreenCaptureService.requestCompletionMonitor((screen,board,ad)->{
+             if(!continuousRunning || token!=continuousToken) return;
+             if(screen==CatTrayRules.LOADING_SCREEN) {
+-                phase=0;handler.postDelayed(()->scanNext(token),CatTrayRules.POLL_MS);return;
++                adGate.forgetPending();phase=0;handler.postDelayed(()->scanNext(token),CatTrayRules.POLL_MS);return;
+             }
+             if(screen==FrameRecoveryRules.FRAME_UNAVAILABLE) {
+                 forgetFrameEvidence();transitionTries=0;
+diff --git a/app/src/main/java/com/meowdoku/helper/ExploreNextRules.java b/app/src/main/java/com/meowdoku/helper/ExploreNextRules.java
+index 71e5436..6e4009d 100644
+--- a/app/src/main/java/com/meowdoku/helper/ExploreNextRules.java
++++ b/app/src/main/java/com/meowdoku/helper/ExploreNextRules.java
+@@ -21,7 +21,10 @@ final class ExploreNextRules {
+             c.bottom-c.top>=h*.007f && c.bottom-c.top<=h*.065f;
+     }
+     static boolean evidence(List<AdExitRules.Caption> captions,int w,int h) {
+-        if(w<=0 || h<=w)return false;
++        return destination(captions,w,h)!=null;
++    }
++    private static String destination(List<AdExitRules.Caption> captions,int w,int h) {
++        if(w<=0 || h<=w)return null;
+         for(AdExitRules.Caption p:captions) {
+             String prompt=AdExitRules.normalize(p.text);
+             if(!center(p,w,h) || y(p)<h*.38f || y(p)>h*.57f ||
+@@ -32,14 +35,15 @@ final class ExploreNextRules {
+                 for(AdExitRules.Caption c:captions) {
+                     if(center(c,w,h) && AdExitRules.normalize(c.text).equals("visit now") &&
+                         y(c)-y(d)>=h*.018f && y(c)-y(d)<=h*.13f && y(c)<h*.75f)
+-                        return true;
++                        return AdExitRules.normalize(d.text);
+                 }
+             }
+         }
+-        return false;
++        return null;
+     }
+     static AdExitRules.Target choose(List<AdExitRules.Caption> captions,int w,int h,AdExitRules.Target visual) {
+-        if(!evidence(captions,w,h) || AdExitRules.hasCountdown(captions,h) ||
++        String identity=destination(captions,w,h);
++        if(identity==null || AdExitRules.hasCountdown(captions,h) ||
+             visual==null || !SkipNextRules.NEXT.equals(visual.label) ||
+             visual.width!=w || visual.height!=h ||
+             visual.x<w*.79f || visual.x>=w || visual.y<h*.03f || visual.y>h*.14f)return null;
+@@ -53,7 +57,7 @@ final class ExploreNextRules {
+                 c.bottom-c.top<h*.004f || c.bottom-c.top>h*.045f)continue;
+             if(visual.x<c.left-w*.025f || visual.x>c.right+w*.025f ||
+                 Math.abs(visual.y-y(c))>h*.018f)continue;
+-            return new AdExitRules.Target(NEXT,x(c),y(c),w,h,105);
++            return new AdExitRules.Target(NEXT,x(c),y(c),w,h,105,identity);
+         }
+         return null;
+     }
+diff --git a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+index d2424e2..4047b59 100644
+--- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
++++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+@@ -46,6 +46,20 @@ public class ScreenCaptureService extends Service {
+     private boolean lightweightAdProbe,fastBadgeProbe,playoutProbe,completionMonitor;
+     private int capturedW,capturedH;
+     private boolean captureVisible=true,mappingReady;
++    private static long nextAdCaptureEpoch;
++    private long adCaptureEpoch=++nextAdCaptureEpoch;
++    private AdExitRules.Evidence adFrameEvidence;
++    static AdExitRules.Scope adScope() {
++        ScreenCaptureService a=active;
++        if(a==null || a.finished || !a.captureVisible || a.projection==null)return null;
++        int window=AutoPlaceService.gameWindowId();
++        return window<0?null:new AdExitRules.Scope(window,AutoPlaceService.adForegroundEpoch(),a.adCaptureEpoch);
++    }
++    static AdExitRules.Evidence freshAdEvidence() {
++        ScreenCaptureService a=active;
++        if(a==null || !uiActionsAllowed() || a.adFrameEvidence==null)return null;
++        return a.adFrameEvidence.scope.same(adScope())?a.adFrameEvidence:null;
++    }
+     private android.graphics.Rect mappedBounds;
+     private ScreenCheck verificationCallback;
+     private BoardAnalyzer.Result verificationBoard;
+@@ -382,9 +396,13 @@ public class ScreenCaptureService extends Service {
+                 @Override public void onCapturedContentResize(int width,int height) {
+                     if(capturedW!=width || capturedH!=height) {
+                         capturedW=width;capturedH=height;mappingReady=false;clearFirstCatReserve();
++                        adCaptureEpoch=++nextAdCaptureEpoch;adFrameEvidence=null;
+                     }
+                 }
+                 @Override public void onCapturedContentVisibilityChanged(boolean visible) {
++                    if(captureVisible!=visible) {
++                        adCaptureEpoch=++nextAdCaptureEpoch;adFrameEvidence=null;
++                    }
+                     captureVisible=visible;
+                     if(!visible) { mappingReady=false;clearFirstCatReserve(); }
+                 }
+@@ -556,6 +574,11 @@ public class ScreenCaptureService extends Service {
+                 missingFrame("ImageReader frame copy error: "+e.getClass().getSimpleName());return;
+             }
+             final Bitmap screenshot=storeCallback!=null?raw:normalizeCapture(raw);
++            // Record provenance for this newly acquired, normalized image only.
++            // Replacing an ImageReader surface must not change the projection epoch.
++            AdExitRules.Scope scope=storeCallback==null?adScope():null;
++            adFrameEvidence=screenshot!=null && scope!=null?
++                new AdExitRules.Evidence(scope,image.getTimestamp(),lastFreshImageAt):null;
+             // Cache permitted capture on the reader handler, BEFORE any OCR
+             // or solver worker that might stall or finish out of order.
+             if(diagnosticAllowed) DiagnosticReport.remember(screenshot==null?raw:screenshot,"Analysis frame");
+@@ -843,6 +866,7 @@ public class ScreenCaptureService extends Service {
+         status.putExtra("adLabel",target.label);
+         status.putExtra("adX",target.x); status.putExtra("adY",target.y);
+         status.putExtra("adWidth",target.width); status.putExtra("adHeight",target.height);
++        if(target.identity!=null)status.putExtra("adIdentity",target.identity);
+         sendBroadcast(status);
+     }
+     private void report(String message) {
+diff --git a/tests/ExploreCapture76Test.java b/tests/ExploreCapture76Test.java
+new file mode 100644
+index 0000000..ee6e432
+--- /dev/null
++++ b/tests/ExploreCapture76Test.java
+@@ -0,0 +1,62 @@
++package com.meowdoku.helper;
++
++import java.util.List;
++
++public final class ExploreCapture76Test {
++    static void check(boolean ok,String msg){if(!ok)throw new AssertionError(msg);}
++    static final int WAIT=AdExitRules.Gate.WAIT,TAP=AdExitRules.Gate.TAP,BLOCKED=AdExitRules.Gate.BLOCKED;
++    static final AdExitRules.Scope GAME=new AdExitRules.Scope(16618,4,12);
++    static AdExitRules.Evidence e(AdExitRules.Scope s,long time) {
++        return new AdExitRules.Evidence(s,time*1000000L,time);
++    }
++    static AdExitRules.Target target(String domain) {
++        int w=1440,h=3120;
++        var captions=List.of(
++            new AdExitRules.Caption("Ready to Explore?",532,1524,910,1572,false,false),
++            new AdExitRules.Caption(domain,610,1602,827,1658,false,false),
++            new AdExitRules.Caption("Visit Now",591,1800,846,1848,false,false),
++            new AdExitRules.Caption("Next →",1202,191,1352,220,false,false));
++        return ExploreNextRules.choose(captions,w,h,new AdExitRules.Target(SkipNextRules.NEXT,1215.75f,207,w,h,32));
++    }
++    public static void main(String[] args) {
++        var t=target("vicks.ca");
++        check(t!=null && t.x==1277 && t.y==205.5f && "vicks.ca".equals(t.identity),"Exact v0.75 Vicks report");
++        var g=new AdExitRules.Gate();
++        check(g.observeExplore(t,e(GAME,1000),1100)==WAIT,"First genuine observation only");
++        check(g.retainOnFrameLoss(GAME,4098),"ImageReader exhausted 12 attempts");
++        check(g.retainOnFrameLoss(GAME,6700),"Surface replacement does not invalidate scope");
++        check(!g.hasTapped(),"No frame gap itself can tap");
++        check(g.observeExplore(t,e(GAME,1000),6800)==WAIT,"Repeated/cached timestamp cannot tap");
++        check(g.observeExplore(t,e(GAME,7006),7100)==TAP,"Reported 6.006s gap then second fresh observation");
++        check(g.observeExplore(t,e(GAME,8000),8100)==WAIT,"Retry needs new first observation");
++        check(g.retainOnFrameLoss(GAME,11000),"Retain first retry observation");
++        check(g.observeExplore(t,e(GAME,14000),14100)==TAP,"Bounded retry succeeds");
++        check(g.observeExplore(t,e(GAME,15000),15100)==BLOCKED,"Unchanged end card still bounded to two taps");
++        g.reset();
++        check(g.observeExplore(t,e(GAME,20000),20100)==WAIT,"New ad episode");
++        check(!g.retainOnFrameLoss(GAME,35001),"First observation expires at 15s; missing reads cannot extend it");
++        check(g.observeExplore(t,e(GAME,36000),36100)==WAIT,"After expiry needs two new images");
++        for(AdExitRules.Scope altered:List.of(new AdExitRules.Scope(16619,4,12),
++            new AdExitRules.Scope(16618,5,12),new AdExitRules.Scope(16618,4,13))) {
++            g.reset();
++            check(g.observeExplore(t,e(GAME,1000),1100)==WAIT,"First image in original scope");
++            check(!g.retainOnFrameLoss(altered,4000),"Window, app switch or projection change clears evidence");
++            check(g.observeExplore(t,e(altered,7000),7100)==WAIT,"Changed scope cannot use old observation");
++        }
++        g.reset();g.observeExplore(t,e(GAME,1000),1100);
++        check(!g.retainOnFrameLoss(null,4000),"Hidden capture clears evidence");
++        check(g.observeExplore(t,null,7000)==WAIT,"Missing image provenance cannot tap");
++        g.reset();g.observeExplore(t,e(GAME,1000),1100);
++        var changed=target("other.ca");
++        check(changed!=null && !t.same(changed),"Different advertiser is not same candidate");
++        check(g.observeExplore(changed,e(GAME,7000),7100)==WAIT,"Changed advertiser needs new confirmation");
++        check(g.observeExplore(changed,e(GAME,7300),7400)==TAP,"Two observations of new advertiser");
++        g.reset();g.observeExplore(t,e(GAME,1000),1100);g.forgetPending();
++        check(g.observeExplore(t,e(GAME,7000),7100)==WAIT,"Fresh contradictory frame clears old evidence");
++        var skip=new AdExitRules.Target("skip",1250,200,1440,3120,1);
++        g.reset();g.observe(skip);
++        check(!g.retainOnFrameLoss(GAME,3000),"Other ad controls keep existing gap behavior");
++        check(g.observe(skip)==WAIT,"Other controls must restart confirmation");
++        System.out.println("v0.76 Vicks static-ad replay, stale-frame, expiry, window/scope, advertiser and retry safety checks passed.");
++    }
++}
