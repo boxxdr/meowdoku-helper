@@ -1,0 +1,375 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 10f2aa3..ea82d21 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@ android {
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 83
+-        versionName '0.83'
++        versionCode 84
++        versionName '0.84'
+     }
+ }
+ 
+diff --git a/app/src/main/java/com/meowdoku/helper/AdExitRules.java b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+index 91c027c..1850f21 100644
+--- a/app/src/main/java/com/meowdoku/helper/AdExitRules.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+@@ -341,7 +341,7 @@ final class AdExitRules {
+     }
+ 
+     static boolean scopedExit(Target t) {
+-        return t!=null && ((ExploreNextRules.NEXT.equals(t.label) && t.identity!=null) || ShoppingCardRules.scoped(t) || VideoPillRules.target(t) || SponsoredCloseRules.target(t));
++        return t!=null && ((ExploreNextRules.NEXT.equals(t.label) && t.identity!=null) || ShoppingCardRules.scoped(t) || VideoPillRules.target(t) || SponsoredCloseRules.target(t) || WebsiteAdRules.target(t));
+     }
+ 
+     /** Two independent captures of the same label/location before each tap.
+diff --git a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+index 4c9d993..d3b7fda 100644
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -20,9 +20,23 @@ public class AutoPlaceService extends AccessibilityService {
+         // Track actual foreground transitions, including away and back into
+         // the same window, without reading external-window content.
+         if(!pkg.equals(adForegroundPackage) || window!=adForegroundWindow) {
++            DiagnosticReport.adForegroundChanged(foregroundKind(adForegroundPackage),adForegroundWindow,
++                foregroundKind(pkg),window);
+             adForegroundPackage=pkg;adForegroundWindow=window;adForegroundEpoch++;
+         }
+     }
++    private String foregroundKind(String pkg) {
++        if(StoreExitRules.GAME.equals(pkg))return "Meowdoku";
++        if(StoreExitRules.STORE.equals(pkg))return "Google Play";
++        if(getPackageName().equals(pkg))return "Helper";
++        if(pkg.isEmpty())return "Unavailable";
++        if(pkg.equals("com.android.chrome")||pkg.equals("com.sec.android.app.sbrowser")||
++            pkg.startsWith("org.mozilla.firefox")||pkg.equals("com.microsoft.emmx")||
++            pkg.equals("com.brave.browser")||pkg.startsWith("com.opera.browser")||
++            pkg.equals("com.duckduckgo.mobile.android")||pkg.equals("com.android.browser"))
++            return "Browser";
++        return "Other window (not inspected)";
++    }
+     static long adForegroundEpoch() { return adForegroundEpoch; }
+     private final Handler h = new Handler(Looper.getMainLooper());
+     private int generation;
+@@ -170,7 +184,7 @@ public class AutoPlaceService extends AccessibilityService {
+     // caller already verified two fresh frames of this same exit.
+     static boolean clickVerifiedGameClose(AdExitRules.Target target) {
+         AutoPlaceService a=active;
+-        if(a==null || a.running || !AdExitRules.Gate.delayedClose(target) ||
++        if(a==null || a.running || (!AdExitRules.Gate.delayedClose(target) && !WebsiteAdRules.accessibleTarget(target)) ||
+             ScreenCaptureService.freshAdEvidence()==null || !a.inGame())return false;
+         AccessibilityNodeInfo root=a.getRootInActiveWindow();
+         if(root==null)return false;
+@@ -189,10 +203,13 @@ public class AutoPlaceService extends AccessibilityService {
+             if(b.width()>0 && b.height()>0 && b.width()<target.width*.48f && b.height()<target.height*.12f &&
+                 Math.abs(b.centerX()-target.x)<=target.width*.025f && Math.abs(b.centerY()-target.y)<=target.height*.015f) {
+                 for(CharSequence label:new CharSequence[]{node.getText(),node.getContentDescription()}) {
+-                    if(label!=null && target.label.equals(FooterCloseRules.exitLabel(label.toString())) &&
++                    if(label!=null && (WebsiteAdRules.accessibleTarget(target)?
++                        WebsiteAdRules.accessibleClose(new AdExitRules.Caption(label.toString(),
++                            b.left,b.top,b.right,b.bottom,true,true),target.width,target.height):
++                        target.label.equals(FooterCloseRules.exitLabel(label.toString()))) &&
+                         StoreExitRules.GAME.equals(packageOf(node)) && node.getWindowId()==window &&
+                         gameWindowId()==window && ScreenCaptureService.freshAdEvidence()!=null) {
+-                        storeSession.armPanel(now());
++                        if(!WebsiteAdRules.accessibleTarget(target))storeSession.armPanel(now());
+                         boolean clicked=node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+                         if(!clicked)storeSession.cancel();
+                         DiagnosticReport.event("Verified game Close AX action submitted="+clicked);
+@@ -435,6 +452,15 @@ public class AutoPlaceService extends AccessibilityService {
+             android.util.Log.w("MeowdokuHelper","Ad accessibility inspection failed",e);
+             return AdExitRules.Detection.NONE;
+         } finally { root.recycle(); }
++        if(WebsiteAdRules.evidence(scan.captions,scan.width,scan.height,scan.adChoices)) {
++            boolean countdown=WebsiteAdRules.countdown(scan.captions,scan.width,scan.height);
++            AdExitRules.Target close=WebsiteAdRules.choose(scan.captions,scan.width,scan.height,scan.adChoices,scan.cross);
++            DiagnosticReport.recognition("Game ad",scan,close,countdown?
++                "Website ad: countdown active; suppress artwork/CTA candidates":close!=null?
++                "Website ad: independently verified close control":
++                "Website ad: no safe close; suppress logo/image/Visit Site taps and Back");
++            return new AdExitRules.Detection(true,close,countdown,false);
++        }
+         if(scan.videoPill!=null && VideoPillRules.wrapper(scan.captions,scan.width,scan.height)) {
+             boolean countdown=AdExitRules.hasCountdown(scan.captions,scan.height);
+             boolean waiting=!scan.videoPill.ready();
+diff --git a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+index 056fb52..db6c6ff 100644
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -710,11 +710,18 @@ public class CatOverlayService extends Service {
+             scheduleAdProbe(active,recheck,stop,1500,true);return;
+         }
+         if(!home)DiagnosticReport.adAttempt(actionLabel);
++        if(WebsiteAdRules.accessibleTarget(ad)) {
++            // If the exact accessible close disappears or rejects ACTION_CLICK,
++            // never fall back to tapping its coordinates on the linked image.
++            boolean clicked=AutoPlaceService.clickVerifiedGameClose(ad);
++            DiagnosticReport.event("Website close AX action submitted="+clicked+"; no coordinate fallback");
++            afterTap.accept(clicked);return;
++        }
+         if(delayedClose && AutoPlaceService.clickVerifiedGameClose(ad)) {
+             DiagnosticReport.event("Verified Close: AX action submitted; checking next fresh frame");
+             afterTap.accept(true);return;
+         }
+-        boolean sent=home || reveal ? AutoPlaceService.tapOnce(ad.x,ad.y,afterTap):
++        boolean sent=home || reveal || WebsiteAdRules.target(ad) ? AutoPlaceService.tapOnce(ad.x,ad.y,afterTap):
+             AutoPlaceService.tapGenericAdSkip(ad.x,ad.y,afterTap);
+         if(!sent) {if(!home)DiagnosticReport.adResult(actionLabel,false);scheduleAdProbe(active,recheck,stop,1500,true);}
+     }
+diff --git a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+index 6018fde..b82cbd8 100644
+--- a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
++++ b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+@@ -57,7 +57,23 @@ final class DiagnosticReport {
+     static synchronized void freshFrame(long timestamp){if(sessionOpen&&monitoring)performance.fresh(timestamp,SystemClock.elapsedRealtime());}
+     static synchronized void captureMiss(){if(sessionOpen&&monitoring)performance.captureMiss();}
+     static synchronized void animation(boolean changed){if(sessionOpen)performance.animation(changed);}
+-    static synchronized void adAttempt(String label){if(sessionOpen&&monitoring)performance.adAttempt(label,SystemClock.elapsedRealtime());}
++    private static long lastAdAttemptAt=-1;
++    private static String lastAdAttemptLabel="";
++    static synchronized void adAttempt(String label){
++        if(sessionOpen&&monitoring){
++            long now=SystemClock.elapsedRealtime();
++            lastAdAttemptAt=now;lastAdAttemptLabel=label;
++            performance.adAttempt(label,now);
++        }
++    }
++    static synchronized void adForegroundChanged(String from,int oldWindow,String to,int newWindow){
++        long elapsed=SystemClock.elapsedRealtime()-lastAdAttemptAt;
++        if(!sessionOpen||!monitoring||lastAdAttemptAt<0||elapsed<0||elapsed>10000L)return;
++        if(from.equals(to)&&oldWindow==newWindow)return;
++        // App category and window identity only, no external page content.
++        event("Foreground after ad action "+lastAdAttemptLabel+" ("+elapsed+" ms): "+
++            from+"/"+oldWindow+" -> "+to+"/"+newWindow);
++    }
+     static synchronized void adResult(String label,boolean ok){if(sessionOpen&&monitoring)performance.adResult(label,ok,SystemClock.elapsedRealtime());}
+ 
+     static synchronized void trayResult(boolean direct) {
+@@ -167,6 +183,7 @@ final class DiagnosticReport {
+         lastFrameAt=-1;lastPlanAt=-1;lastRecognitionAt=-1;recognition="No recognition yet";
+         lastFrameSource="No permitted frame";
+         cachedCapture="Capture state not observed";cachedAccess="Accessibility state not observed";
++        lastAdAttemptAt=-1;lastAdAttemptLabel="";
+         events.clear();timings.clear();screenTimings.clear();performance=new PerformanceDiagnostics();
+     }
+     static synchronized void event(String s) {
+diff --git a/app/src/main/java/com/meowdoku/helper/WebsiteAdRules.java b/app/src/main/java/com/meowdoku/helper/WebsiteAdRules.java
+new file mode 100644
+index 0000000..02715a8
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/WebsiteAdRules.java
+@@ -0,0 +1,125 @@
++package com.meowdoku.helper;
++
++import java.util.List;
++
++/** Website creatives may contain X-like logos and full-image links. Do not
++ * treat AdChoices plus a commerce footer as proof that artwork is an exit. */
++final class WebsiteAdRules {
++    static final String AX_CLOSE="website-ax-close", VISUAL_CLOSE="website-visual-x";
++    static boolean target(AdExitRules.Target t) {
++        return t!=null && t.identity!=null && (AX_CLOSE.equals(t.label)||VISUAL_CLOSE.equals(t.label));
++    }
++    static boolean accessibleTarget(AdExitRules.Target t) {return target(t)&&AX_CLOSE.equals(t.label);}
++    private static boolean valid(AdExitRules.Caption c,int w,int h) {
++        return c.left>=0&&c.top>=0&&c.right<=w&&c.bottom<=h&&c.right>c.left&&c.bottom>c.top;
++    }
++    private static float x(AdExitRules.Caption c){return (c.left+c.right)*.5f;}
++    private static float y(AdExitRules.Caption c){return (c.top+c.bottom)*.5f;}
++    private static boolean contains(AdExitRules.Caption c,float x,float y) {
++        return x>=c.left&&x<c.right&&y>=c.top&&y<c.bottom;
++    }
++    private static boolean visit(String text) {
++        String s=AdExitRules.normalize(text);
++        return s.equals("visit site")||s.equals("visit website")||s.equals("visit our website")||
++            s.equals("go to website")||s.equals("open website");
++    }
++    private static boolean footer(AdExitRules.Caption c,int w,int h) {
++        return valid(c,w,h)&&visit(c.text)&&y(c)>=h*.80&&y(c)<=h*.99;
++    }
++    private static boolean imageLink(AdExitRules.Caption c,int w,int h) {
++        if(!valid(c,w,h)||!c.accessible||!c.clickable||c.right-c.left<w*.55||
++            c.bottom-c.top<h*.20||c.bottom-c.top>h*.80)return false;
++        String s=AdExitRules.normalize(c.text);
++        return s.contains("utm_")||s.contains("utm%")||s.contains("gad_")||
++            s.contains("https://")||s.contains("http://")||s.contains("https%3a")||
++            s.contains("http%3a")||s.contains("%3f")||s.matches(".*\\.[a-z]{2,12}(?:/.*)?");
++    }
++    static boolean evidence(List<AdExitRules.Caption> captions,int w,int h,boolean adChoices) {
++        if(w<=0||h<=w)return false;
++        boolean visitFooter=false,clickableFooter=false,image=false;
++        for(AdExitRules.Caption c:captions) {
++            if(footer(c,w,h)){visitFooter=true;clickableFooter|=c.accessible&&c.clickable;}
++            image|=imageLink(c,w,h);
++        }
++        return visitFooter&&(adChoices||clickableFooter&&image);
++    }
++    static boolean countdown(List<AdExitRules.Caption> captions,int w,int h) {
++        if(AdExitRules.hasCountdown(captions,h))return true;
++        for(AdExitRules.Caption c:captions) {
++            if(!valid(c,w,h)||c.right-c.left>w*.11||c.bottom-c.top>h*.055||
++                y(c)<h*.025||y(c)>h*.16||(x(c)>w*.15&&x(c)<w*.85))continue;
++            // Some SDKs expose just a bare number (e.g. AX "1"), not
++            // "Skip in 1". Ignore prices and numbers in the creative.
++            if(AdExitRules.normalize(c.text).replace(" ","").matches("0*[1-9][0-9]?s?"))return true;
++        }
++        return false;
++    }
++    static boolean exitLabel(String text) {
++        String s=AdExitRules.normalize(text);
++        return AdExitRules.crossLabel(s)||s.equals("close")||s.equals("close button")||
++            s.equals("close ad")||s.equals("close advertisement")||s.equals("dismiss ad");
++    }
++    private static boolean smallCorner(AdExitRules.Caption c,int w,int h) {
++        return valid(c,w,h)&&c.right-c.left<=w*.22&&c.bottom-c.top<=h*.105&&
++            (x(c)<=w*.20||x(c)>=w*.80)&&y(c)>=h*.025&&y(c)<=h*.18;
++    }
++    static boolean accessibleClose(AdExitRules.Caption c,int w,int h) {
++        return c.accessible&&c.clickable&&smallCorner(c,w,h)&&exitLabel(c.text);
++    }
++    private static boolean insideImage(List<AdExitRules.Caption> captions,int w,int h,float x,float y) {
++        for(AdExitRules.Caption c:captions)
++            if(imageLink(c,w,h)&&contains(c,x,y))return true;
++        return false;
++    }
++    private static String identity(List<AdExitRules.Caption> captions,int w,int h) {
++        String link="",creative="";
++        for(AdExitRules.Caption c:captions) {
++            if(imageLink(c,w,h)){
++                String s=AdExitRules.normalize(c.text);
++                if(s.compareTo(link)>0)link=s;
++            }
++            if(!c.accessible&&x(c)>=w*.12&&x(c)<=w*.88&&y(c)>h*.20&&y(c)<h*.85) {
++                String s=AdExitRules.normalize(c.text);
++                if(s.length()>=8&&(s.length()>creative.length()||
++                    s.length()==creative.length()&&s.compareTo(creative)>0))creative=s;
++            }
++        }
++        return !link.isEmpty()?"link:"+link:!creative.isEmpty()?"creative:"+creative:null;
++    }
++    static AdExitRules.Target choose(List<AdExitRules.Caption> captions,int w,int h,
++            boolean adChoices,AdExitRules.Target cross) {
++        if(!evidence(captions,w,h,adChoices)||countdown(captions,w,h))return null;
++        String identity=identity(captions,w,h);
++        if(identity==null)return null;
++        // A real compact enabled accessibility close is actionable only
++        // through its own AX action; never send a coordinate tap to the ad.
++        for(AdExitRules.Caption c:captions) {
++            if(accessibleClose(c,w,h)) {
++                // An ambiguous accessible "X" inside linked art is not a
++                // semantic close action. A separate explicit Close button
++                // can still be invoked directly, never as a screen tap.
++                if(AdExitRules.crossLabel(AdExitRules.normalize(c.text))&&
++                    (insideImage(captions,w,h,x(c),y(c))||cross==null||
++                        !contains(c,cross.x,cross.y)))continue;
++                return new AdExitRules.Target(AX_CLOSE,x(c),y(c),w,h,125,identity);
++            }
++        }
++        // Visual-only fallback requires independent OCR of the actual X,
++        // known link geometry, and a point outside ALL known destinations.
++        if(cross==null||cross.width!=w||cross.height!=h||!AdExitRules.crossLabel(cross.label)||
++            !Float.isFinite(cross.x)||!Float.isFinite(cross.y)||cross.x<=0||cross.x>=w||
++            cross.y<h*.025||cross.y>h*.18||(cross.x>w*.20&&cross.x<w*.80))return null;
++        boolean image=false,ocrX=false;
++        for(AdExitRules.Caption c:captions) {
++            if(!valid(c,w,h))continue;
++            if(imageLink(c,w,h))image=true;
++            // Do not click a URL/CTA or a large interactive image, even if
++            // OCR incorrectly reads its text as an X.
++            boolean largeClick=c.accessible&&c.clickable&&c.right-c.left>=w*.55&&c.bottom-c.top>=h*.15;
++            if((imageLink(c,w,h)||footer(c,w,h)||largeClick)&&contains(c,cross.x,cross.y))return null;
++            if(!c.accessible&&smallCorner(c,w,h)&&AdExitRules.crossLabel(AdExitRules.normalize(c.text))&&
++                contains(c,cross.x,cross.y)&&c.right-c.left<=w*.10&&c.bottom-c.top<=h*.06)ocrX=true;
++        }
++        return image&&ocrX?new AdExitRules.Target(VISUAL_CLOSE,cross.x,cross.y,w,h,110,identity):null;
++    }
++}
+diff --git a/tests/WebsiteAd84Test.java b/tests/WebsiteAd84Test.java
+new file mode 100644
+index 0000000..c3fdbe4
+--- /dev/null
++++ b/tests/WebsiteAd84Test.java
+@@ -0,0 +1,80 @@
++package com.meowdoku.helper;
++
++import java.util.ArrayList;
++import java.util.List;
++
++public final class WebsiteAd84Test {
++    static final int W=1440,H=3120;
++    static final AdExitRules.Scope GAME=new AdExitRules.Scope(17596,1,1);
++    static void check(boolean ok,String msg){if(!ok)throw new AssertionError(msg);}
++    static AdExitRules.Caption c(String s,int l,int t,int r,int b,boolean ax,boolean click){
++        return new AdExitRules.Caption(s,l,t,r,b,ax,click);
++    }
++    static List<AdExitRules.Caption> report(){
++        return new ArrayList<>(List.of(
++            c("Sobeyr",96,229,457,364,false,false),
++            c("Don't Miss This",242,1929,1201,2039,false,false),
++            c("Week's Offers",282,2141,1151,2250,false,false),
++            c("Visit Site",206,2937,454,2977,false,false),
++            c("%3Futm_source%3Dgoogle%26utm_medium%3Dcpc%26gad_source%3D5",37,168,1401,1533,true,true),
++            c("Visit Site",37,2853,1401,3063,true,true),
++            c("1",1260,213,1357,311,true,false)));
++    }
++    static AdExitRules.Target x(float x,float y){return new AdExitRules.Target("x",x,y,W,H,20);}
++    static AdExitRules.Target choose(List<AdExitRules.Caption> captions,AdExitRules.Target cross){
++        return WebsiteAdRules.choose(captions,W,H,true,cross);
++    }
++    static AdExitRules.Evidence frame(AdExitRules.Scope scope,long ms){
++        return new AdExitRules.Evidence(scope,ms*1000000L,ms);
++    }
++    public static void main(String[] args){
++        var captions=report();var logo=x(222,294);
++        check(SkipNextRules.footerCross(captions,W,H,true,logo)!=null,"Reproduce previous false-positive path");
++        check(WebsiteAdRules.evidence(captions,W,H,true),"Sobeys linked website card");
++        check(WebsiteAdRules.countdown(captions,W,H),"Bare accessible 1 is countdown");
++        check(choose(captions,logo)==null,"Never tap merchant logo during countdown");
++        captions.remove(captions.size()-1);
++        check(!WebsiteAdRules.countdown(captions,W,H),"Countdown expired");
++        check(choose(captions,logo)==null,"Never tap logo after countdown either");
++        captions.add(c("X",198,270,246,318,false,false));
++        check(choose(captions,logo)==null,"Even OCR X inside clickable artwork cannot authorize a gesture");
++        captions.add(c("X",198,270,246,318,true,true));
++        check(choose(captions,logo)==null,"Ambiguous clickable X inside image is still not an exit");
++        captions.remove(captions.size()-1);
++        captions.add(c("Close button",1260,213,1357,311,true,false));
++        check(choose(captions,logo)==null,"Nonclickable AX close cannot authorize action");
++        captions.remove(captions.size()-1);
++        captions.add(c("Close button",1260,213,1357,311,true,true));
++        var ready=choose(captions,logo);
++        check(WebsiteAdRules.accessibleTarget(ready)&&ready.x==1308.5f&&ready.y==262f,
++            "Use exact independent close action, not false visual X");
++        check(AdExitRules.scopedExit(ready),"Website exits must use fresh scoped evidence");
++        captions.add(c("2",1250,212,1350,310,false,false));
++        check(choose(captions,logo)==null,"Countdown blocks AX close too");
++        captions.remove(captions.size()-1);captions.remove(captions.size()-1);
++        // If a real visible X is outside the linked image, OCR must agree.
++        // At y=140 the target is above the image bounds (top=168).
++        var outside=x(1310,140);
++        check(choose(captions,outside)==null,"A visual cross alone is insufficient");
++        captions.add(c("X",1284,113,1336,166,false,false));
++        var visual=choose(captions,outside);
++        check(WebsiteAdRules.target(visual)&&!WebsiteAdRules.accessibleTarget(visual),
++            "Verified visual X outside linked creative can use coordinate tap");
++        check(choose(captions,x(330,2957))==null,"Visit Site button cannot be selected");
++        captions.removeIf(a->a.accessible);
++        check(choose(captions,outside)==null,"Missing creative link bounds blocks visual fallback");
++        check(WebsiteAdRules.evidence(captions,W,H,true),"Still classify ad if AX unavailable");
++        check(!WebsiteAdRules.evidence(captions,W,H,false),"Ordinary website words without ad evidence insufficient");
++        captions=report();captions.remove(captions.size()-1);
++        captions.add(c("4.97",160,1184,550,1462,false,false));
++        check(!WebsiteAdRules.countdown(captions,W,H),"Do not mistake price for countdown");
++        var gate=new AdExitRules.Gate();
++        check(gate.observeExplore(ready,frame(GAME,1000),1100)==AdExitRules.Gate.WAIT,"First fresh frame");
++        check(gate.observeExplore(ready,frame(GAME,1000),1200)==AdExitRules.Gate.WAIT,"Duplicate frame");
++        check(gate.observeExplore(ready,frame(GAME,2000),2100)==AdExitRules.Gate.TAP,"Second fresh frame");
++        gate.reset();gate.observeExplore(ready,frame(GAME,1000),1100);
++        check(gate.observeExplore(ready,frame(new AdExitRules.Scope(17597,2,1),2000),2100)
++            ==AdExitRules.Gate.WAIT,"New window needs new verification");
++        System.out.println("v0.84 website logo, positive-countdown and click-through safety regressions passed.");
++    }
++}
