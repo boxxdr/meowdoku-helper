@@ -1,0 +1,151 @@
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 84
+-        versionName '0.84'
++        versionCode 85
++        versionName '0.85'
+     }
+ }
+ 
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -204,8 +204,8 @@
+                 Math.abs(b.centerX()-target.x)<=target.width*.025f && Math.abs(b.centerY()-target.y)<=target.height*.015f) {
+                 for(CharSequence label:new CharSequence[]{node.getText(),node.getContentDescription()}) {
+                     if(label!=null && (WebsiteAdRules.accessibleTarget(target)?
+-                        WebsiteAdRules.accessibleClose(new AdExitRules.Caption(label.toString(),
+-                            b.left,b.top,b.right,b.bottom,true,true),target.width,target.height):
++                        WebsiteAdRules.matchesAccessibleTarget(target,new AdExitRules.Caption(label.toString(),
++                            b.left,b.top,b.right,b.bottom,true,true)):
+                         target.label.equals(FooterCloseRules.exitLabel(label.toString()))) &&
+                         StoreExitRules.GAME.equals(packageOf(node)) && node.getWindowId()==window &&
+                         gameWindowId()==window && ScreenCaptureService.freshAdEvidence()!=null) {
+--- a/app/src/main/java/com/meowdoku/helper/WebsiteAdRules.java
++++ b/app/src/main/java/com/meowdoku/helper/WebsiteAdRules.java
+@@ -5,11 +5,13 @@
+ /** Website creatives may contain X-like logos and full-image links. Do not
+  * treat AdChoices plus a commerce footer as proof that artwork is an exit. */
+ final class WebsiteAdRules {
+-    static final String AX_CLOSE="website-ax-close", VISUAL_CLOSE="website-visual-x";
++    static final String AX_CLOSE="website-ax-close", AX_SKIP="website-ax-skip", VISUAL_CLOSE="website-visual-x";
+     static boolean target(AdExitRules.Target t) {
+-        return t!=null && t.identity!=null && (AX_CLOSE.equals(t.label)||VISUAL_CLOSE.equals(t.label));
++        return t!=null && t.identity!=null && (AX_CLOSE.equals(t.label)||AX_SKIP.equals(t.label)||VISUAL_CLOSE.equals(t.label));
+     }
+-    static boolean accessibleTarget(AdExitRules.Target t) {return target(t)&&AX_CLOSE.equals(t.label);}
++    static boolean accessibleTarget(AdExitRules.Target t) {
++        return target(t)&&(AX_CLOSE.equals(t.label)||AX_SKIP.equals(t.label));
++    }
+     private static boolean valid(AdExitRules.Caption c,int w,int h) {
+         return c.left>=0&&c.top>=0&&c.right<=w&&c.bottom<=h&&c.right>c.left&&c.bottom>c.top;
+     }
+@@ -66,6 +68,24 @@
+     static boolean accessibleClose(AdExitRules.Caption c,int w,int h) {
+         return c.accessible&&c.clickable&&smallCorner(c,w,h)&&exitLabel(c.text);
+     }
++    // After the countdown, some website ads expose an enabled "Skip"
++    // accessibility node rather than a close X. Only a compact control in
++    // the actual corner can be invoked, never text or a full-image link.
++    static boolean accessibleSkip(AdExitRules.Caption c,int w,int h) {
++        if(!c.accessible||!c.clickable||!smallCorner(c,w,h)||
++            c.right-c.left>w*.15||c.bottom-c.top>h*.075||
++            (x(c)>w*.15&&x(c)<w*.85)||y(c)>h*.16)return false;
++        String label=AdExitRules.normalize(c.text);
++        return label.equals("skip")||label.equals("skip ad")||label.equals("skip advertisement")||
++            label.equals("skip video");
++    }
++    static boolean matchesAccessibleTarget(AdExitRules.Target t,AdExitRules.Caption c) {
++        if(!accessibleTarget(t)||!contains(c,t.x,t.y))return false;
++        // A Skip approval never authorizes a different Close control, or
++        // vice versa, even if the SDK reuses the same location.
++        return AX_SKIP.equals(t.label)?accessibleSkip(c,t.width,t.height):
++            accessibleClose(c,t.width,t.height);
++    }
+     private static boolean insideImage(List<AdExitRules.Caption> captions,int w,int h,float x,float y) {
+         for(AdExitRules.Caption c:captions)
+             if(imageLink(c,w,h)&&contains(c,x,y))return true;
+@@ -104,6 +124,10 @@
+                 return new AdExitRules.Target(AX_CLOSE,x(c),y(c),w,h,125,identity);
+             }
+         }
++        for(AdExitRules.Caption c:captions) {
++            if(accessibleSkip(c,w,h))
++                return new AdExitRules.Target(AX_SKIP,x(c),y(c),w,h,125,identity);
++        }
+         // Visual-only fallback requires independent OCR of the actual X,
+         // known link geometry, and a point outside ALL known destinations.
+         if(cross==null||cross.width!=w||cross.height!=h||!AdExitRules.crossLabel(cross.label)||
+--- /dev/null
++++ b/tests/WebsiteAd85Test.java
+@@ -0,0 +1,67 @@
++package com.meowdoku.helper;
++
++import java.util.ArrayList;
++import java.util.List;
++
++public final class WebsiteAd85Test {
++    static final int W=1440,H=3120;
++    static final AdExitRules.Scope GAME=new AdExitRules.Scope(17676,1,1);
++    static void check(boolean ok,String msg){if(!ok)throw new AssertionError(msg);}
++    static AdExitRules.Caption c(String s,int l,int t,int r,int b,boolean ax,boolean click){
++        return new AdExitRules.Caption(s,l,t,r,b,ax,click);
++    }
++    // Exact AX-only recognition from the 02:49 v0.84 diagnostic.
++    static List<AdExitRules.Caption> report(){
++        return new ArrayList<>(List.of(
++            c("%3Futm_source%3Dgoogle%26utm_medium%3Dcpc%26gad_source%3D5",37,168,1401,1533,true,true),
++            c("Visit Site",37,2853,1401,3063,true,true),
++            c("Visit Site",201,2924,460,2992,true,false),
++            c("Skip",1260,213,1357,311,true,true)));
++    }
++    static AdExitRules.Target choose(List<AdExitRules.Caption> captions){
++        return WebsiteAdRules.choose(captions,W,H,false,null);
++    }
++    static AdExitRules.Evidence frame(AdExitRules.Scope scope,long ms){
++        return new AdExitRules.Evidence(scope,ms*1000000L,ms);
++    }
++    public static void main(String[] args){
++        var a=report();var skip=a.get(3);var ready=choose(a);
++        check(WebsiteAdRules.evidence(a,W,H,false),"Website card even when visual AdChoices missing");
++        check(ready!=null&&WebsiteAdRules.AX_SKIP.equals(ready.label)&&ready.x==1308.5f&&ready.y==262f,
++            "Exact reported Skip node is actionable without a visual X");
++        check(WebsiteAdRules.accessibleTarget(ready)&&AdExitRules.scopedExit(ready),
++            "Skip requires the existing fresh scoped AX-only action path");
++        check(WebsiteAdRules.matchesAccessibleTarget(ready,skip),"Exact enabled Skip node");
++        check(!WebsiteAdRules.matchesAccessibleTarget(ready,a.get(0)),"Never click linked creative");
++        check(!WebsiteAdRules.matchesAccessibleTarget(ready,a.get(1)),"Never click Visit Site");
++        var close=c("Close button",1260,213,1357,311,true,true);
++        check(!WebsiteAdRules.matchesAccessibleTarget(ready,close),"Skip cannot authorize a newly arrived close");
++        a.set(3,close);var next=choose(a);
++        check(next!=null&&!ready.same(next)&&WebsiteAdRules.accessibleTarget(next),
++            "Skip and Close need separate observations even at the same location");
++        check(!WebsiteAdRules.matchesAccessibleTarget(next,skip),"Close cannot authorize Skip");
++        a.set(3,c("Skip",1260,213,1357,311,true,false));
++        check(choose(a)==null,"Disabled/nonclickable Skip must wait");
++        check(!WebsiteAdRules.matchesAccessibleTarget(ready,a.get(3)),"Recheck clickability at dispatch");
++        a.set(3,c("Skip",1260,213,1357,311,false,false));
++        check(choose(a)==null,"OCR words alone do not authorize tapping artwork");
++        a.set(3,c("Skip",37,168,1401,1533,true,true));
++        check(choose(a)==null,"Large link labelled Skip is not a compact button");
++        a.set(3,c("Skip",600,800,697,898,true,true));
++        check(choose(a)==null,"Skip in artwork is not a corner control");
++        a.set(3,skip);a.add(c("1",1260,213,1357,311,true,false));
++        check(choose(a)==null,"Positive bare countdown blocks the action");
++        a.remove(a.size()-1);a.add(c("Skip in 1",1260,213,1357,311,false,false));
++        check(choose(a)==null,"Explicit countdown also blocks Skip");
++        a=report();a.remove(0);
++        check(choose(a)==null,"Unverified website/card identity cannot authorize action");
++        var gate=new AdExitRules.Gate();
++        check(gate.observeExplore(ready,frame(GAME,1000),1100)==AdExitRules.Gate.WAIT,"First fresh image");
++        check(gate.observeExplore(ready,frame(GAME,1000),1200)==AdExitRules.Gate.WAIT,"Duplicate frame");
++        check(gate.observeExplore(ready,frame(GAME,2000),2100)==AdExitRules.Gate.TAP,"Second fresh image");
++        gate.reset();gate.observeExplore(ready,frame(GAME,1000),1100);
++        check(gate.observeExplore(next,frame(GAME,2000),2100)==AdExitRules.Gate.WAIT,
++            "New action type needs independent confirmation");
++        System.out.println("v0.85 reported website Skip control and click-through safety tests passed.");
++    }
++}
