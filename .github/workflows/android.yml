@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper 0.82
+name: Build Meowdoku Helper 0.83
 
 on:
   workflow_dispatch:
@@ -3130,6 +3130,19 @@ jobs:
           done
           javac -d /tmp/meow-v82-metrics tests/metrics/android/content/*.java "$root"/{VerificationStatistics,FirstCatSettings}.java tests/metrics/VerificationStatisticsTest.java
           java -cp /tmp/meow-v82-metrics com.meowdoku.helper.VerificationStatisticsTest
+
+      - name: Sponsored install card close and static capture evidence (0.83)
+        run: |
+          set -euo pipefail
+          patch --batch --forward --fuzz=0 -p1 < patches/sponsored-close-83.patch
+          mkdir -p /tmp/meow-v83-tests /tmp/meow-v83-metrics
+          root=app/src/main/java/com/meowdoku/helper
+          javac -d /tmp/meow-v83-tests "$root"/{AdExitRules,AdBackRecovery,PlacementRecovery,PlayableAdFlow,StoreExitRules,HomeScreenRules,SkipNextRules,FastPlayableRules,CaptureFrameRules,CompactAdRules,RapidNextRules,StallWatchdog,CircleSkipRules,ReportNoticeRules,HelpRecoveryRules,FooterCloseRules,PlayablePuzzleExitRules,BoardReadyRules,FirstCatRecovery,FrameRecoveryRules,ExploreNextRules,InMobiRules,KnownPlanRules,AccessibleSkipRules,PuzzleTiming,InfoBadgeRules,StalledAdReveal,PlayoutRevealRules,GoldenFishRules,PlacementSpeedRules,ScreenRecognitionRules,ScreenStateTiming,CatTrayRules,PerformanceDiagnostics,ShoppingCardRules,VideoPillRules,SponsoredCloseRules}.java tests/*.java
+          for test in tests/*Test.java; do
+            java -Djava.awt.headless=true -cp /tmp/meow-v83-tests com.meowdoku.helper."$(basename "$test" .java)"
+          done
+          javac -d /tmp/meow-v83-metrics tests/metrics/android/content/*.java "$root"/{VerificationStatistics,FirstCatSettings}.java tests/metrics/VerificationStatisticsTest.java
+          java -cp /tmp/meow-v83-metrics com.meowdoku.helper.VerificationStatisticsTest
 
       - name: Build APK
         run: |

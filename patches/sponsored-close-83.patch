@@ -1,0 +1,229 @@
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 82
+-        versionName '0.82'
++        versionCode 83
++        versionName '0.83'
+     }
+ }
+ 
+--- a/app/src/main/java/com/meowdoku/helper/AdExitRules.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+@@ -341,7 +341,7 @@
+     }
+ 
+     static boolean scopedExit(Target t) {
+-        return t!=null && ((ExploreNextRules.NEXT.equals(t.label) && t.identity!=null) || ShoppingCardRules.scoped(t) || VideoPillRules.target(t));
++        return t!=null && ((ExploreNextRules.NEXT.equals(t.label) && t.identity!=null) || ShoppingCardRules.scoped(t) || VideoPillRules.target(t) || SponsoredCloseRules.target(t));
+     }
+ 
+     /** Two independent captures of the same label/location before each tap.
+@@ -397,7 +397,7 @@
+             if(!keep)forgetPending();
+             return keep;
+         }
+-        // Only independently verified Explore and shopping cards can retain
++        // Only independently verified scoped ad cards can retain
+         // a pending observation. Re-recognize the complete evidence on the
+         // new image; neither a timer nor a cached image authorizes a tap.
+         int observeExplore(Target target,Evidence evidence,long now) {
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -501,6 +501,16 @@
+             AdExitRules.Target close=InMobiRules.choose(scan.captions,scan.width,scan.height,scan.cross);
+             DiagnosticReport.recognition("Game ad",scan,close,close!=null?
+                 "Verified InMobi Ask AI close":"InMobi Ask AI; waiting for verified close");
++            return new AdExitRules.Detection(true,close,AdExitRules.hasCountdown(scan.captions,scan.height),false);
++        }
++        // A full-screen sponsored install card exposes a close hit area
++        // substantially larger than the X. Its accessible wrapper/control,
++        // footer badge, install CTA and visible/OCR X must agree.
++        if(SponsoredCloseRules.evidence(scan.captions,scan.width,scan.height)) {
++            AdExitRules.Target close=SponsoredCloseRules.choose(scan.captions,scan.width,scan.height,scan.cross);
++            DiagnosticReport.recognition("Game ad",scan,close,close!=null?
++                "Verified sponsored end-card X: sponsored wrapper + clickable Close button + visual/OCR X":
++                "Sponsored end card: waiting for matching ready close X");
+             return new AdExitRules.Detection(true,close,AdExitRules.hasCountdown(scan.captions,scan.height),false);
+         }
+         // The round i badge is independent, non-clickable ad evidence.
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/SponsoredCloseRules.java
+@@ -0,0 +1,98 @@
++package com.meowdoku.helper;
++
++import java.util.List;
++
++/** Full-screen sponsored install card with a small visible corner X and
++ * the SDK's much larger accessibility "Close button" hit area. */
++final class SponsoredCloseRules {
++    static final String LABEL="sponsored-close-x";
++    static boolean target(AdExitRules.Target t) {
++        return t!=null && LABEL.equals(t.label) && t.identity!=null;
++    }
++    private static boolean bounds(AdExitRules.Caption c,int w,int h) {
++        return c.left>=0 && c.top>=0 && c.right<=w && c.bottom<=h &&
++            c.right>c.left && c.bottom>c.top;
++    }
++    private static float x(AdExitRules.Caption c){return (c.left+c.right)*.5f;}
++    private static float y(AdExitRules.Caption c){return (c.top+c.bottom)*.5f;}
++    private static boolean sponsor(AdExitRules.Caption c,int w,int h) {
++        return bounds(c,w,h) && c.accessible &&
++            AdExitRules.normalize(c.text).equals("sponsored ad") &&
++            c.right-c.left>=w*.86 && c.bottom-c.top>=h*.78 &&
++            c.top<=h*.12 && c.bottom>=h*.88;
++    }
++    private static boolean close(AdExitRules.Caption c,int w,int h) {
++        return bounds(c,w,h) && c.accessible && c.clickable &&
++            AdExitRules.normalize(c.text).equals("close button") &&
++            c.left>=w*.72 && c.right>=w*.9 &&
++            c.right-c.left<=w*.28 && c.bottom-c.top<=h*.13 &&
++            c.top<=h*.12 && c.bottom<=h*.20;
++    }
++    private static boolean contains(AdExitRules.Caption c,AdExitRules.Target t) {
++        return t.x>=c.left && t.x<c.right && t.y>=c.top && t.y<c.bottom;
++    }
++    private static boolean footer(AdExitRules.Caption c,int w,int h) {
++        return bounds(c,w,h) && !c.accessible &&
++            AdExitRules.normalize(c.text).equals("ad") &&
++            x(c)<=w*.14 && y(c)>=h*.95 && y(c)<h*.998 &&
++            c.right-c.left>=w*.009 && c.right-c.left<=w*.08 &&
++            c.bottom-c.top>=h*.003 && c.bottom-c.top<=h*.035;
++    }
++    private static boolean install(AdExitRules.Caption c,int w,int h) {
++        return bounds(c,w,h) && !c.accessible &&
++            AdExitRules.normalize(c.text).equals("install app") &&
++            x(c)>=w*.25 && x(c)<=w*.75 && y(c)>=h*.60 && y(c)<=h*.94 &&
++            c.right-c.left>=w*.08 && c.right-c.left<=w*.65 &&
++            c.bottom-c.top<=h*.075;
++    }
++    static boolean evidence(List<AdExitRules.Caption> captions,int w,int h) {
++        if(w<=0 || h<=w)return false;
++        boolean wrapper=false,button=false,badge=false,cta=false;
++        for(AdExitRules.Caption c:captions) {
++            wrapper|=sponsor(c,w,h);button|=close(c,w,h);
++            badge|=footer(c,w,h);cta|=install(c,w,h);
++        }
++        return wrapper && button && badge && cta;
++    }
++    private static String identity(List<AdExitRules.Caption> captions,int w,int h) {
++        // Tie a pending observation to visible creative text, rather than
++        // treating different advertisers with identical SDK chrome as one.
++        String best="";
++        for(AdExitRules.Caption c:captions) {
++            if(!bounds(c,w,h) || c.accessible || y(c)<h*.16 || y(c)>h*.55 ||
++                x(c)<w*.16 || x(c)>w*.84)continue;
++            String s=AdExitRules.normalize(c.text);
++            if(s.length()>=4 && s.length()<=120 &&
++                (s.length()>best.length() || (s.length()==best.length() && s.compareTo(best)<0)))
++                best=s;
++        }
++        return best.isEmpty()?null:best;
++    }
++    static AdExitRules.Target choose(List<AdExitRules.Caption> captions,int w,int h,AdExitRules.Target visual) {
++        if(!evidence(captions,w,h) || AdExitRules.hasCountdown(captions,h) ||
++            visual==null || !AdExitRules.crossLabel(visual.label) ||
++            visual.width!=w || visual.height!=h ||
++            !Float.isFinite(visual.x) || !Float.isFinite(visual.y) ||
++            visual.x<w*.82 || visual.x>=w*.99 || visual.y<h*.025 || visual.y>h*.16)return null;
++        boolean wrapper=false,button=false,ocrX=false;
++        for(AdExitRules.Caption c:captions) {
++            if(!bounds(c,w,h))continue;
++            if(sponsor(c,w,h) && contains(c,visual))wrapper=true;
++            if(close(c,w,h) && contains(c,visual))button=true;
++            if(!c.accessible && Math.abs(x(c)-visual.x)<=w*.035 &&
++                Math.abs(y(c)-visual.y)<=h*.018) {
++                String s=AdExitRules.normalize(c.text);
++                if(s.replace(" ","").matches("[1-9][0-9]?s?"))return null;
++                if(AdExitRules.crossLabel(s) && c.right-c.left<=w*.10 &&
++                    c.bottom-c.top<=h*.06 &&
++                    Math.abs(x(c)-visual.x)<=w*.025 && Math.abs(y(c)-visual.y)<=h*.015)
++                    ocrX=true;
++            }
++        }
++        String identity=identity(captions,w,h);
++        if(!wrapper || !button || !ocrX || identity==null)return null;
++        // Use the actual glyph, never the centre of the SDK's oversized
++        // clickable area and never the footer or the Install app CTA.
++        return new AdExitRules.Target(LABEL,visual.x,visual.y,w,h,125,identity);
++    }
++}
+--- /dev/null
++++ b/tests/SponsoredClose83Test.java
+@@ -0,0 +1,73 @@
++package com.meowdoku.helper;
++
++import java.util.ArrayList;
++import java.util.List;
++
++public final class SponsoredClose83Test {
++    static final int W=1440,H=3120;
++    static final AdExitRules.Scope GAME=new AdExitRules.Scope(17511,1,1);
++    static final int WAIT=AdExitRules.Gate.WAIT,TAP=AdExitRules.Gate.TAP,BLOCKED=AdExitRules.Gate.BLOCKED;
++    static void check(boolean b,String msg){if(!b)throw new AssertionError(msg);}
++    static AdExitRules.Caption cap(String s,int l,int t,int r,int b,boolean ax,boolean click){
++        return new AdExitRules.Caption(s,l,t,r,b,ax,click);
++    }
++    static List<AdExitRules.Caption> report(){
++        return new ArrayList<>(List.of(
++            cap("Ad",28,3056,57,3075,false,false),
++            cap("audible",474,560,958,698,false,false),
++            cap("an amazon company",479,710,955,770,false,false),
++            cap("From tradwife",124,968,1322,1111,false,false),
++            cap("to 1855 life",249,1178,1185,1321,false,false),
++            cap("X",1298,204,1363,269,false,false),
++            cap("Install app",541,2505,894,2591,false,false),
++            cap("Sponsored Ad",0,128,1440,3008,true,false),
++            cap("Close button",1105,128,1440,461,true,true),
++            cap("adprefs",1368,128,1440,184,true,true)));
++    }
++    static AdExitRules.Target x(float x,float y){return new AdExitRules.Target("x",x,y,W,H,20);}
++    static AdExitRules.Target choose(List<AdExitRules.Caption> c){return SponsoredCloseRules.choose(c,W,H,x(1329,237));}
++    static AdExitRules.Evidence e(AdExitRules.Scope s,long time){return new AdExitRules.Evidence(s,time*1000000L,time);}
++    public static void main(String[] args) {
++        var c=report();var t=choose(c);
++        check(t!=null && SponsoredCloseRules.target(t) && t.x==1329 && t.y==237,"Reported ad: tap actual visual X, not AX centre");
++        check(AdExitRules.scopedExit(t),"Sponsored close must use fresh scoped evidence");
++        check(AdExitRules.choose(c,W,H,x(1329,237))==null,"Old generic rules missed this report");
++        for(String missing:List.of("Sponsored Ad","Close button","Ad","Install app","X")){
++            var copy=report();copy.removeIf(a->a.text.equals(missing));
++            check(choose(copy)==null,"Missing independent cue: "+missing);
++        }
++        var copy=report();copy.set(8,cap("Close button",1105,128,1440,461,true,false));
++        check(choose(copy)==null,"Disabled or non-clickable control cannot authorize close");
++        copy=report();copy.set(8,cap("Close button",1105,260,1440,461,true,true));
++        check(choose(copy)==null,"Visible X outside actual hit area");
++        copy=report();copy.set(7,cap("Sponsored Ad",0,128,1440,600,true,false));
++        check(choose(copy)==null,"Small banner is not full-screen sponsored ad");
++        copy=report();copy.add(cap("Skip in 4",1100,210,1260,255,false,false));
++        check(choose(copy)==null,"Positive countdown blocks close");
++        copy=report();copy.add(cap("4",1310,214,1340,256,false,false));
++        check(choose(copy)==null,"Number in button contradicts visual X");
++        check(SponsoredCloseRules.choose(c,W,H,null)==null,"No visual X");
++        check(SponsoredCloseRules.choose(c,W,H,x(1270,290))==null,"No arbitrary tap on AX hit area");
++        check(SponsoredCloseRules.choose(c,W,H,x(1405,155))==null,"Ad prefs is not close");
++        var g=new AdExitRules.Gate();
++        check(g.observeExplore(t,e(GAME,1000),1100)==WAIT,"First matching fresh image only");
++        check(g.retainOnFrameLoss(GAME,4500),"Keep pending evidence on static capture gap");
++        check(g.retainOnFrameLoss(GAME,11500),"Retain across reported 11s surface refresh interval");
++        check(g.observeExplore(t,e(GAME,1000),11600)==WAIT,"Cached timestamp cannot authorize a tap");
++        check(g.observeExplore(t,e(GAME,12100),12200)==TAP,"Distinct second image in same scope confirms");
++        check(g.observeExplore(t,e(GAME,13000),13100)==WAIT && g.observeExplore(t,e(GAME,14000),14100)==TAP,"Each bounded retry needs independent evidence");
++        check(g.observeExplore(t,e(GAME,15000),15100)==BLOCKED,"No unlimited repeated close taps");
++        g.reset();g.observeExplore(t,e(GAME,1000),1100);
++        check(!g.retainOnFrameLoss(GAME,16001),"Expired observations withheld");
++        check(g.observeExplore(t,e(GAME,17000),17100)==WAIT,"Expiry requires two newly captured images");
++        g.reset();g.observeExplore(t,e(GAME,1000),1100);
++        var newWindow=new AdExitRules.Scope(17512,1,1);
++        check(g.observeExplore(t,e(newWindow,3000),3100)==WAIT,"A new window needs new evidence");
++        g.reset();g.observeExplore(t,e(GAME,1000),1100);
++        var different=report();different.set(2,cap("another advertiser creative",479,710,955,770,false,false));
++        var other=choose(different);
++        check(other!=null && !t.same(other),"New creative has distinct identity");
++        check(g.observeExplore(other,e(GAME,3000),3100)==WAIT,"Different creative cannot confirm cached candidate");
++        System.out.println("v0.83 sponsored ad close, static frame recovery and negative safety cases passed.");
++    }
++}
