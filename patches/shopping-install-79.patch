@@ -1,0 +1,212 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 4be9822..81cd6e0 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@ android {
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 78
+-        versionName '0.78'
++        versionCode 79
++        versionName '0.79'
+     }
+ }
+ 
+diff --git a/app/src/main/java/com/meowdoku/helper/AdExitDetector.java b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+index 4815cc8..083c63a 100644
+--- a/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+@@ -340,7 +340,8 @@ final class AdExitDetector {
+             if(scan.labeledNext==null)
+                 scan.labeledNext=CompactAdRules.labeledNext(scan.captions,scan.width,scan.height,scan.next,playableFooter);
+             scan.cross=AdExitRules.findCross(luminance,w,h,scan.width,scan.height);
+-            if(shopping)scan.shoppingCross=ShoppingCardRules.boxedCross(pixels,w,h,scan.width,scan.height,scan.cross);
++            if(shopping)scan.shoppingCross=ShoppingCardRules.boxedCross(pixels,w,h,scan.width,scan.height,scan.cross,
++                ShoppingCardRules.installEvidence(scan.captions,scan.width,scan.height));
+         } finally { if(small!=bitmap) small.recycle(); }
+     }
+ }
+diff --git a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+index 92caded..7d442e2 100644
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -406,8 +406,12 @@ public class AutoPlaceService extends AccessibilityService {
+             AdExitRules.Target close=ShoppingCardRules.choose(scan.captions,scan.width,scan.height,scan.shoppingCross);
+             boolean countdown=AdExitRules.hasCountdown(scan.captions,scan.height);
+             DiagnosticReport.recognition("Game ad",scan,close,close!=null?
+-                "Verified shopping card: paired product rows + isolated gray X":
+-                countdown?"Shopping card countdown":"Shopping card: boxed close missing or contradicted");
++                (ShoppingCardRules.INSTALL_CLOSE.equals(close.label)?
++                    "Verified shopping install overlay: central app title + GET + isolated dark X":
++                    "Verified shopping card: paired product rows + isolated gray X"):
++                countdown?"Shopping card countdown":ShoppingCardRules.installEvidence(scan.captions,scan.width,scan.height)?
++                    "Shopping install overlay: boxed close missing or contradicted":
++                    "Shopping card: boxed close missing or contradicted");
+             return new AdExitRules.Detection(true,close,countdown,false);
+         }
+         // Check the final card independently of the stale playable AX tree
+diff --git a/app/src/main/java/com/meowdoku/helper/ShoppingCardRules.java b/app/src/main/java/com/meowdoku/helper/ShoppingCardRules.java
+index b0ca297..b80b78d 100644
+--- a/app/src/main/java/com/meowdoku/helper/ShoppingCardRules.java
++++ b/app/src/main/java/com/meowdoku/helper/ShoppingCardRules.java
+@@ -7,7 +7,7 @@ import java.util.regex.Pattern;
+ /** Independently verify an unlabelled shopping end card and its isolated close.
+  * Product, price, cart and storefront controls are never tap targets. */
+ final class ShoppingCardRules {
+-    static final String CLOSE="shopping-card-close";
++    static final String CLOSE="shopping-card-close", INSTALL_CLOSE="shopping-install-close";
+     private static final Pattern SOLD=Pattern.compile(".*\\d[\\d.,]*[km]?\\+? +sold$");
+     private static boolean bounds(AdExitRules.Caption c,int w,int h) {
+         return !c.accessible && c.left>=0 && c.top>=0 && c.right<=w && c.bottom<=h &&
+@@ -20,6 +20,25 @@ final class ShoppingCardRules {
+     // count and shipping/quality cue in BOTH product columns. Deduplicate
+     // overlapping OCR passes by requiring a meaningful vertical separation.
+     static boolean evidence(List<AdExitRules.Caption> captions,int w,int h) {
++        return installEvidence(captions,w,h) || catalogueEvidence(captions,w,h);
++    }
++    // The install prompt is a different screen, even if its close icon stays
++    // at the same coordinates. It has a central brand, large title and GET.
++    static boolean installEvidence(List<AdExitRules.Caption> captions,int w,int h) {
++        if(w<=0 || h<=w)return false;
++        boolean brand=false,title=false,cta=false;
++        for(AdExitRules.Caption c:captions) {
++            if(!bounds(c,w,h) || x(c)<w*.22f || x(c)>w*.78f)continue;
++            String t=AdExitRules.normalize(c.text);
++            float cy=y(c)/h;
++            if(cy>=.32f && cy<=.48f && t.equals("temu") && c.right-c.left>=w*.12f)brand=true;
++            if(cy>=.48f && cy<=.62f && t.matches("temu[: ]+shop like a(?: billionaire)?") &&
++                c.right-c.left>=w*.38f)title=true;
++            if(cy>=.62f && cy<=.77f && t.equals("get") && c.right-c.left>=w*.07f)cta=true;
++        }
++        return brand && title && cta;
++    }
++    private static boolean catalogueEvidence(List<AdExitRules.Caption> captions,int w,int h) {
+         if(w<=0 || h<=w)return false;
+         List<Float> rows=new ArrayList<>();
+         for(AdExitRules.Caption left:captions) {
+@@ -54,12 +73,26 @@ final class ShoppingCardRules {
+             Math.max(r,Math.max(g,b))-Math.min(r,Math.min(g,b))<=18;
+     }
+     private static boolean black(int p){return Math.max(p>>16&255,Math.max(p>>8&255,p&255))<=35;}
++    private static boolean darkBox(int p) {
++        int r=p>>16&255,g=p>>8&255,b=p&255;
++        return Math.max(r,Math.max(g,b))<=26 && Math.max(r,Math.max(g,b))-Math.min(r,Math.min(g,b))<=12;
++    }
++    private static boolean dimSurround(int p) {
++        int r=p>>16&255,g=p>>8&255,b=p&255;
++        return Math.min(r,Math.min(g,b))>=28 && Math.max(r,Math.max(g,b))<=65 &&
++            Math.max(r,Math.max(g,b))-Math.min(r,Math.min(g,b))<=15;
++    }
++    private static boolean backing(int p,boolean install){return install?darkBox(p):gray(p);}
++    private static boolean surround(int p,boolean install){return install?dimSurround(p):white(p);}
+     // A dark top letterbox and an isolated, medium-gray close button with
+     // a white diagonal X on a white card, NOT a loose cross in product art.
+     // Require the generic diagonal detector to find essentially the same
+     // glyph first. Confirm the four bright arms, gray axial background,
+     // gray outer corners and white surround at more than one scale.
+     static AdExitRules.Target boxedCross(int[] rgb,int w,int h,int fullW,int fullH,AdExitRules.Target generic) {
++        return boxedCross(rgb,w,h,fullW,fullH,generic,false);
++    }
++    static AdExitRules.Target boxedCross(int[] rgb,int w,int h,int fullW,int fullH,AdExitRules.Target generic,boolean install) {
+         if(w<240 || h<=w || rgb.length!=w*h || generic==null ||
+             generic.width!=fullW || generic.height!=fullH || !AdExitRules.crossLabel(generic.label) ||
+             generic.x<fullW*.85f || generic.x>fullW*.98f || generic.y<fullH*.045f || generic.y>fullH*.14f)return null;
+@@ -74,25 +107,29 @@ final class ShoppingCardRules {
+                 boolean ok=true;
+                 for(int dx:new int[]{-1,1})for(int dy:new int[]{-1,1}) {
+                     if(!white(rgb[(cy+dy*a)*w+cx+dx*a]) ||
+-                        !gray(rgb[(cy+dy*b)*w+cx+dx*b]) ||
+-                        !white(rgb[(cy+dy*o)*w+cx+dx*o]))ok=false;
++                        !backing(rgb[(cy+dy*b)*w+cx+dx*b],install) ||
++                        !surround(rgb[(cy+dy*o)*w+cx+dx*o],install))ok=false;
+                 }
+                 for(int s:new int[]{-1,1}) {
+-                    if(!gray(rgb[cy*w+cx+s*a]) || !gray(rgb[(cy+s*a)*w+cx]) ||
+-                        !gray(rgb[cy*w+cx+s*b]) || !gray(rgb[(cy+s*b)*w+cx]) ||
+-                        !white(rgb[cy*w+cx+s*o]) || !white(rgb[(cy+s*o)*w+cx]))ok=false;
++                    if(!backing(rgb[cy*w+cx+s*a],install) || !backing(rgb[(cy+s*a)*w+cx],install) ||
++                        !backing(rgb[cy*w+cx+s*b],install) || !backing(rgb[(cy+s*b)*w+cx],install) ||
++                        !surround(rgb[cy*w+cx+s*o],install) || !surround(rgb[(cy+s*o)*w+cx],install))ok=false;
+                 }
+-                if(ok)return new AdExitRules.Target(CLOSE,generic.x,generic.y,fullW,fullH,125,"shopping-grid");
++                if(ok)return new AdExitRules.Target(install?INSTALL_CLOSE:CLOSE,generic.x,generic.y,fullW,fullH,125,install?"shopping-install":"shopping-grid");
+             }
+         }
+         return null;
+     }
+-    static boolean scoped(AdExitRules.Target t){return t!=null && CLOSE.equals(t.label) && "shopping-grid".equals(t.identity);}
++    static boolean scoped(AdExitRules.Target t){return t!=null && ((CLOSE.equals(t.label) && "shopping-grid".equals(t.identity)) ||
++        (INSTALL_CLOSE.equals(t.label) && "shopping-install".equals(t.identity)));}
+     static AdExitRules.Target choose(List<AdExitRules.Caption> captions,int w,int h,AdExitRules.Target boxed) {
+         if(!scoped(boxed) || boxed.width!=w || boxed.height!=h ||
+             !Float.isFinite(boxed.x) || !Float.isFinite(boxed.y) ||
+             boxed.x<w*.85f || boxed.x>w*.98f || boxed.y<h*.045f || boxed.y>h*.14f ||
+-            AdExitRules.hasCountdown(captions,h) || !evidence(captions,w,h))return null;
++            AdExitRules.hasCountdown(captions,h))return null;
++        boolean install=installEvidence(captions,w,h);
++        if(install ? !INSTALL_CLOSE.equals(boxed.label) :
++            (!CLOSE.equals(boxed.label) || !catalogueEvidence(captions,w,h)))return null;
+         // A timer/chevron at the button contradicts the supposed close.
+         for(AdExitRules.Caption c:captions) {
+             if(Math.abs(x(c)-boxed.x)>w*.05f || Math.abs(y(c)-boxed.y)>h*.025f)continue;
+diff --git a/tests/ShoppingInstall79Test.java b/tests/ShoppingInstall79Test.java
+new file mode 100644
+index 0000000..caf6987
+--- /dev/null
++++ b/tests/ShoppingInstall79Test.java
+@@ -0,0 +1,54 @@
++package com.meowdoku.helper;
++import java.util.*;
++public final class ShoppingInstall79Test {
++    static final int W=1440,H=3120,SW=480,SH=1040;
++    static void check(boolean ok,String msg){if(!ok)throw new AssertionError(msg);}
++    static List<AdExitRules.Caption> overlay(){
++        return new ArrayList<>(List.of(
++            ShoppingCard78Test.cap("TEMU",541,1208,898,1297),
++            ShoppingCard78Test.cap("Temu: Shop Like a",246,1623,1192,1732),
++            ShoppingCard78Test.cap("Billionaire (4.5) 678 sold",467,1758,1288,1847),
++            ShoppingCard78Test.cap("GET",632,2120,803,2195),
++            ShoppingCard78Test.cap("X",1321,183,1385,247)));
++    }
++    static int[] raster(boolean glyph,boolean backing){
++        int[] p=new int[SW*SH];Arrays.fill(p,0x222222);
++        Arrays.fill(p,0,42*SW,0);
++        for(int dy=-18;dy<=18;dy++)for(int dx=-18;dx<=18;dx++) {
++            if(backing && Math.abs(dx)+Math.abs(dy)<34)p[(71+dy)*SW+450+dx]=0x111111;
++            if(glyph && Math.abs(dx)<=10 && Math.abs(dy)<=10 && Math.abs(Math.abs(dx)-Math.abs(dy))<=1)
++                p[(71+dy)*SW+450+dx]=0xffffff;
++        }
++        return p;
++    }
++    static AdExitRules.Target dark(int[] p){
++        return ShoppingCardRules.boxedCross(p,SW,SH,W,H,ShoppingCard78Test.generic(),true);
++    }
++    public static void main(String[] args) {
++        var caps=overlay();
++        check(ShoppingCardRules.installEvidence(caps,W,H),"Central install evidence independent of catalogue OCR");
++        var first=ShoppingCard78Test.boxed(ShoppingCard78Test.raster(true,true,true));
++        var second=dark(raster(true,true));
++        check(second!=null && ShoppingCardRules.choose(caps,W,H,second)==second,"Dark close on explicit install prompt");
++        check(!first.same(second),"Different stage identity even at unchanged coordinates");
++        check(ShoppingCardRules.choose(caps,W,H,first)==null,"Bright-grid close cannot authorize overlay");
++        check(ShoppingCardRules.choose(ShoppingCard78Test.grid(),W,H,second)==null,"Dark shape without install context rejected");
++        check(dark(raster(true,false))==null,"Loose X rejected");
++        check(dark(raster(false,true))==null,"Blank backing rejected");
++        check(dark(ShoppingCard78Test.raster(true,true,true))==null,"Bright catalogue rejected by dark rule");
++        var missing=overlay();missing.remove(3);
++        check(!ShoppingCardRules.installEvidence(missing,W,H),"Missing GET rejected");
++        caps.add(ShoppingCard78Test.cap("Skip in 5",1220,100,1400,150));
++        check(ShoppingCardRules.choose(caps,W,H,second)==null,"Countdown blocks");
++        caps.remove(caps.size()-1);caps.add(ShoppingCard78Test.cap("3",1335,195,1360,225));
++        check(ShoppingCardRules.choose(caps,W,H,second)==null,"Contradictory corner timer blocks");
++        var gate=new AdExitRules.Gate();var scope=new AdExitRules.Scope(1,2,3);
++        check(gate.observeExplore(first,ShoppingCard78Test.ev(scope,1000),1100)==AdExitRules.Gate.WAIT,"First observation");
++        check(gate.observeExplore(first,ShoppingCard78Test.ev(scope,2000),2100)==AdExitRules.Gate.TAP,"Grid confirmed");
++        check(gate.observeExplore(second,ShoppingCard78Test.ev(scope,3000),3100)==AdExitRules.Gate.WAIT,"New stage needs independent confirmation");
++        check(gate.retainOnFrameLoss(scope,6000),"Static frame recovery");
++        check(gate.observeExplore(second,ShoppingCard78Test.ev(scope,3000),6100)==AdExitRules.Gate.WAIT,"No repeat using same image");
++        check(gate.observeExplore(second,ShoppingCard78Test.ev(scope,7000),7100)==AdExitRules.Gate.TAP,"Fresh overlay confirmation");
++        System.out.println("v0.79 shopping install overlay, stage identity and safeguards passed.");
++    }
++}
