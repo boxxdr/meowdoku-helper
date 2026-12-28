@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper 1.04
+name: Build Meowdoku Helper 1.05
 
 on:
   workflow_dispatch:
@@ -3445,6 +3445,25 @@ jobs:
           java -cp /tmp/meow-v104-metrics com.meowdoku.helper.StreakStatisticsTest
           java -cp /tmp/meow-v104-metrics com.meowdoku.helper.PerformanceHistoryTest
 
+      - name: "Early leaderboard confirmation, navigation cue and dramatic zap (1.05)"
+        run: |
+          set -euo pipefail
+          patch --batch --forward --fuzz=0 -p1 < patches/leaderboard-zap-105.patch
+          mkdir -p app/src/main/assets/detective app/src/main/res/raw
+          cp assets/v105/cat_magic_* app/src/main/assets/detective/
+          cp assets/v105/kitty_*.wav app/src/main/res/raw/
+          sha256sum -c assets/v105/sha256.txt
+          mkdir -p /tmp/meow-v105-tests /tmp/meow-v105-metrics
+          root=app/src/main/java/com/meowdoku/helper
+          javac -d /tmp/meow-v105-tests "$root"/{AdExitRules,AdBackRecovery,PlacementRecovery,PlayableAdFlow,StoreExitRules,HomeScreenRules,SkipNextRules,FastPlayableRules,CaptureFrameRules,CompactAdRules,RapidNextRules,StallWatchdog,CircleSkipRules,ReportNoticeRules,HelpRecoveryRules,FooterCloseRules,PlayablePuzzleExitRules,BoardReadyRules,FirstCatRecovery,FrameRecoveryRules,ExploreNextRules,InMobiRules,KnownPlanRules,AccessibleSkipRules,PuzzleTiming,InfoBadgeRules,StalledAdReveal,PlayoutRevealRules,GoldenFishRules,PlacementSpeedRules,ScreenRecognitionRules,ScreenStateTiming,CatTrayRules,PerformanceDiagnostics,ShoppingCardRules,VideoPillRules,SponsoredCloseRules,WebsiteAdRules,NumericCountdownRules,AdFocusRecovery,LeaderboardRules,RetailCarouselRules,BrowserReturnRules,RecordingRules,PanelAdRules,AdChromeRules,HeaderControls104,PopSelector104,Leaderboard105}.java tests/*.java
+          for test in tests/*Test.java; do
+            java -Djava.awt.headless=true -cp /tmp/meow-v105-tests com.meowdoku.helper."$(basename "$test" .java)"
+          done
+          javac -d /tmp/meow-v105-metrics tests/metrics/android/content/*.java "$root"/{VerificationStatistics,FirstCatSettings,StreakStatistics,PerformanceHistory,PerformanceDiagnostics,ScreenStateTiming,CatTrayRules,PlacementSpeedRules}.java tests/metrics/{VerificationStatisticsTest,StreakStatisticsTest,PerformanceHistoryTest}.java
+          java -cp /tmp/meow-v105-metrics com.meowdoku.helper.VerificationStatisticsTest
+          java -cp /tmp/meow-v105-metrics com.meowdoku.helper.StreakStatisticsTest
+          java -cp /tmp/meow-v105-metrics com.meowdoku.helper.PerformanceHistoryTest
+
       - name: Build APK
         run: |
           set -euo pipefail
@@ -3510,14 +3529,14 @@ jobs:
           assert any('DISCONNECTED' in label for label in labels),labels
           print("Fresh-install dashboard rendered; primary controls and restored record visible.")
           PY
-          "$adb" exec-out screencap -p > "$RUNNER_TEMP/dashboard-v104.png"
+          "$adb" exec-out screencap -p > "$RUNNER_TEMP/dashboard-v105.png"
           for cycle in 1 2 3; do
             "$adb" shell input keyevent KEYCODE_HOME
             sleep 1
             launch
           done
-          "$adb" exec-out screencap -p > "$RUNNER_TEMP/dashboard-resume-v104.png"
-          java -cp /tmp/meow-v104-tests com.meowdoku.helper.DashboardPixels102 "$RUNNER_TEMP/dashboard-v104.png" "$RUNNER_TEMP/dashboard-resume-v104.png"
+          "$adb" exec-out screencap -p > "$RUNNER_TEMP/dashboard-resume-v105.png"
+          java -cp /tmp/meow-v105-tests com.meowdoku.helper.DashboardPixels102 "$RUNNER_TEMP/dashboard-v105.png" "$RUNNER_TEMP/dashboard-resume-v105.png"
           tap_label() {
             "$adb" shell uiautomator dump /sdcard/meow-smoke.xml >/dev/null
             "$adb" pull /sdcard/meow-smoke.xml "$RUNNER_TEMP/meow-smoke.xml" >/dev/null
@@ -3546,7 +3565,7 @@ jobs:
           assert_label "Floating detective"
           assert_label "Hide solution overlay"
           assert_label "Stop floating cat"
-          "$adb" exec-out screencap -p > "$RUNNER_TEMP/floating-dialog-v104.png"
+          "$adb" exec-out screencap -p > "$RUNNER_TEMP/floating-dialog-v105.png"
           tap_label "Stop floating cat"
           sleep 2
           assert_label "Enable floating cat"
@@ -3554,7 +3573,7 @@ jobs:
           assert_label "Detective Statistics"
           assert_label "All time"
           assert_label "48 / 100"
-          "$adb" exec-out screencap -p > "$RUNNER_TEMP/statistics-v104.png"
+          "$adb" exec-out screencap -p > "$RUNNER_TEMP/statistics-v105.png"
           tap_label "Puzzles"
           assert_label "Puzzle sizes"
           tap_label "Ads"
@@ -3572,7 +3591,7 @@ jobs:
           tap_label "Back"
           assert_label "Detective's Case Files"
           if grep -Fq "Generate diagnostic report" "$RUNNER_TEMP/meow-smoke.xml"; then exit 1; fi
-          "$adb" exec-out screencap -p > "$RUNNER_TEMP/case-files-v104.png"
+          "$adb" exec-out screencap -p > "$RUNNER_TEMP/case-files-v105.png"
           tap_label "Saved Reports"
           assert_label "No reports saved"
           tap_label "Back"
@@ -3623,11 +3642,11 @@ jobs:
         with:
           name: dashboard-launch-test
           path: |
-            ${{ runner.temp }}/dashboard-v104.png
-            ${{ runner.temp }}/dashboard-resume-v104.png
-            ${{ runner.temp }}/floating-dialog-v104.png
-            ${{ runner.temp }}/statistics-v104.png
-            ${{ runner.temp }}/case-files-v104.png
+            ${{ runner.temp }}/dashboard-v105.png
+            ${{ runner.temp }}/dashboard-resume-v105.png
+            ${{ runner.temp }}/floating-dialog-v105.png
+            ${{ runner.temp }}/statistics-v105.png
+            ${{ runner.temp }}/case-files-v105.png
 
       - name: Sign APK with permanent key
         env:
@@ -3655,3 +3674,4 @@ jobs:
         with:
           name: meowdoku-helper-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
+

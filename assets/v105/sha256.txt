@@ -1,0 +1,2 @@
+1d1f9ecf5b01a25b397f72d679d97407aab7cdb69dd01a2b4ea1ea526eb388e0  app/src/main/assets/detective/cat_magic_cast.gif
+f4f169aa00e332c1f69a050578e2b8815d6c1502bfb4ecae26828615d5164a73  app/src/main/res/raw/kitty_navigation_tap.wav

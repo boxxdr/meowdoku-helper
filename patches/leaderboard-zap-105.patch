@@ -1,0 +1,475 @@
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 104
+-        versionName '1.04'
++        versionCode 105
++        versionName '1.05'
+         testInstrumentationRunner 'com.meowdoku.helper.RecordingSmoke'
+     }
+ }
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -32,8 +32,12 @@
+     private UiEffects104 effects104;
+     private android.graphics.drawable.Drawable wandReady104,wandCast104,wandSwirl104;
+     private boolean wandShowing104,casting104;
+-    private Runnable wandFinish104;
++    private Runnable wandFinish104,zapRelease105,boltRemoval105;
++    private MagicBolt105 bolt105;
++    private boolean regularCast105;
++    private int pendingCatState105;
+     static void placedSound104(){CatOverlayService c=current;if(c!=null&&c.effects104!=null)c.effects104.play(UiEffects104.POP);}
++    private void navigationSound105(){if(effects104!=null)effects104.play(UiEffects104.NAVIGATION);}
+ 
+     private volatile boolean scanInProgress = false;
+     private final StallWatchdog stallWatchdog=new StallWatchdog();
+@@ -993,6 +997,7 @@
+         java.util.function.Consumer<Boolean> afterTap=ok->{
+             if(!active.getAsBoolean()) return;
+             if(!home)DiagnosticReport.adResult(actionLabel,ok);
++            if(ok&&(home||reveal||crownReveal))navigationSound105();
+             if(ok) { transitionTries=0; verificationChecks=0; adWaitStarted=0; }
+             if(ok && reveal) watchFastBadge(active,recheck,stop,crownReveal?9:5);
+             else if(ok && rapid) handler.postDelayed(()->watchFastBadge(active,recheck,stop,4),450);
+@@ -1293,12 +1298,20 @@
+             }
+             adGate.forgetPending(); adBack.interrupt();
+             if(board!=null || screen!=CompletionDetector.NONE) resetAdState();
+-            if(screen==CompletionDetector.LEVEL || screen==CompletionDetector.LEADERBOARD) {
++            if(screen==CompletionDetector.LEADERBOARD_EARLY &&
++                    !Leaderboard105.canConfirmEarly(batchAllDispatched,preflightPending,firstRecovery!=null,recovery!=null)){
++                // The early appearance cannot certify a pending or stale preflight.
++                scheduleVerification(token,Leaderboard105.REPOLL_MS);return;
++            }
++            if(screen==CompletionDetector.LEVEL || screen==CompletionDetector.LEADERBOARD ||
++                    screen==CompletionDetector.LEADERBOARD_EARLY) {
+                 if(resumingRetained&&(!retainedNavigationAllowed||retainedWindow!=AutoPlaceService.gameWindowId())){
+                     // A long pause or a changed game window cannot prove that
+                     // an unrelated leaderboard belongs to the old plan.
+                     invalidateVerification();if(continuousRunning)waitForCompletion();else showBubble("Previous puzzle no longer verifiable");return;
+                 }
++                if(screen==CompletionDetector.LEADERBOARD_EARLY)
++                    DiagnosticReport.event("Leaderboard ranks 4/5/6: puzzle accepted before continue prompt");
+                 verifiedComplete();
+                 return;
+             }
+@@ -1828,6 +1841,11 @@
+         if(!continuousRunning || token!=continuousToken) return;
+         if(screen==CatTrayRules.LOADING_SCREEN) {handler.postDelayed(()->scanNext(token),CatTrayRules.POLL_MS);return;}
+         if(screen<=CompletionDetector.NONE)return;
++        if(screen==CompletionDetector.LEADERBOARD_EARLY){
++            if(verifyingPlacement)scheduleVerification(verificationToken,Leaderboard105.REPOLL_MS);
++            else handler.postDelayed(()->checkCompletion(token),Leaderboard105.REPOLL_MS);
++            return;
++        }
+         if(screen==CompletionDetector.LAST_CHANCE) {askForHelp("Last chance warning — please clear it",false);return;}
+         unfamiliarCycles=0;
+         if(++navigationTaps>8) {
+@@ -1858,6 +1876,7 @@
+                 else stopContinuous("Navigation tap cancelled");
+                 return;
+             }
++            navigationSound105();
+             if(verifyingPlacement) {
+                 phase=5;
+                 scheduleVerification(verificationToken,1400);
+@@ -1891,7 +1910,7 @@
+         scanInProgress=false;
+         if(bubble!=null) bubble.setVisibility(View.INVISIBLE);
+         final int token=continuousToken;
+-        handler.postDelayed(()->checkCompletion(token),ScreenRecognitionRules.POLL_MS);
++        handler.post(()->checkCompletion(token));
+     }
+     private void checkCompletion(int token) {
+         if(!continuousRunning || token!=continuousToken) return;
+@@ -1923,6 +1942,10 @@
+                     phase=0; handler.postDelayed(()->scanNext(token),350); return;
+                 }
+             }
++            if(screen==CompletionDetector.LEADERBOARD_EARLY){
++                // Already credited once by verifiedComplete; wait for a ready prompt without tapping.
++                handler.postDelayed(()->checkCompletion(token),Leaderboard105.REPOLL_MS);return;
++            }
+             if(screen==CompletionDetector.RATING || screen==CompletionDetector.COLLECT || screen==CompletionDetector.MILESTONE) {
+                 navigateInterstitial(token,screen);
+                 return;
+@@ -1941,6 +1964,7 @@
+                 if(!AutoPlaceService.tapOnce(x,y,ok->{
+                     if(!continuousRunning || token!=continuousToken) return;
+                     if(!ok) { stopContinuous("Navigation tap cancelled"); return; }
++                    navigationSound105();
+                     if(next) {
+                         phase=0;
+                         handler.postDelayed(()->scanNext(token),ScreenRecognitionRules.NAVIGATION_SETTLE_MS);
+@@ -2019,7 +2043,7 @@
+         helpSound.setText("Distress sound (test on enable)");helpSound.setChecked(helpSoundEnabled());
+         menu.addView(helpSound);
+         android.widget.Switch puzzleSound104=new android.widget.Switch(this);
+-        puzzleSound104.setText("Puzzle sounds");
++        puzzleSound104.setText("Puzzle & navigation sounds");
+         puzzleSound104.setChecked(getSharedPreferences("detective",0).getBoolean(UiEffects104.PUZZLE,false));
+         menu.addView(puzzleSound104);
+         android.widget.Switch magicSound104=new android.widget.Switch(this);
+@@ -2168,7 +2192,46 @@
+                 if(d instanceof android.graphics.drawable.AnimatedImageDrawable)((android.graphics.drawable.AnimatedImageDrawable)d).setRepeatCount(0);
+         }catch(Exception e){wandReady104=null;wandCast104=null;wandSwirl104=null;}
+     }
++    private void clearBolt105(){
++        if(boltRemoval105!=null){handler.removeCallbacks(boltRemoval105);boltRemoval105=null;}
++        if(bolt105!=null){
++            try{if(bolt105.isAttachedToWindow())manager.removeViewImmediate(bolt105);}catch(RuntimeException ignored){}
++            bolt105=null;
++        }
++    }
++    private void releaseBolt105(){
++        if(cat==null||destroyed||userPaused||!AutoPlaceService.gameVisible()||cat.getVisibility()!=View.VISIBLE)return;
++        clearBolt105();
++        android.graphics.drawable.Drawable art=cat.getCompoundDrawables()[0];
++        if(art==null)return;
++        int[] pos=new int[2];cat.getLocationOnScreen(pos);
++        android.util.DisplayMetrics dm=new android.util.DisplayMetrics();manager.getDefaultDisplay().getRealMetrics(dm);
++        int w=art.getBounds().width(),h=art.getBounds().height();
++        // Begin just beyond Kitty's actual touchable window; do not overlap his controls.
++        int left=pos[0]+cat.getWidth();
++        int width=Math.min(Math.round(w*1.8f),dm.widthPixels-left);
++        if(width<w*.25f)return;
++        int height=Math.max(dp(18),Math.round(w*.42f));
++        int artTop=cat.getPaddingTop()+Math.max(0,(cat.getHeight()-cat.getPaddingTop()-cat.getPaddingBottom()-h)/2);
++        int top=Math.max(0,Math.min(dm.heightPixels-height,pos[1]+artTop+(int)(h*.54f)-height*2/3));
++        MagicBolt105 view=new MagicBolt105(this);
++        WindowManager.LayoutParams lp=new WindowManager.LayoutParams(width,height,
++            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
++            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE|WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE|
++                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,PixelFormat.TRANSLUCENT);
++        lp.gravity=Gravity.TOP|Gravity.START;lp.x=left;lp.y=top;
++        // Keep the effect below Android's overlay-obscuration threshold; never intercept input.
++        lp.alpha=.60f;
++        try{
++            manager.addView(view,lp);bolt105=view;
++            boltRemoval105=()->{boltRemoval105=null;clearBolt105();};
++            handler.postDelayed(boltRemoval105,MagicBolt105.BOLT_MS+30);
++        }catch(RuntimeException ignored){bolt105=null;}
++    }
+     private void stopWand104(){
++        if(zapRelease105!=null){handler.removeCallbacks(zapRelease105);zapRelease105=null;}
++        clearBolt105();
++        pendingCatState105=0;regularCast105=false;
+         if(wandFinish104!=null){handler.removeCallbacks(wandFinish104);wandFinish104=null;}
+         for(android.graphics.drawable.Drawable d:new android.graphics.drawable.Drawable[]{wandCast104,wandSwirl104})
+             if(d instanceof android.graphics.drawable.Animatable)((android.graphics.drawable.Animatable)d).stop();
+@@ -2185,24 +2248,49 @@
+         cat.setCompoundDrawables(wandReady104,null,null,null);
+     }
+     private void castSpell104(boolean strong){
+-        if(effects104!=null)effects104.play(strong?UiEffects104.WHOOSH:UiEffects104.ZAP);
++        // All actual recovery/tap logic continues immediately. Only the
++        // visual/audio release is synchronized with the wind-up frames.
++        if(zapRelease105!=null){handler.removeCallbacks(zapRelease105);zapRelease105=null;}
++        clearBolt105();
++        if(strong&&effects104!=null)effects104.play(UiEffects104.WHOOSH);
+         showWand104();
+         android.graphics.drawable.Drawable spell=strong?wandSwirl104:wandCast104;
+-        if(cat==null||spell==null||!wandShowing104)return;
++        if(cat==null||spell==null||!wandShowing104){
++            if(!strong&&effects104!=null)effects104.play(UiEffects104.ZAP);
++            return;
++        }
+         if(wandFinish104!=null)handler.removeCallbacks(wandFinish104);
+         for(android.graphics.drawable.Drawable d:new android.graphics.drawable.Drawable[]{wandCast104,wandSwirl104})
+             if(d instanceof android.graphics.drawable.Animatable)((android.graphics.drawable.Animatable)d).stop();
+-        casting104=true;
++        casting104=true;regularCast105=!strong;pendingCatState105=0;
+         cat.setCompoundDrawables(spell,null,null,null);
+         if(spell instanceof android.graphics.drawable.Animatable)((android.graphics.drawable.Animatable)spell).start();
+-        cat.cast104(strong);
++        if(strong)cat.cast104(true);
++        else{
++            cat.clearSpell104();
++            zapRelease105=()->{
++                zapRelease105=null;
++                if(!casting104||!regularCast105||destroyed||userPaused)return;
++                if(effects104!=null)effects104.play(UiEffects104.ZAP);
++                releaseBolt105();
++            };
++            handler.postDelayed(zapRelease105,MagicBolt105.RELEASE_MS);
++        }
+         wandFinish104=()->{
+-            wandFinish104=null;casting104=false;
+-            if(wandShowing104&&cat!=null)cat.setCompoundDrawables(wandReady104,null,null,null);
++            wandFinish104=null;casting104=false;regularCast105=false;
++            int next=pendingCatState105;pendingCatState105=0;
++            if(next!=0)setCatState(next);
++            else if(wandShowing104&&cat!=null)cat.setCompoundDrawables(wandReady104,null,null,null);
+         };
+-        handler.postDelayed(wandFinish104,strong?3040:1080);
++        handler.postDelayed(wandFinish104,strong?3040:MagicBolt105.CAST_MS);
+     }
+     private void setCatState(int resource) {
++        // Let the short casting gesture finish visually while normal scanning
++        // resumes independently. Pause, failure and triumph override it.
++        if(casting104&&regularCast105&&continuousRunning&&!userPaused&&!helpWaiting&&
++                (resource==R.drawable.cat_ready||resource==R.drawable.cat_scanning)){
++            pendingCatState105=resource;return;
++        }
+         stopWand104();
+         if (sadReset != null) { handler.removeCallbacks(sadReset); sadReset = null; }
+         if(cat==null)return;
+--- a/app/src/main/java/com/meowdoku/helper/CompletionDetector.java
++++ b/app/src/main/java/com/meowdoku/helper/CompletionDetector.java
+@@ -3,7 +3,7 @@
+ import android.graphics.Color;
+ 
+ final class CompletionDetector {
+-    static final int WAITING_ANIMATION=-3, NONE=0, LEADERBOARD=1, LEVEL=2, COLLECT=3, MILESTONE=4, RATING=5, LAST_CHANCE=6;
++    static final int WAITING_ANIMATION=-3, NONE=0, LEADERBOARD=1, LEVEL=2, COLLECT=3, MILESTONE=4, RATING=5, LAST_CHANCE=6, LEADERBOARD_EARLY=7;
+     private static final int DARK=0, ORANGE=1, YELLOW=2, WHITE=3;
+     private static double ratio(Bitmap b,double x1,double y1,double x2,double y2,int mode) {
+         int w=b.getWidth(), h=b.getHeight(), count=0, hit=0;
+@@ -94,11 +94,14 @@
+         if(ratio(b,.17,.764,.83,.808,ORANGE)>.60 &&
+            ratio(b,.31,.773,.69,.803,WHITE)>.08 &&
+            ratio(b,.25,.116,.77,.177,ORANGE)>.16) return LEVEL;
++        int rankState=Leaderboard105.classify(b.getWidth(),b.getHeight(),b::getPixel);
++        if(rankState==Leaderboard105.READY)return LEADERBOARD;
+         if(LeaderboardRules.matches(b.getWidth(),b.getHeight(),b::getPixel) ||
+            (ratio(b,.30,.898,.70,.922,YELLOW)>.12 &&
+             ratio(b,.30,.898,.70,.922,DARK)>.42 &&
+             ratio(b,.22,.155,.78,.193,WHITE)>.12 &&
+             ratio(b,.22,.155,.78,.193,DARK)>.20)) return LEADERBOARD;
++        if(rankState==Leaderboard105.EARLY)return LEADERBOARD_EARLY;
+         return NONE;
+     }
+ }
+--- a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
++++ b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+@@ -51,7 +51,7 @@
+     }
+     static synchronized void recordingPuzzle(boolean recording){if(sessionOpen)performance.recording(recording);}
+     static synchronized void leaderboardFrame(int screen,boolean knownOther) {
+-        if(sessionOpen&&monitoring)leaderboard.frame(screen==CompletionDetector.LEADERBOARD,knownOther,
++        if(sessionOpen&&monitoring)leaderboard.frame(screen==CompletionDetector.LEADERBOARD||screen==CompletionDetector.LEADERBOARD_EARLY,knownOther,
+             SystemClock.elapsedRealtime());
+     }
+     static synchronized void leaderboardTap(){if(sessionOpen&&monitoring)leaderboard.tap();}
+--- a/app/src/main/java/com/meowdoku/helper/Leaderboard105.java
++++ b/app/src/main/java/com/meowdoku/helper/Leaderboard105.java
+@@ -0,0 +1,63 @@
++package com.meowdoku.helper;
++
++import java.util.function.IntBinaryOperator;
++
++/** A separate, fast pre-prompt signature. Only a ready prompt authorizes navigation. */
++final class Leaderboard105 {
++    static final int ABSENT=0, EARLY=1, READY=2;
++    static final long REPOLL_MS=80;
++    private static final double[] RANK_Y={.558,.644,.729};
++    // Sparse 12x14 digit-shape samples, not full-screen OCR or player artwork.
++    private static final String[][] RANKS={
++        {"000000000000","000000000000","000000000000","000000111000","000001111000","000001111000","000011011000","000110011000","001111111100","001111111100","000000111000","000000011000","000000000000","000000000000"},
++        {"000000000000","000000000000","000011111000","000111111000","000110000000","000110000000","000111110000","000011111000","000000011000","000110011000","000111111000","000011110000","000000000000","000000000000"},
++        {"000000000000","000000000000","000000110000","000001100000","000001000000","000011000000","000111110000","000111111000","000110011000","000110011000","000111111000","000011110000","000000000000","000000000000"}
++    };
++    private static boolean digit(int w,int h,IntBinaryOperator pixel,int rank){
++        for(int dy=-1;dy<=1;dy++)for(int dx=-1;dx<=1;dx++){
++            int both=0,either=0;
++            for(int j=0;j<14;j++)for(int i=0;i<12;i++){
++                int x=(int)((.08+(i+.5+dx)*.053/12)*w);
++                int y=(int)((RANK_Y[rank]-.0125+(j+.5+dy)*.025/14)*h);
++                int c=pixel.applyAsInt(x,y),r=c>>16&255,g=c>>8&255,b=c&255;
++                boolean seen=r>g+18&&r>b+12&&r>55&&r<205&&g<160;
++                boolean expected=RANKS[rank][j].charAt(i)=='1';
++                if(seen&&expected)both++;
++                if(seen||expected)either++;
++            }
++            if(either>0&&both/(double)either>=.61)return true;
++        }
++        return false;
++    }
++    private static double ratio(int w,int h,IntBinaryOperator pixel,double l,double t,double r,double b,int mode){
++        int hits=0,total=0;
++        for(int j=0;j<12;j++)for(int i=0;i<24;i++){
++            int c=pixel.applyAsInt((int)((l+(r-l)*(i+.5)/24)*w),(int)((t+(b-t)*(j+.5)/12)*h));
++            int red=c>>16&255,green=c>>8&255,blue=c&255;
++            boolean ok=mode==0?red>205&&green>185&&blue>165:
++                mode==1?blue>110&&blue>red+22&&blue>green+5:
++                mode==2?red>170&&green>135&&red>blue+50:
++                mode==3?red>150&&red>green+24&&red>blue+30:
++                mode==4?red>180&&green>155&&blue<160&&red>blue+60:
++                Math.max(red,Math.max(green,blue))<85;
++            if(ok)hits++;total++;
++        }
++        return hits/(double)total;
++    }
++    static int classify(int w,int h,IntBinaryOperator pixel){
++        if(w<240||h<=w)return ABSENT;
++        // Check the least expensive and most discriminating areas first.
++        for(int i=0;i<3;i++){
++            if(ratio(w,h,pixel,.055,RANK_Y[i]-.028,.14,RANK_Y[i]+.028,0)<.72||!digit(w,h,pixel,i))return ABSENT;
++        }
++        if(ratio(w,h,pixel,.055,.385,.305,.495,1)<.12||
++           ratio(w,h,pixel,.355,.37,.65,.51,2)<.25||
++           ratio(w,h,pixel,.70,.385,.94,.495,3)<.12)return ABSENT;
++        return ratio(w,h,pixel,.30,.898,.70,.922,4)>.12&&
++               ratio(w,h,pixel,.30,.898,.70,.922,5)>.33?READY:EARLY;
++    }
++    static boolean canConfirmEarly(boolean allDispatched,boolean preflight,boolean firstRecovery,boolean planPresent){
++        return allDispatched&&!preflight&&!firstRecovery&&planPresent;
++    }
++    private Leaderboard105(){}
++}
+--- a/app/src/main/java/com/meowdoku/helper/MagicBolt105.java
++++ b/app/src/main/java/com/meowdoku/helper/MagicBolt105.java
+@@ -0,0 +1,43 @@
++package com.meowdoku.helper;
++
++import android.content.Context;
++import android.graphics.Canvas;
++import android.graphics.Paint;
++import android.graphics.Path;
++import android.os.SystemClock;
++import android.view.View;
++
++/** Render-only lightning strip. Window is independently non-touchable and short-lived. */
++final class MagicBolt105 extends View {
++    static final int RELEASE_MS=720, CAST_MS=1120, BOLT_MS=350;
++    private final long started=SystemClock.uptimeMillis();
++    private final Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);
++    MagicBolt105(Context context){super(context);setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);}
++    @Override protected void onDraw(Canvas c){
++        super.onDraw(c);
++        float age=SystemClock.uptimeMillis()-started;
++        if(age>=BOLT_MS)return;
++        float q=age/BOLT_MS,w=getWidth(),h=getHeight();
++        float envelope=Math.min(1f,(1-q)*2.0f),reach=w*Math.min(1f,.15f+q*4.8f);
++        float yy=h*.67f;
++        Path bolt=new Path();
++        bolt.moveTo(0,yy);
++        bolt.lineTo(reach*.21f,h*.32f);bolt.lineTo(reach*.30f,h*.71f);
++        bolt.lineTo(reach*.51f,h*.22f);bolt.lineTo(reach*.57f,h*.49f);
++        bolt.lineTo(reach*.80f,h*.10f);bolt.lineTo(reach,h*.30f);
++        p.setStyle(Paint.Style.STROKE);p.setStrokeJoin(Paint.Join.ROUND);p.setStrokeCap(Paint.Cap.ROUND);
++        p.setColor(((int)(130*envelope)<<24)|0x238DFF);p.setStrokeWidth(Math.max(3f,h*.16f));c.drawPath(bolt,p);
++        p.setColor(((int)(210*envelope)<<24)|0x75D9FF);p.setStrokeWidth(Math.max(2f,h*.080f));c.drawPath(bolt,p);
++        p.setColor(((int)(255*envelope)<<24)|0xF4FFFF);p.setStrokeWidth(Math.max(1.5f,h*.028f));c.drawPath(bolt,p);
++        Path branch=new Path();branch.moveTo(reach*.30f,h*.71f);branch.lineTo(reach*.45f,h*.92f);branch.lineTo(reach*.61f,h*.72f);
++        branch.moveTo(reach*.51f,h*.22f);branch.lineTo(reach*.66f,h*.04f);branch.lineTo(reach*.77f,h*.12f);
++        p.setColor(((int)(195*envelope)<<24)|0x9CEBFF);p.setStrokeWidth(Math.max(1.5f,h*.035f));c.drawPath(branch,p);
++        p.setStyle(Paint.Style.FILL);
++        for(int i=0;i<7;i++){
++            float x=reach*(.24f+i*.105f),y=h*(.17f+(i%3)*.30f);
++            p.setColor(((int)(210*envelope)<<24)|(i%2==0?0xFFE8AD:0xB2F1FF));
++            c.drawCircle(x,y,Math.max(1.0f,h*.025f*(1-q)),p);
++        }
++        postInvalidateOnAnimation();
++    }
++}
+--- a/app/src/main/java/com/meowdoku/helper/UiEffects104.java
++++ b/app/src/main/java/com/meowdoku/helper/UiEffects104.java
+@@ -10,11 +10,11 @@
+ 
+ /** Short preloaded UI cues; no sleeps, media player waits or solver coupling. */
+ final class UiEffects104 {
+-    static final int POP=0, COMPLETE=1, ZAP=2, WHOOSH=3;
++    static final int POP=0, COMPLETE=1, ZAP=2, WHOOSH=3, NAVIGATION=4;
+     static final String PUZZLE="puzzleSound104", MAGIC="magicSound104";
+     private final Context context;
+     private SoundPool pool;
+-    private final int[] ids=new int[4], popIds=new int[10];
++    private final int[] ids=new int[5], popIds=new int[10];
+     private final Set<Integer> loaded=new HashSet<>();
+     private final Random random=new Random();
+     private int lastPop,magicStream,completionStream;
+@@ -32,11 +32,13 @@
+             ids[COMPLETE]=pool.load(context,R.raw.kitty_puzzle_complete,1);
+             ids[ZAP]=pool.load(context,R.raw.kitty_magic_zap,1);
+             ids[WHOOSH]=pool.load(context,R.raw.kitty_magic_whoosh,1);
++            ids[NAVIGATION]=pool.load(context,R.raw.kitty_navigation_tap,1);
+         }catch(RuntimeException e){release();}
+     }
+     synchronized void play(int cue){
+         if(pool==null||cue<0||cue>=ids.length)return;
+-        String key=cue<=COMPLETE?PUZZLE:MAGIC;
++        boolean magic=cue==ZAP||cue==WHOOSH;
++        String key=magic?MAGIC:PUZZLE;
+         if(!context.getSharedPreferences("detective",0).getBoolean(key,false))return;
+         try{
+             AudioManager audio=(AudioManager)context.getSystemService(Context.AUDIO_SERVICE);
+@@ -45,13 +47,13 @@
+             int id=cue==POP?PopSelector104.choose(popIds,loaded,lastPop,random):ids[cue];
+             if(id==0||!loaded.contains(id))return;
+             // A new spell replaces the previous spell rather than stacking long reverbs.
+-            if(cue>=ZAP&&magicStream!=0)pool.stop(magicStream);
++            if(magic&&magicStream!=0)pool.stop(magicStream);
+             if(cue==COMPLETE&&completionStream!=0)pool.stop(completionStream);
+-            int stream=pool.play(id,1f,1f,cue==POP?1:2,0,1f);
++            int stream=pool.play(id,1f,1f,(cue==POP||cue==NAVIGATION)?1:2,0,1f);
+             if(stream!=0){
+                 if(cue==POP)lastPop=id;
+                 else if(cue==COMPLETE)completionStream=stream;
+-                else magicStream=stream;
++                else if(magic)magicStream=stream;
+             }
+         }catch(RuntimeException ignored){}
+     }
+--- a/tests/Leaderboard105Test.java
++++ b/tests/Leaderboard105Test.java
+@@ -0,0 +1,55 @@
++package com.meowdoku.helper;
++
++import java.awt.image.BufferedImage;
++import java.awt.Graphics2D;
++import java.awt.Color;
++import java.util.function.IntBinaryOperator;
++
++public final class Leaderboard105Test {
++    private static final String[][] R={
++        {"000000000000","000000000000","000000000000","000000111000","000001111000","000001111000","000011011000","000110011000","001111111100","001111111100","000000111000","000000011000","000000000000","000000000000"},
++        {"000000000000","000000000000","000011111000","000111111000","000110000000","000110000000","000111110000","000011111000","000000011000","000110011000","000111111000","000011110000","000000000000","000000000000"},
++        {"000000000000","000000000000","000000110000","000001100000","000001000000","000011000000","000111110000","000111111000","000110011000","000110011000","000111111000","000011110000","000000000000","000000000000"}
++    };
++    private static final double[] Y={.558,.644,.729};
++    private static void fill(Graphics2D g,int w,int h,double l,double t,double r,double b,Color c){
++        g.setColor(c);g.fillRect((int)(l*w),(int)(t*h),(int)Math.ceil(r*w)-(int)(l*w),(int)Math.ceil(b*h)-(int)(t*h));
++    }
++    private static BufferedImage example(int w,int h,boolean ready,int missing,boolean podium){
++        BufferedImage im=new BufferedImage(w,h,BufferedImage.TYPE_INT_RGB);Graphics2D g=im.createGraphics();
++        fill(g,w,h,0,0,1,1,new Color(34,34,34));
++        if(podium){
++            fill(g,w,h,.055,.385,.305,.495,new Color(65,120,220));
++            fill(g,w,h,.355,.37,.65,.51,new Color(242,196,90));
++            fill(g,w,h,.70,.385,.94,.495,new Color(232,129,65));
++        }
++        for(int n=0;n<3;n++){
++            fill(g,w,h,.05,Y[n]-.03,.95,Y[n]+.03,new Color(249,236,224));
++            if(n==missing)continue;
++            // Place solid test cells at the centers of the sampled rank regions.
++            for(int j=0;j<14;j++)for(int i=0;i<12;i++)if(R[n][j].charAt(i)=='1'){
++                double x=.08+(i+.5)*.053/12,y=Y[n]-.0125+(j+.5)*.025/14;
++                fill(g,w,h,x-.053/28,y-.025/32,x+.053/28,y+.025/32,new Color(132,73,68));
++            }
++        }
++        if(ready)fill(g,w,h,.32,.907,.68,.914,new Color(246,224,114));
++        g.dispose();return im;
++    }
++    private static void check(boolean ok,String context){if(!ok)throw new AssertionError(context);}
++    private static int classification(BufferedImage b){return Leaderboard105.classify(b.getWidth(),b.getHeight(),b::getRGB);}
++    public static void main(String[] args){
++        for(int[] wh:new int[][]{{709,1536},{1440,3120}}){
++            int w=wh[0],h=wh[1];
++            check(classification(example(w,h,false,-1,true))==Leaderboard105.EARLY,"early ranks");
++            check(classification(example(w,h,true,-1,true))==Leaderboard105.READY,"ready");
++            for(int i=0;i<3;i++)check(classification(example(w,h,false,i,true))==Leaderboard105.ABSENT,"missing rank");
++            check(classification(example(w,h,false,-1,false))==Leaderboard105.ABSENT,"missing podium");
++        }
++        check(Leaderboard105.canConfirmEarly(true,false,false,true),"same dispatched plan");
++        check(!Leaderboard105.canConfirmEarly(false,false,false,true),"incomplete batch");
++        check(!Leaderboard105.canConfirmEarly(true,true,false,true),"preflight");
++        check(!Leaderboard105.canConfirmEarly(true,false,true,true),"first cat");
++        check(!Leaderboard105.canConfirmEarly(true,false,false,false),"missing plan");
++        System.out.println("Leaderboard105Test: early vs ready, missing ranks and podium, same completed plan only");
++    }
++}
