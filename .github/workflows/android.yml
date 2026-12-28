@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper 0.96
+name: Build Meowdoku Helper 0.97
 
 on:
   workflow_dispatch:
@@ -3319,6 +3319,20 @@ jobs:
           java -cp /tmp/meow-v96-metrics com.meowdoku.helper.VerificationStatisticsTest
           java -cp /tmp/meow-v96-metrics com.meowdoku.helper.StreakStatisticsTest
 
+      - name: Case files, statistics, compact overlay and scoped capture recovery (0.97)
+        run: |
+          set -euo pipefail
+          patch --batch --forward --fuzz=0 -p1 < patches/dashboard-case-files-97.patch
+          mkdir -p /tmp/meow-v97-tests /tmp/meow-v97-metrics
+          root=app/src/main/java/com/meowdoku/helper
+          javac -d /tmp/meow-v97-tests "$root"/{AdExitRules,AdBackRecovery,PlacementRecovery,PlayableAdFlow,StoreExitRules,HomeScreenRules,SkipNextRules,FastPlayableRules,CaptureFrameRules,CompactAdRules,RapidNextRules,StallWatchdog,CircleSkipRules,ReportNoticeRules,HelpRecoveryRules,FooterCloseRules,PlayablePuzzleExitRules,BoardReadyRules,FirstCatRecovery,FrameRecoveryRules,ExploreNextRules,InMobiRules,KnownPlanRules,AccessibleSkipRules,PuzzleTiming,InfoBadgeRules,StalledAdReveal,PlayoutRevealRules,GoldenFishRules,PlacementSpeedRules,ScreenRecognitionRules,ScreenStateTiming,CatTrayRules,PerformanceDiagnostics,ShoppingCardRules,VideoPillRules,SponsoredCloseRules,WebsiteAdRules,NumericCountdownRules,AdFocusRecovery,LeaderboardRules,RetailCarouselRules}.java tests/*.java
+          for test in tests/*Test.java; do
+            java -Djava.awt.headless=true -cp /tmp/meow-v97-tests com.meowdoku.helper."$(basename "$test" .java)"
+          done
+          javac -d /tmp/meow-v97-metrics tests/metrics/android/content/*.java "$root"/{VerificationStatistics,FirstCatSettings,StreakStatistics}.java tests/metrics/{VerificationStatisticsTest,StreakStatisticsTest}.java
+          java -cp /tmp/meow-v97-metrics com.meowdoku.helper.VerificationStatisticsTest
+          java -cp /tmp/meow-v97-metrics com.meowdoku.helper.StreakStatisticsTest
+
       - name: Build APK
         run: |
           set -euo pipefail
@@ -3384,7 +3398,48 @@ jobs:
           assert any('DISCONNECTED' in label for label in labels),labels
           print("Fresh-install dashboard rendered; primary controls and restored record visible.")
           PY
-          "$adb" exec-out screencap -p > "$RUNNER_TEMP/dashboard-v96.png"
+          "$adb" exec-out screencap -p > "$RUNNER_TEMP/dashboard-v97.png"
+          tap_label() {
+            "$adb" shell uiautomator dump /sdcard/meow-smoke.xml >/dev/null
+            "$adb" pull /sdcard/meow-smoke.xml "$RUNNER_TEMP/meow-smoke.xml" >/dev/null
+            xy=$(python3 - "$RUNNER_TEMP/meow-smoke.xml" "$1" <<'PY'
+          import sys,re,xml.etree.ElementTree as ET
+          for n in ET.parse(sys.argv[1]).getroot().iter('node'):
+              if n.get('text')==sys.argv[2] or n.get('content-desc')==sys.argv[2]:
+                  x1,y1,x2,y2=map(int,re.findall(r'\d+',n.get('bounds')))
+                  print((x1+x2)//2,(y1+y2)//2);break
+          else: raise AssertionError("Missing control: "+sys.argv[2])
+          PY
+            )
+            "$adb" shell input tap $xy
+            sleep 1
+          }
+          assert_label() {
+            "$adb" shell uiautomator dump /sdcard/meow-smoke.xml >/dev/null
+            "$adb" pull /sdcard/meow-smoke.xml "$RUNNER_TEMP/meow-smoke.xml" >/dev/null
+            grep -Fq "$1" "$RUNNER_TEMP/meow-smoke.xml"
+          }
+          tap_label "Statistics"
+          assert_label "Detective Statistics"
+          assert_label "48 / 100"
+          "$adb" exec-out screencap -p > "$RUNNER_TEMP/statistics-v97.png"
+          tap_label "Puzzles"
+          assert_label "Puzzle sizes"
+          tap_label "Ads"
+          assert_label "Observed ad exits"
+          tap_label "Performance"
+          assert_label "Placement speed"
+          tap_label "Back"
+          tap_label "Reports"
+          assert_label "Detective's Case Files"
+          assert_label "Share All Reports"
+          if grep -Fq "Generate diagnostic report" "$RUNNER_TEMP/meow-smoke.xml"; then exit 1; fi
+          "$adb" exec-out screencap -p > "$RUNNER_TEMP/case-files-v97.png"
+          tap_label "Saved Reports"
+          assert_label "No reports saved"
+          tap_label "Back"
+          tap_label "Back"
+          assert_label "Meowdoku Helper"
           # Toggle only the test emulator's own service and verify the live
           # dashboard actually observes the binding, not just the settings bit.
           "$adb" shell settings put secure enabled_accessibility_services "$pkg/$pkg.AutoPlaceService"
@@ -3423,7 +3478,10 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: dashboard-launch-test
-          path: ${{ runner.temp }}/dashboard-v96.png
+          path: |
+            ${{ runner.temp }}/dashboard-v97.png
+            ${{ runner.temp }}/statistics-v97.png
+            ${{ runner.temp }}/case-files-v97.png
 
       - name: Sign APK with permanent key
         env:

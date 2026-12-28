@@ -1,0 +1,624 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 68cc5e9..4ca0546 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@ android {
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 96
+-        versionName '0.96'
++        versionCode 97
++        versionName '0.97'
+     }
+ }
+ 
+diff --git a/app/src/main/java/com/meowdoku/helper/AdExitRules.java b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+index 9b51373..43906bc 100644
+--- a/app/src/main/java/com/meowdoku/helper/AdExitRules.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+@@ -371,7 +371,7 @@ final class AdExitRules {
+     }
+ 
+     static boolean scopedExit(Target t) {
+-        return t!=null && ((ExploreNextRules.NEXT.equals(t.label) && t.identity!=null) || ShoppingCardRules.scoped(t) || VideoPillRules.target(t) || SponsoredCloseRules.target(t) || WebsiteAdRules.target(t) || RetailCarouselRules.target(t));
++        return t!=null && (SkipNextRules.NEXT.equals(t.label) || (ExploreNextRules.NEXT.equals(t.label) && t.identity!=null) || ShoppingCardRules.scoped(t) || VideoPillRules.target(t) || SponsoredCloseRules.target(t) || WebsiteAdRules.target(t) || RetailCarouselRules.target(t));
+     }
+ 
+     /** Two independent captures of the same label/location before each tap.
+diff --git a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+index f9b8ba8..8f25b44 100644
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -500,7 +500,7 @@ public class CatOverlayService extends Service {
+         else menuHeldRun=false;
+         boolean running=menuHeldRun;
+         android.widget.LinearLayout panel=new android.widget.LinearLayout(this);
+-        panel.setOrientation(android.widget.LinearLayout.VERTICAL);panel.setPadding(dp(7),dp(6),dp(7),dp(6));
++        panel.setOrientation(android.widget.LinearLayout.VERTICAL);panel.setPadding(dp(5),dp(4),dp(5),dp(4));
+         android.graphics.drawable.GradientDrawable shape=new android.graphics.drawable.GradientDrawable();
+         shape.setColor(0xff30251d);shape.setCornerRadius(dp(14));shape.setStroke(dp(1),0xffc9a56e);panel.setBackground(shape);
+         android.widget.LinearLayout row1=new android.widget.LinearLayout(this), row2=new android.widget.LinearLayout(this), row3=new android.widget.LinearLayout(this);
+@@ -526,12 +526,28 @@ public class CatOverlayService extends Service {
+             try{game.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);startActivity(game);}
+             catch(RuntimeException e){showBubble("Unable to open Meowdoku.");}
+         });
+-        exitMenu=new android.widget.PopupWindow(panel,dp(158),dp(174),true);
++        android.widget.LinearLayout report=new android.widget.LinearLayout(this);
++        report.setGravity(Gravity.CENTER);report.setContentDescription("Generate Report");
++        android.graphics.drawable.GradientDrawable reportBg=new android.graphics.drawable.GradientDrawable();
++        reportBg.setColor(0xff51402d);reportBg.setCornerRadius(dp(8));reportBg.setStroke(dp(1),0xff876842);
++        report.setBackground(new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x33ffffff),reportBg,null));
++        android.widget.LinearLayout.LayoutParams reportCell=new android.widget.LinearLayout.LayoutParams(-1,dp(36));
++        reportCell.setMargins(dp(2),dp(2),dp(2),dp(2));panel.addView(report,reportCell);
++        report.addView(new ControlIcon(this,7,0xfff3d298),new android.widget.LinearLayout.LayoutParams(dp(19),dp(19)));
++        TextView reportLabel=new TextView(this);reportLabel.setText(" Generate Report");reportLabel.setTextSize(10);
++        reportLabel.setTextColor(0xfff3d298);reportLabel.setSingleLine(true);report.addView(reportLabel);
++        report.setFocusable(true);
++        report.setOnClickListener(v->{
++            exitMenu.dismiss();
++            manualReport(this);
++            android.widget.Toast.makeText(this,"Saving diagnostic report",android.widget.Toast.LENGTH_SHORT).show();
++        });
++        exitMenu=new android.widget.PopupWindow(panel,dp(126),dp(182),true);
+         exitMenu.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+         exitMenu.setOutsideTouchable(true);
+         exitMenu.setElevation(dp(12));
+         exitMenu.setOnDismissListener(()->{if(menuHeldRun){menuHeldRun=false;handler.postDelayed(()->{if(!destroyed&&userPaused)resumePaused();},300);}});
+-        showAnchoredMenu(dp(158),dp(174));
++        showAnchoredMenu(dp(126),dp(182));
+         panel.setAlpha(0f);panel.setScaleX(.92f);panel.setScaleY(.92f);
+         panel.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(150).start();
+     }
+@@ -541,10 +557,10 @@ public class CatOverlayService extends Service {
+         android.graphics.drawable.GradientDrawable bg=new android.graphics.drawable.GradientDrawable();
+         bg.setColor(0xff44352a);bg.setCornerRadius(dp(10));bg.setStroke(dp(1),0xff876842);
+         item.setBackground(new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x335f4935),bg,null));
+-        android.widget.LinearLayout.LayoutParams cell=new android.widget.LinearLayout.LayoutParams(dp(68),dp(50));
++        android.widget.LinearLayout.LayoutParams cell=new android.widget.LinearLayout.LayoutParams(dp(54),dp(40));
+         cell.setMargins(dp(2),dp(2),dp(2),dp(2));row.addView(item,cell);
+-        item.addView(new ControlIcon(this,icon,color),new android.widget.LinearLayout.LayoutParams(dp(25),dp(25)));
+-        TextView text=new TextView(this);text.setText(label);text.setTextColor(color);text.setTextSize(10);text.setGravity(Gravity.CENTER);text.setSingleLine(true);text.setIncludeFontPadding(false);
++        item.addView(new ControlIcon(this,icon,color),new android.widget.LinearLayout.LayoutParams(dp(20),dp(20)));
++        TextView text=new TextView(this);text.setText(label);text.setTextColor(color);text.setTextSize(9);text.setGravity(Gravity.CENTER);text.setSingleLine(true);text.setIncludeFontPadding(false);
+         item.addView(text);item.setOnClickListener(v->action.run());
+     }
+     private static final class ControlIcon extends View {
+@@ -560,6 +576,7 @@ public class CatOverlayService extends Service {
+             else if(icon==3){p.setStyle(Paint.Style.STROKE);canvas.drawArc(-16,-16,16,16,-50,280,false,p);canvas.drawLine(0,-21,0,-4,p);}
+             else if(icon==5){android.graphics.Path roof=new android.graphics.Path();roof.moveTo(-21,-2);roof.lineTo(0,-20);roof.lineTo(21,-2);roof.close();canvas.drawPath(roof,p);canvas.drawRoundRect(-15,-4,15,19,3,3,p);p.setColor(0xff44352a);canvas.drawRoundRect(-5,4,5,19,2,2,p);}
+             else if(icon==6){android.graphics.Path face=new android.graphics.Path();face.moveTo(-17,-3);face.lineTo(-17,-19);face.lineTo(-5,-10);face.quadTo(0,-12,5,-10);face.lineTo(17,-19);face.lineTo(17,-3);face.quadTo(22,7,14,15);face.quadTo(0,24,-14,15);face.quadTo(-22,7,-17,-3);face.close();canvas.drawPath(face,p);p.setColor(0xff44352a);canvas.drawOval(-10,0,-4,6,p);canvas.drawOval(4,0,10,6,p);canvas.drawCircle(0,10,2,p);}
++            else if(icon==7){p.setStyle(Paint.Style.STROKE);canvas.drawRoundRect(-15,-19,15,19,3,3,p);for(int y=-8;y<=9;y+=8)canvas.drawLine(-8,y,8,y,p);}
+             else {android.graphics.Path path=new android.graphics.Path();path.moveTo(-11,-17);path.lineTo(16,0);path.lineTo(-11,17);path.close();canvas.drawPath(path,p);}
+             canvas.restore();
+         }
+@@ -859,6 +876,8 @@ public class CatOverlayService extends Service {
+             return;
+         }
+         if(decision==AdExitRules.Gate.WAIT) {
++            if(!home && detection.visible && !detection.countdown && !detection.pillWaiting &&
++                adGate.scopedPending() && tryFocusRecovery(detection,false,active,recheck,stop))return;
+             if(fast || rapid) watchFastBadge(active,recheck,stop,3);
+             else scheduleAdProbe(active,recheck,stop,ScreenRecognitionRules.POLL_MS,true);
+             return;
+@@ -1921,18 +1940,17 @@ public class CatOverlayService extends Service {
+         return popup;
+     }
+     private void showAnchoredMenu(int width,int height){
+-        int[] pos=new int[2];cat.getLocationOnScreen(pos);
+-        android.graphics.Rect safe=new android.graphics.Rect();cat.getWindowVisibleDisplayFrame(safe);
+-        if(safe.width()<=0||safe.height()<=0){
+-            android.util.DisplayMetrics m=new android.util.DisplayMetrics();manager.getDefaultDisplay().getRealMetrics(m);
+-            safe.set(0,0,m.widthPixels,m.heightPixels);
+-        }
+-        int x=Math.max(safe.left,Math.min(pos[0]+dp(14),safe.right-width));
+-        int y=pos[1]+cat.getHeight()+dp(5);
+-        if(y+height>safe.bottom)y=pos[1]-height-dp(5);
+-        y=Math.max(safe.top,Math.min(y,safe.bottom-height));
+-        try{exitMenu.showAtLocation(cat,Gravity.TOP|Gravity.LEFT,x,y);}
+-        catch(RuntimeException e){android.util.Log.e("MeowdokuHelper","Anchored menu failed",e);}
++        // PopupWindow coordinates are relative to the overlay's own window;
++        // using screen coordinates as window offsets double-counted the cat position.
++        // Anchor to the drawable, not the extra transparent badge/countdown padding.
++        android.graphics.drawable.Drawable art=cat.getCompoundDrawables()[0];
++        int artHeight=art==null?cat.getHeight():art.getBounds().height();
++        int artBottom=cat.getPaddingTop()+Math.max(0,(cat.getHeight()-cat.getPaddingTop()-cat.getPaddingBottom()-artHeight)/2)+artHeight;
++        int offset=artBottom-cat.getHeight()+dp(3);
++        exitMenu.setClippingEnabled(true);
++        try{exitMenu.showAsDropDown(cat,dp(6),offset,Gravity.START);}
++        catch(RuntimeException e){android.util.Log.e("MeowdokuHelper","Anchored menu failed",e);exitMenu.dismiss();}
++
+     }
+     private void showMenuPopup() {
+         try { exitMenu.showAtLocation(cat,android.view.Gravity.CENTER,0,0); }
+diff --git a/app/src/main/java/com/meowdoku/helper/DetectiveDetails.java b/app/src/main/java/com/meowdoku/helper/DetectiveDetails.java
+new file mode 100644
+index 0000000..fb706e1
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/DetectiveDetails.java
+@@ -0,0 +1,227 @@
++package com.meowdoku.helper;
++
++import android.app.Activity;
++import android.app.Dialog;
++import android.app.AlertDialog;
++import android.content.Intent;
++import android.content.ClipData;
++import android.content.res.ColorStateList;
++import android.graphics.*;
++import android.graphics.drawable.*;
++import android.net.Uri;
++import android.view.*;
++import android.widget.*;
++import java.io.*;
++import java.util.Locale;
++import java.util.Map;
++import java.util.zip.*;
++
++/** Full-screen case files and statistics, with separate scrollable detail pages.
++ * The headquarters screen remains fixed-height. No report is shared without a
++ * user's explicit choice in Android's share sheet. */
++final class DetectiveDetails {
++    private static final int INK=0xff201813,PANEL=0xff44352a,EDGE=0xff876842,GOLD=0xfff3d298,
++        PALE=0xffffedcf,MUTED=0xffcfb795,GREEN=0xffa9e2ba,BLUE=0xffa9c8ef,RED=0xffffb6a4,PURPLE=0xffd6b8eb;
++    private final Activity a;
++    private Dialog dialog;
++    private LinearLayout root,body;
++    private Runnable startup,reset;
++    private int tab;
++    DetectiveDetails(Activity a){this.a=a;}
++    private int dp(float n){return Math.round(n*a.getResources().getDisplayMetrics().density);}
++    private LinearLayout col(){LinearLayout l=new LinearLayout(a);l.setOrientation(LinearLayout.VERTICAL);return l;}
++    private LinearLayout row(){LinearLayout l=new LinearLayout(a);l.setGravity(Gravity.CENTER_VERTICAL);return l;}
++    private TextView t(String value,int sp,int color,boolean bold){
++        TextView v=new TextView(a);v.setText(value);v.setTextSize(sp);v.setTextColor(color);
++        if(bold)v.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
++        return v;
++    }
++    private Drawable tile(int bg,int line,int radius,boolean touch){
++        GradientDrawable d=new GradientDrawable();d.setColor(bg);d.setCornerRadius(dp(radius));d.setStroke(dp(1),line);
++        return touch?new RippleDrawable(ColorStateList.valueOf(0x33ffffff),d,null):d;
++    }
++    private void space(LinearLayout l,int h){l.addView(new View(a),new LinearLayout.LayoutParams(1,dp(h)));}
++    private void append(LinearLayout l,View v){LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,-2);p.bottomMargin=dp(8);l.addView(v,p);}
++    private void close(){if(dialog!=null)dialog.dismiss();}
++    private void page(String title,String subtitle,String icon,Runnable back){
++        if(dialog==null){
++            dialog=new Dialog(a,android.R.style.Theme_Material_NoActionBar);
++            dialog.setOnDismissListener(d->dialog=null);
++            dialog.show();
++            Window w=dialog.getWindow();
++            if(w!=null){w.setLayout(-1,-1);w.setBackgroundDrawable(new ColorDrawable(INK));w.setStatusBarColor(INK);w.setNavigationBarColor(INK);}
++        }
++        root=col();root.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR,new int[]{0xff39291f,INK,0xff29201a}));root.setPadding(dp(16),dp(12),dp(16),dp(12));
++        if(android.os.Build.VERSION.SDK_INT>=30)root.setOnApplyWindowInsetsListener((v,insets)->{
++            Insets i=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());
++            root.setPadding(dp(16)+i.left,dp(12)+i.top,dp(16)+i.right,dp(12)+i.bottom);return insets;
++        });
++        LinearLayout header=row();
++        TextView returnButton=t("‹",34,GOLD,true);returnButton.setGravity(Gravity.CENTER);returnButton.setContentDescription("Back");
++        returnButton.setBackground(tile(PANEL,EDGE,12,true));returnButton.setOnClickListener(v->back.run());
++        header.addView(returnButton,new LinearLayout.LayoutParams(dp(46),dp(48)));
++        LinearLayout words=col();words.setPadding(dp(12),0,0,0);words.addView(t(title,23,PALE,true));words.addView(t(subtitle,12,MUTED,false));
++        header.addView(words,new LinearLayout.LayoutParams(0,-2,1));
++        header.addView(new Emblem(icon,GOLD),new LinearLayout.LayoutParams(dp(37),dp(37)));
++        append(root,header);
++        dialog.setContentView(root);root.requestApplyInsets();
++    }
++    private void scrolling(){
++        ScrollView scroll=new ScrollView(a);scroll.setFillViewport(false);scroll.setClipToPadding(false);
++        body=col();body.setPadding(0,dp(2),0,dp(8));scroll.addView(body,new ScrollView.LayoutParams(-1,-2));
++        root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
++    }
++    private void heading(String s){TextView h=t(s,17,GOLD,true);h.setPadding(0,dp(10),0,dp(5));append(body,h);}
++    private void hint(String s){TextView v=t(s,13,MUTED,false);v.setPadding(dp(3),0,dp(3),dp(6));append(body,v);}
++    private View action(String icon,String title,String sub,int color,Runnable go){
++        LinearLayout card=row();card.setPadding(dp(12),dp(12),dp(12),dp(12));card.setBackground(tile(PANEL,EDGE,16,true));
++        Emblem e=new Emblem(icon,color);e.setBackground(tile(INK,0xff65503a,11,false));card.addView(e,new LinearLayout.LayoutParams(dp(46),dp(46)));
++        LinearLayout text=col();text.setPadding(dp(12),0,dp(8),0);text.addView(t(title,17,color,true));text.addView(t(sub,12,MUTED,false));
++        card.addView(text,new LinearLayout.LayoutParams(0,-2,1));card.addView(t("›",25,GOLD,true));card.setFocusable(true);card.setOnClickListener(v->go.run());return card;
++    }
++    void reports(Runnable startup){this.startup=startup;reportHome();}
++    private void reportHome(){
++        File[] files=DiagnosticReport.reports(a);int unread=DiagnosticReport.unreadNotices();
++        page("Detective's Case Files",files.length+" saved • "+unread+" new","folder",this::close);scrolling();
++        append(body,action("folder","Saved Reports","Browse individual case files",GOLD,this::fileList));
++        append(body,action("share","Share All Reports","Export the diagnostic collection",GREEN,()->{
++            if(!DiagnosticReport.share(a))toast("No saved diagnostics yet.");
++        }));
++        append(body,action("bell","Clear Notifications","Keep all saved reports",BLUE,()->{
++            DiagnosticReport.acknowledge(DiagnosticReport.totalNotices());toast("Report alerts cleared");reportHome();
++        }));
++        append(body,action("pulse","Startup Diagnostics","Share application launch diagnostics",PURPLE,startup));
++        append(body,action("trash","Manage & Delete","Review files or remove old reports",RED,this::fileList));
++    }
++    private void fileList(){
++        File[] files=DiagnosticReport.reports(a);page("Saved Reports",files.length+" case files","folder",this::reportHome);scrolling();
++        if(files.length==0){hint("No reports saved. Generate a report from the floating detective menu.");return;}
++        java.text.DateFormat df=java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM,java.text.DateFormat.SHORT);
++        for(File f:files){
++            LinearLayout card=col();card.setPadding(dp(12),dp(10),dp(12),dp(10));card.setBackground(tile(PANEL,EDGE,15,false));
++            LinearLayout info=row();info.addView(new Emblem("file",GOLD),new LinearLayout.LayoutParams(dp(38),dp(38)));
++            LinearLayout words=col();words.setPadding(dp(9),0,0,0);words.addView(t(df.format(new java.util.Date(f.lastModified())),16,PALE,true));
++            words.addView(t(String.format(Locale.getDefault(),"%.2f MB",f.length()/1048576.0),12,MUTED,false));info.addView(words,new LinearLayout.LayoutParams(0,-2,1));card.addView(info);
++            LinearLayout controls=row();mini(controls,"View",GOLD,()->viewReport(f));mini(controls,"Share",GREEN,()->shareOne(f));mini(controls,"Delete",RED,()->deleteFiles(new File[]{f}));
++            space(card,7);card.addView(controls);append(body,card);
++        }
++        append(body,action("trash","Delete all listed reports","Permanently removes these saved ZIPs",RED,()->deleteFiles(files)));
++    }
++    private void mini(LinearLayout parent,String text,int color,Runnable run){
++        TextView v=t(text,13,color,true);v.setGravity(Gravity.CENTER);v.setBackground(tile(INK,EDGE,10,true));v.setOnClickListener(w->run.run());
++        LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,dp(42),1);p.setMargins(dp(2),0,dp(2),0);parent.addView(v,p);
++    }
++    private void deleteFiles(File[] files){
++        new AlertDialog.Builder(a).setTitle(files.length==1?"Delete this report?":"Delete "+files.length+" reports?")
++            .setMessage("The selected diagnostic ZIP files will be permanently removed.")
++            .setNegativeButton("Cancel",null).setPositiveButton("Delete",(d,w)->{
++                int n=0;for(File f:files)if(DiagnosticReport.delete(a,f.getName()))n++;toast(n+" report(s) deleted");fileList();
++            }).show();
++    }
++    private void shareOne(File f){
++        if(!f.isFile()||!DiagnosticReport.validName(f.getName())){toast("Report is no longer available");return;}
++        Uri uri=Uri.parse("content://"+a.getPackageName()+".diagnostics/"+f.getName());
++        Intent send=new Intent(Intent.ACTION_SEND).setType("application/zip").putExtra(Intent.EXTRA_STREAM,uri);
++        send.setClipData(ClipData.newRawUri("Detective report",uri));send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
++        try{a.startActivity(Intent.createChooser(send,"Share detective report"));}catch(RuntimeException ex){toast("Unable to open sharing");}
++    }
++    private void viewReport(File f){
++        page("Case File",new java.util.Date(f.lastModified()).toString(),"file",this::fileList);scrolling();
++        TextView contents=t("Opening report…",13,PALE,false);contents.setTypeface(Typeface.MONOSPACE);contents.setTextIsSelectable(true);append(body,contents);
++        new Thread(()->{
++            String value="Report not available.";
++            try(ZipFile zip=new ZipFile(f)){
++                ZipEntry entry=zip.getEntry("report.txt");
++                if(entry!=null)try(InputStream in=zip.getInputStream(entry);ByteArrayOutputStream b=new ByteArrayOutputStream()){
++                    byte[] buffer=new byte[4096];int n;while(b.size()<256*1024&&(n=in.read(buffer))!=-1)b.write(buffer,0,n);
++                    value=b.toString("UTF-8");if(b.size()>=256*1024)value+="\n[Preview truncated; share ZIP for complete report.]";
++                }
++            }catch(Exception e){value="Unable to read this report.";}
++            final String out=value;a.runOnUiThread(()->contents.setText(out));
++        },"CaseFilePreview").start();
++    }
++    private void toast(String s){Toast.makeText(a,s,Toast.LENGTH_SHORT).show();}
++    void statistics(Runnable reset){this.reset=reset;tab=0;statPage();}
++    private void statPage(){
++        page("Detective Statistics","Records & performance","chart",this::close);
++        LinearLayout tabs=row();String[] names={"Overview","Puzzles","Ads","Performance"};
++        for(int i=0;i<names.length;i++){final int index=i;TextView v=t(names[i],a.getResources().getConfiguration().screenWidthDp<365?11:12,i==tab?INK:GOLD,true);
++            v.setGravity(Gravity.CENTER);v.setBackground(tile(i==tab?GOLD:PANEL,EDGE,10,true));v.setOnClickListener(w->{tab=index;statPage();});
++            LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,dp(42),1);p.setMargins(dp(2),0,dp(2),0);tabs.addView(v,p);}
++        append(root,tabs);scrolling();
++        StreakStatistics s=StreakStatistics.get(a);
++        VerificationStatistics v=VerificationStatistics.get(a);
++        PerformanceDiagnostics.Snapshot p=DiagnosticReport.performanceSnapshot();
++        if(tab==0){
++            LinearLayout hero=col();hero.setGravity(Gravity.CENTER);hero.setPadding(dp(16),dp(14),dp(16),dp(14));hero.setBackground(tile(PANEL,GOLD,22,false));
++            hero.addView(new Emblem("trophy",GOLD),new LinearLayout.LayoutParams(dp(40),dp(40)));
++            TextView label=t("ALL-TIME UNASSISTED RECORD",12,GOLD,true);label.setGravity(Gravity.CENTER);hero.addView(label);
++            TextView value=t(s.bestCount()+" / 100",40,GOLD,true);value.setGravity(Gravity.CENTER);hero.addView(value);
++            ProgressBar progress=new ProgressBar(a,null,android.R.attr.progressBarStyleHorizontal);progress.setMax(100);progress.setProgress((int)Math.min(100,s.bestCount()));progress.setProgressTintList(ColorStateList.valueOf(GOLD));progress.setProgressBackgroundTintList(ColorStateList.valueOf(0xff6b5340));progress.setContentDescription("Record "+s.bestCount()+" of 100");
++            hero.addView(progress,new LinearLayout.LayoutParams(-1,dp(12)));
++            hero.addView(t(s.bestCount()>=100?"100-puzzle goal achieved":(100-s.bestCount())+" puzzles to reach the goal",13,MUTED,false));append(body,hero);
++            metrics(s.displayLabel(),""+s.displayCount(),GOLD,"Lifetime puzzles",""+v.lifetimePuzzles(),GOLD);
++            metrics("Average verified solve",avg(v.verifiedPuzzleMs(),v.verifiedPuzzles()),BLUE,"Ads in displayed streak",""+s.displayAds(),GREEN);
++            metrics("Record ad exits",""+s.recordAds(),GREEN,"Longest tracked run",duration(s.longestDuration()),PURPLE);
++            heading("This overlay session");metrics("Verified puzzles",""+p.solved,GOLD,"Verified new cats",""+p.cats,GREEN);
++            metrics("Placement anomalies",""+p.anomalies,p.anomalies==0?GREEN:RED,"Avg. session solve",avg(p.solveMs,p.solved),BLUE);
++        }else if(tab==1){
++            heading("Puzzle sizes • this overlay session");
++            long max=1;for(int n=7;n<=12;n++)max=Math.max(max,p.sizes[n][4]);
++            for(int n=7;n<=12;n++){long[] r=p.sizes[n];bar(n+" × "+n,r[4],max,GOLD,avg(r[5],r[4]));}
++            metrics("Completed puzzles",""+p.solved,GOLD,"New cats verified",""+p.cats,GREEN);
++            heading("First-cat verification • since reset");metrics("Verified puzzles",""+v.verifiedPuzzles(),GOLD,"Anomalies",""+v.firstCatAnomalies(),v.firstCatAnomalies()==0?GREEN:RED);
++            hint("First-cat checks may be disabled. Session placement anomalies and first-cat anomalies are separate measurements.");
++        }else if(tab==2){
++            heading("Advertisements • this overlay session");
++            metrics("Observed ad exits",""+p.adEpisodes,GREEN,"Interrupted episodes",""+p.adPartial,RED);
++            metrics("Mean episode",avg(p.adMs,p.adEpisodes),BLUE,"Waiting / probing",duration(p.adWaitMs),GOLD);
++            heading("Exit methods");hint("Last observed method before an exit, not proof that the method caused it.");
++            if(p.ads.isEmpty())hint("No ad actions recorded in this overlay session.");
++            for(Map.Entry<String,long[]> e:p.ads.entrySet()){
++                long[] r=e.getValue();LinearLayout c=col();c.setBackground(tile(PANEL,EDGE,12,false));c.setPadding(dp(12),dp(9),dp(12),dp(9));
++                c.addView(t(e.getKey().replace('-',' '),15,GOLD,true));c.addView(t(r[0]+" attempts  •  "+r[1]+" accepted  •  "+r[2]+" rejected",12,MUTED,false));c.addView(t(r[3]+" observed exits after this method",13,GREEN,true));append(body,c);
++            }
++        }else{
++            heading("Placement speed • this overlay session");
++            long max=1;for(int n=1;n<=6;n++)max=Math.max(max,p.speeds[n][5]);
++            for(int n=1;n<=6;n++){long[] r=p.speeds[n];bar(n+"×",r[5],max,BLUE,avg(r[6],r[5]));}
++            heading("Recognition & capture");metrics("Fresh images",""+p.fresh,GREEN,"Missing reads",""+p.misses,p.misses==0?GREEN:RED);
++            metrics("Tray load average",avg(p.loadingTime,p.loadingRuns),BLUE,"Reused math plans",""+p.preparedUsed,GOLD);
++            metrics("Early valid plans",""+p.prepareSuccess+" / "+p.prepareAttempts,GOLD,"Rejected reuse",""+p.preparedRejected,PURPLE);
++            hint("Speed counts exclude mixed-speed puzzles. Fresh-image misses can occur when Android supplies no new image.");
++            append(body,action("trash","Reset persistent performance","Preserves lifetime count, record and reports",RED,()->{close();reset.run();}));
++        }
++        hint("Session measures reset with a new overlay session; lifetime and streak records are persistent.");
++    }
++    private String avg(long ms,long count){return count==0?"—":String.format(Locale.US,"%.2f s",ms/(1000.0*count));}
++    private String duration(long ms){long sec=Math.max(0,ms)/1000;return sec>=3600?String.format(Locale.US,"%dh %02dm",sec/3600,sec/60%60):String.format(Locale.US,"%dm %02ds",sec/60,sec%60);}
++    private void metrics(String a,String av,int ac,String b,String bv,int bc){
++        LinearLayout r=row();metric(r,a,av,ac);metric(r,b,bv,bc);append(body,r);
++    }
++    private void metric(LinearLayout r,String label,String val,int color){
++        LinearLayout c=col();c.setBackground(tile(PANEL,EDGE,15,false));c.setPadding(dp(11),dp(11),dp(11),dp(11));
++        TextView value=t(val,25,color,true);c.addView(value);c.addView(t(label,12,MUTED,false));
++        LinearLayout.LayoutParams q=new LinearLayout.LayoutParams(0,-2,1);q.setMargins(dp(3),0,dp(3),0);r.addView(c,q);
++    }
++    private void bar(String label,long count,long max,int color,String avg){
++        LinearLayout row=row();TextView name=t(label,15,GOLD,true);row.addView(name,new LinearLayout.LayoutParams(dp(62),-2));
++        ProgressBar b=new ProgressBar(a,null,android.R.attr.progressBarStyleHorizontal);b.setMax(1000);b.setProgress((int)(1000*count/Math.max(1,max)));b.setProgressTintList(ColorStateList.valueOf(color));b.setProgressBackgroundTintList(ColorStateList.valueOf(0xff594535));b.setContentDescription(label+": "+count+" completed");row.addView(b,new LinearLayout.LayoutParams(0,dp(12),1));
++        TextView value=t(count+"  ·  "+avg,13,PALE,true);value.setGravity(Gravity.END);row.addView(value,new LinearLayout.LayoutParams(dp(100),-2));row.setPadding(0,dp(6),0,dp(6));append(body,row);
++    }
++    private final class Emblem extends View{
++        final String kind;final int color;final Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);
++        Emblem(String kind,int color){super(a);this.kind=kind;this.color=color;setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);}
++        @Override protected void onDraw(Canvas c){c.save();c.translate(getWidth()/2f,getHeight()/2f);float s=Math.min(getWidth(),getHeight())/56f;c.scale(s,s);p.setColor(color);p.setStrokeWidth(3);p.setStrokeCap(Paint.Cap.ROUND);p.setStrokeJoin(Paint.Join.ROUND);p.setStyle(Paint.Style.STROKE);
++            switch(kind){
++                case "folder": c.drawRoundRect(-20,-11,20,16,3,3,p);c.drawLine(-20,-11,-20,-16,p);c.drawLine(-20,-16,-6,-16,p);c.drawLine(-6,-16,0,-11,p);break;
++                case "share": c.drawLine(-11,0,12,-13,p);c.drawLine(-11,0,12,13,p);c.drawCircle(-13,0,5,p);c.drawCircle(14,-14,5,p);c.drawCircle(14,14,5,p);break;
++                case "bell": c.drawArc(-12,-16,12,12,180,180,false,p);c.drawLine(-12,-2,-15,10,p);c.drawLine(12,-2,15,10,p);c.drawLine(-15,10,15,10,p);c.drawArc(-5,10,5,20,0,180,false,p);c.drawLine(-20,-20,20,20,p);break;
++                case "pulse": {Path path=new Path();path.moveTo(-21,0);path.lineTo(-10,0);path.lineTo(-4,-14);path.lineTo(4,15);path.lineTo(10,-4);path.lineTo(21,-4);c.drawPath(path,p);break;}
++                case "trash": c.drawRoundRect(-12,-9,12,18,2,2,p);c.drawLine(-16,-14,16,-14,p);c.drawRoundRect(-6,-19,6,-14,2,2,p);c.drawLine(-5,-5,-5,12,p);c.drawLine(5,-5,5,12,p);break;
++                case "trophy": c.drawRoundRect(-13,-18,13,5,5,5,p);c.drawArc(-24,-17,-6,5,75,190,false,p);c.drawArc(6,-17,24,5,275,190,false,p);c.drawLine(0,5,0,17,p);c.drawLine(-11,18,11,18,p);break;
++                case "chart": c.drawLine(-20,18,20,18,p);p.setStyle(Paint.Style.FILL);c.drawRoundRect(-17,1,-8,15,2,2,p);c.drawRoundRect(-4,-8,5,15,2,2,p);c.drawRoundRect(9,-18,18,15,2,2,p);break;
++                default: c.drawRoundRect(-14,-19,14,19,3,3,p);for(int y=-9;y<=11;y+=8)c.drawLine(-8,y,8,y,p);
++            }c.restore();}
++    }
++}
+diff --git a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+index c7487a9..a266020 100644
+--- a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
++++ b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+@@ -30,6 +30,7 @@ final class DiagnosticReport {
+     private static StreakStatistics streak;
+     private static String streakVersion="unknown";
+     private static LeaderboardRules.Timing leaderboard=new LeaderboardRules.Timing();
++    static synchronized PerformanceDiagnostics.Snapshot performanceSnapshot(){return performance.snapshot(SystemClock.elapsedRealtime());}
+     static synchronized void leaderboardFrame(int screen,boolean knownOther) {
+         if(sessionOpen&&monitoring)leaderboard.frame(screen==CompletionDetector.LEADERBOARD,knownOther,
+             SystemClock.elapsedRealtime());
+@@ -149,7 +150,7 @@ final class DiagnosticReport {
+     }
+     static synchronized void saveManual(Context context,String status,int completed) {
+         save(context,null,"Manual report: cached permitted game/ad frame only",status,completed,
+-            cachedCapture,cachedAccess,"Manual diagnostic requested from main app");
++            cachedCapture,cachedAccess,"Manual diagnostic requested from floating cat menu");
+     }
+     static synchronized void saveWatchdog(Context context,String status,int completed,String reason) {
+         save(context,null,"Independent watchdog: cached game/ad frame only",
+diff --git a/app/src/main/java/com/meowdoku/helper/MainActivity.java b/app/src/main/java/com/meowdoku/helper/MainActivity.java
+index 43856f5..6f9f75e 100644
+--- a/app/src/main/java/com/meowdoku/helper/MainActivity.java
++++ b/app/src/main/java/com/meowdoku/helper/MainActivity.java
+@@ -18,7 +18,7 @@ public class MainActivity extends Activity {
+     private static final int INK=0xff201813, PANEL=0xff36281f, PANEL2=0xff2c231d,
+         GOLD=0xffe8c483, PALE=0xffffedcf, MUTED=0xffd3bea3, GOOD=0xffabdfaa, ALERT=0xffffbb9f;
+     private TextView best, current, lifetime, catStatus, readingStatus, reportCount, recordDetail;
+-    private TextView catLabel,readingLabel,accessLabel,accessStatus;
++    private TextView catLabel,readingLabel,accessLabel,accessStatus,streakLabel;
+     private ProgressBar goalBar;
+     private ImageView mascot;
+     private long displayedBest=-1;
+@@ -31,7 +31,7 @@ public class MainActivity extends Activity {
+             if(safeMode)return;
+             try {
+             StreakStatistics streak=StreakStatistics.get(MainActivity.this);
+-            long record=streak.bestCount(),running=streak.currentCount();
++            long record=streak.bestCount(),running=streak.displayCount();
+             if(displayedBest>=0&&record>displayedBest){
+                 best.animate().scaleX(1.12f).scaleY(1.12f).setDuration(160).withEndAction(
+                     ()->best.animate().scaleX(1f).scaleY(1f).setDuration(180).start()).start();
+@@ -42,6 +42,7 @@ public class MainActivity extends Activity {
+             if(!android.text.TextUtils.equals(goalBar.getContentDescription(),"Record "+record+" of 100 puzzles"))goalBar.setContentDescription("Record "+record+" of 100 puzzles");
+             updateText(recordDetail,record>=100?"★  100-puzzle goal achieved  ★":record+" of 100 • "+Math.max(0,100-record)+" to go");
+             updateText(current,String.valueOf(running));
++            updateText(streakLabel,streak.displayLabel());
+             updateText(lifetime,String.valueOf(VerificationStatistics.get(MainActivity.this).lifetimePuzzles()));
+             boolean cat=CatOverlayService.overlayActive();
+             updateText(catLabel,cat?"Floating cat":"Enable floating cat");
+@@ -163,7 +164,7 @@ public class MainActivity extends Activity {
+         put(dashboard,hero,2.65f);
+ 
+         LinearLayout stats=row();current=label("0",34,PALE,true,Gravity.CENTER);lifetime=label("0",34,PALE,true,Gravity.CENTER);
+-        metric(stats,"CURRENT STREAK",current,0);metric(stats,"TRACKED LIFETIME",lifetime,1);
++        streakLabel=metric(stats,"LAST STREAK",current,0);metric(stats,"TRACKED LIFETIME",lifetime,1);
+         put(dashboard,stats,1.25f);
+ 
+         catLabel=label("Enable floating cat",18,PALE,true,Gravity.START);catStatus=label("Checking…",12,MUTED,false,Gravity.START);
+@@ -212,7 +213,7 @@ public class MainActivity extends Activity {
+                 layout.setPadding(safe.left+dp(16),safe.top+dp(16),safe.right+dp(16),safe.bottom+dp(16));return i;
+             });
+         }
+-        TextView title=new TextView(this);title.setTextSize(22);title.setTextColor(PALE);title.setText("Meowdoku Helper v0.96 — recovery controls");
++        TextView title=new TextView(this);title.setTextSize(22);title.setTextColor(PALE);title.setText("Meowdoku Helper v0.97 — recovery controls");
+         layout.addView(title,new LinearLayout.LayoutParams(-1,0,1.2f));
+         TextView status=new TextView(this);status.setTextColor(GOLD);
+         try{status.setText("Record: "+StreakStatistics.get(this).bestCount()+" puzzles • Dashboard recovery mode");}
+@@ -238,7 +239,7 @@ public class MainActivity extends Activity {
+     private void shareStartupDiagnostics(){
+         Intent send=new Intent(Intent.ACTION_SEND);send.setType("text/plain");
+         send.putExtra(Intent.EXTRA_SUBJECT,"Meowdoku Helper startup diagnostics");
+-        send.putExtra(Intent.EXTRA_TEXT,"Meowdoku Helper v0.96\nAndroid API "+android.os.Build.VERSION.SDK_INT+"\n"+StartupRecovery.detail());
++        send.putExtra(Intent.EXTRA_TEXT,"Meowdoku Helper v0.97\nAndroid API "+android.os.Build.VERSION.SDK_INT+"\n"+StartupRecovery.detail());
+         startActivity(Intent.createChooser(send,"Share startup diagnostics"));
+     }
+     private final class DashboardRoot extends FrameLayout {
+@@ -280,10 +281,10 @@ public class MainActivity extends Activity {
+         GradientDrawable g=new GradientDrawable();g.setColor(color);g.setCornerRadius(dp(radius));g.setStroke(dp(1),edge);
+         return new RippleDrawable(ColorStateList.valueOf(0x55ffffff),g,null);
+     }
+-    private void metric(LinearLayout host,String title,TextView value,int index){
++    private TextView metric(LinearLayout host,String title,TextView value,int index){
+         LinearLayout c=column();c.setGravity(Gravity.CENTER);c.setBackground(card(PANEL2,16,true));c.setPadding(dp(5),dp(7),dp(5),dp(7));
+         LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,-1,1);if(index==0)p.rightMargin=dp(4);else p.leftMargin=dp(4);host.addView(c,p);
+-        c.addView(value,new LinearLayout.LayoutParams(-1,0,1.5f));c.addView(label(title,11,GOLD,true,Gravity.CENTER),new LinearLayout.LayoutParams(-1,0,.65f));
++        c.addView(value,new LinearLayout.LayoutParams(-1,0,1.5f));TextView caption=label(title,11,GOLD,true,Gravity.CENTER);c.addView(caption,new LinearLayout.LayoutParams(-1,0,.65f));return caption;
+     }
+     private View action(int icon,TextView title,TextView status,Runnable task){
+         LinearLayout l=row();l.setGravity(Gravity.CENTER_VERTICAL);l.setPadding(dp(12),dp(5),dp(12),dp(5));
+@@ -335,21 +336,8 @@ public class MainActivity extends Activity {
+         if(launch==null){toast("Meowdoku is not installed or cannot be opened.");return;}
+         try{startActivity(launch);}catch(RuntimeException e){toast("Unable to open Meowdoku.");}
+     }
+-    private void showDiagnosticMenu(){
+-        String[] options={"Generate diagnostic report","Share all saved reports","Manage / delete reports","Dismiss report alert (keep reports)","Share startup diagnostics"};
+-        new AlertDialog.Builder(this).setTitle("Diagnostic reports").setItems(options,(dialog,i)->{
+-            if(i==0){CatOverlayService.manualReport(this);toast("Saving diagnostic using the latest permitted game frame.");}
+-            else if(i==1){if(!DiagnosticReport.share(this))toast("No saved diagnostics yet.");}
+-            else if(i==2)showReports();
+-            else if(i==3){DiagnosticReport.acknowledge(DiagnosticReport.totalNotices());toast("Report alert dismissed.");}
+-            else shareStartupDiagnostics();
+-        }).setNegativeButton("Done",null).show();
+-    }
+-    private void showStatistics(){
+-        StreakStatistics s=StreakStatistics.get(this);VerificationStatistics v=VerificationStatistics.get(this);
+-        new AlertDialog.Builder(this).setTitle("Detective statistics").setMessage(s.report(android.os.SystemClock.elapsedRealtime())+"\n"+v.report())
+-            .setNegativeButton("Done",null).setNeutralButton("Reset performance",(d,w)->resetStats()).show();
+-    }
++    private void showDiagnosticMenu(){new DetectiveDetails(this).reports(this::shareStartupDiagnostics);}
++    private void showStatistics(){new DetectiveDetails(this).statistics(this::resetStats);}
+     private void resetStats(){
+         if(CatOverlayService.runActive()){toast("Stop or exit the current run before resetting statistics.");return;}
+         new AlertDialog.Builder(this).setTitle("Reset performance statistics?")
+@@ -360,21 +348,6 @@ public class MainActivity extends Activity {
+             }).show();
+     }
+     private void toast(String message){Toast.makeText(this,message,Toast.LENGTH_SHORT).show();}
+-    private void showReports(){
+-        java.io.File[] files=DiagnosticReport.reports(this);if(files.length==0){toast("No saved reports.");return;}
+-        java.text.DateFormat date=java.text.DateFormat.getDateTimeInstance();
+-        String[] rows=new String[files.length+1];rows[0]="Delete all "+files.length+" reports";
+-        for(int i=0;i<files.length;i++)rows[i+1]=date.format(new java.util.Date(files[i].lastModified()))+" • "+
+-            String.format(java.util.Locale.getDefault(),"%.1f MB",files[i].length()/1048576.0);
+-        new AlertDialog.Builder(this).setTitle("Saved diagnostic reports").setItems(rows,(dialog,index)->
+-            new AlertDialog.Builder(this).setTitle(index==0?"Delete all listed reports?":"Delete selected report?")
+-                .setMessage("This permanently removes the saved diagnostic ZIP file(s).").setNegativeButton("Cancel",null)
+-                .setPositiveButton("Delete",(d,w)->{
+-                    int removed=0;if(index==0){for(java.io.File f:files)if(DiagnosticReport.delete(this,f.getName()))removed++;}
+-                    else if(DiagnosticReport.delete(this,files[index-1].getName()))removed++;
+-                    toast(removed+" report(s) deleted.");if(DiagnosticReport.reports(this).length>0)showReports();
+-                }).show()).setNegativeButton("Done",null).show();
+-    }
+     private static void paw(Canvas c,Paint p,float x,float y,float scale){
+         c.save();c.translate(x,y);c.scale(scale,scale);
+         c.drawOval(-13,0,13,17,p);c.drawOval(-21,-13,-10,-1,p);c.drawOval(-10,-20,0,-5,p);
+diff --git a/app/src/main/java/com/meowdoku/helper/PerformanceDiagnostics.java b/app/src/main/java/com/meowdoku/helper/PerformanceDiagnostics.java
+index 867ab81..87ac382 100644
+--- a/app/src/main/java/com/meowdoku/helper/PerformanceDiagnostics.java
++++ b/app/src/main/java/com/meowdoku/helper/PerformanceDiagnostics.java
+@@ -120,6 +120,27 @@ final class PerformanceDiagnostics {
+             adSince=-1;adPhaseSince=-1;
+         }
+     }
++    static final class Snapshot {
++        final long[][] sizes,speeds;
++        final java.util.Map<String,long[]> ads;
++        final long solved,cats,solveMs,anomalies,adEpisodes,adMs,adPartial,adWaitMs,adActiveMs,fresh,misses,duplicates,loadingRuns,loadingTime,prepareAttempts,prepareSuccess,preparedUsed,preparedRejected;
++        final long[] trayPatterns;
++        Snapshot(PerformanceDiagnostics p,long now){
++            sizes=copy(p.sizes);speeds=copy(p.speeds);ads=new java.util.LinkedHashMap<>();
++            for(java.util.Map.Entry<String,long[]> e:p.ads.entrySet())ads.put(e.getKey(),e.getValue().clone());
++            long count=0,ms=0,placed=0;
++            for(int n=7;n<=12;n++){count+=sizes[n][4];ms+=sizes[n][5];placed+=sizes[n][4]*n-sizes[n][8];}
++            solved=count;solveMs=ms;cats=Math.max(0,placed);anomalies=p.unresolved;
++            adEpisodes=p.adEpisodes;adMs=p.adMs;adPartial=p.adPartial;
++            adWaitMs=p.adWaitMs+(p.adSince>=0&&!p.adActive?Math.max(0,now-p.adPhaseSince):0);
++            adActiveMs=p.adActiveMs+(p.adSince>=0&&p.adActive?Math.max(0,now-p.adPhaseSince):0);
++            fresh=p.fresh;misses=p.misses;duplicates=p.duplicates;loadingRuns=p.loadingRuns;loadingTime=p.loadingTime;
++            prepareAttempts=p.prepareAttempts;prepareSuccess=p.prepareSuccess;preparedUsed=p.preparedUsed;preparedRejected=p.preparedRejected;
++            trayPatterns=p.trayPatterns.clone();
++        }
++        private static long[][] copy(long[][] src){long[][] out=new long[src.length][];for(int i=0;i<src.length;i++)out[i]=src[i].clone();return out;}
++    }
++    Snapshot snapshot(long now){return new Snapshot(this,now);}
+     private static String mean(long total,long count){return count==0?"n/a":Long.toString(total/count);}
+     String report(long now) {
+         StringBuilder b=new StringBuilder("Extended session performance (v0.75):\n");
+diff --git a/app/src/main/java/com/meowdoku/helper/StreakStatistics.java b/app/src/main/java/com/meowdoku/helper/StreakStatistics.java
+index e5e9bb9..17fa505 100644
+--- a/app/src/main/java/com/meowdoku/helper/StreakStatistics.java
++++ b/app/src/main/java/com/meowdoku/helper/StreakStatistics.java
+@@ -91,6 +91,14 @@ final class StreakStatistics {
+     }
+     synchronized long bestCount(){return best;}
+     synchronized long currentCount(){return current;}
++    synchronized boolean active(){return started>=0;}
++    synchronized long displayCount(){return started>=0?current:lastCount;}
++    synchronized long displayAds(){return started>=0?ads:lastAds;}
++    synchronized long lastCount(){return lastCount;}
++    synchronized long recordAds(){return bestAds;}
++    synchronized long longestDuration(){return longestMs;}
++    synchronized String displayLabel(){return started>=0?"CURRENT STREAK":"LAST STREAK";}
++
+     synchronized String summary(){
+         return "Current: "+current+" / "+GOAL+" • Best: "+best+" / "+GOAL+
+             "\nAds cleared this streak: "+ads+" • Longest: "+duration(longestMs)+
+diff --git a/app/src/main/java/com/meowdoku/helper/VerificationStatistics.java b/app/src/main/java/com/meowdoku/helper/VerificationStatistics.java
+index 616a469..2eceb3a 100644
+--- a/app/src/main/java/com/meowdoku/helper/VerificationStatistics.java
++++ b/app/src/main/java/com/meowdoku/helper/VerificationStatistics.java
+@@ -23,6 +23,9 @@ final class VerificationStatistics {
+         long prior=Math.max(n("puzzles"),prefs.getLong("lifetime_puzzles",-1));
+         prefs.edit().putLong("lifetime_puzzles",prior).apply();
+     }
++    synchronized long verifiedPuzzles(){return n("puzzles");}
++    synchronized long verifiedPuzzleMs(){return n("puzzle_ms");}
++    synchronized long firstCatAnomalies(){return n(Outcome.SAFETY_ANOMALY.name());}
+     synchronized long lifetimePuzzles(){return n("lifetime_puzzles");}
+     synchronized void ensureMinimumLifetime(long known){if(known>lifetimePuzzles())prefs.edit().putLong("lifetime_puzzles",known).apply();}
+     private long n(String key){return prefs.getLong(key,0);}
+diff --git a/tests/Performance75Test.java b/tests/Performance75Test.java
+index 5dc6d81..ddb6b49 100644
+--- a/tests/Performance75Test.java
++++ b/tests/Performance75Test.java
+@@ -15,6 +15,10 @@ public final class Performance75Test {
+         p.screen(ScreenStateTiming.State.AD,1000);p.adAttempt("close",1100);p.adResult("close",true,1200);
+         p.screen(ScreenStateTiming.State.PUZZLE,1500);
+         p.fresh(1,100);p.fresh(1,200);p.captureMiss();p.animation(false);
++        var snapshot=p.snapshot(1600);
++        check(snapshot.solved==2&&snapshot.cats==16&&snapshot.solveMs==1500,"Structured verified counts include mixed speeds");
++        check(snapshot.adEpisodes==1&&snapshot.ads.get("close")[3]==1&&snapshot.fresh==2,"Structured ad and capture metrics");
++        snapshot.sizes[10][4]=999;check(p.snapshot(1600).sizes[10][4]==1,"Snapshot does not mutate live stats");
+         String report=p.report(1600);
+         check(report.contains("partial frames=1")&&report.contains("mean observed loading ms=250")&&report.contains("fresh-plan reuses=1"),"Tray metrics");
+         check(report.contains("10x10: 1 / 0 / 0 / 0 / 1 / 1000 / 1 / 1 / 1"),"Per-size metrics");
+diff --git a/tests/SkipCapture97Test.java b/tests/SkipCapture97Test.java
+new file mode 100644
+index 0000000..544c58e
+--- /dev/null
++++ b/tests/SkipCapture97Test.java
+@@ -0,0 +1,20 @@
++package com.meowdoku.helper;
++public final class SkipCapture97Test {
++    static void check(boolean v,String msg){if(!v)throw new AssertionError(msg);}
++    public static void main(String[] args){
++        var scope=new AdExitRules.Scope(19696,4,21);
++        var g=new AdExitRules.Gate();
++        var t=new AdExitRules.Target(SkipNextRules.NEXT,100.2f,210,1440,3120,35);
++        check(AdExitRules.scopedExit(t),"Recognized SDK skip can retain scoped evidence");
++        check(g.observeExplore(t,new AdExitRules.Evidence(scope,1000,1000),1100)==AdExitRules.Gate.WAIT,"First frame does not tap");
++        check(g.retainOnFrameLoss(scope,4000),"Retain across missing fresh frame");
++        check(g.observeExplore(t,new AdExitRules.Evidence(scope,1000,1000),6500)==AdExitRules.Gate.WAIT,"Cached frame cannot confirm");
++        check(g.observeExplore(t,new AdExitRules.Evidence(scope,7000,7000),7100)==AdExitRules.Gate.TAP,"Distinct matching fresh frame after reader refresh");
++        g.reset();g.observeExplore(t,new AdExitRules.Evidence(scope,1000,1000),1100);
++        check(!g.retainOnFrameLoss(new AdExitRules.Scope(19696,5,21),4000),"Foreground change invalidates");
++        check(g.observeExplore(t,new AdExitRules.Evidence(scope,7000,7000),7100)==AdExitRules.Gate.WAIT,"Changed scope cannot confirm with stale evidence");
++        g.reset();g.observeExplore(t,new AdExitRules.Evidence(scope,1000,1000),1100);
++        check(!g.retainOnFrameLoss(scope,16001),"Evidence expires");
++        System.out.println("SkipCapture97Test passed: distinct frames, scoped recovery, foreground and expiry guards");
++    }
++}
+diff --git a/tests/metrics/StreakStatisticsTest.java b/tests/metrics/StreakStatisticsTest.java
+index 144c3ce..b42e096 100644
+--- a/tests/metrics/StreakStatisticsTest.java
++++ b/tests/metrics/StreakStatisticsTest.java
+@@ -19,8 +19,9 @@ public final class StreakStatisticsTest {
+         check(report.contains("Current consecutive verified puzzles: 2 / 100")&&report.contains("observed ad exits: 1"),"One episode, idempotent start and two puzzles");
+         s.screen("AD",4500);s.end(5000);
+         s.screen("PUZZLE",6000);
++        check(s.displayCount()==2 && s.displayAds()==1 && s.displayLabel().equals("LAST STREAK"),"Dashboard retains completed streak after help");
+         check(s.report(6000).contains("Current consecutive verified puzzles: 0 / 100"),"Help/stop breaks live streak");
+-        s.start(6000);s.screen("PUZZLE",6100);
++        s.start(6000);check(s.displayCount()==0 && s.displayLabel().equals("CURRENT STREAK"),"New active streak starts at zero");s.screen("PUZZLE",6100);
+         for(int i=1;i<=101;i++)
+             check(s.complete(6000+i*9000,300000+i,"0.91")== (i==100),"Exactly one milestone per streak");
+         check(s.report(920000).contains("All-time no-help puzzle record: 101"),"Record continues beyond milestone");
