@@ -1,0 +1,259 @@
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 100
+-        versionName '1.00'
++        versionCode 101
++        versionName '1.01'
+         testInstrumentationRunner 'com.meowdoku.helper.RecordingSmoke'
+     }
+ }
+--- a/app/src/main/java/com/meowdoku/helper/BrowserReturnRules.java
++++ b/app/src/main/java/com/meowdoku/helper/BrowserReturnRules.java
+@@ -5,6 +5,10 @@
+  * task after the exact direct foreground transition. */
+ final class BrowserReturnRules {
+     static final long ARRIVAL_MS=900, CLAIM_AFTER_ARRIVAL_MS=300;
++    // Play may briefly switch from its modal to the listing window. Wait
++    // through the observed ~220 ms transition, then require the latest
++    // window to settle. The absolute deadline is never extended.
++    static final long PLAY_MIN_SETTLE_MS=250, PLAY_WINDOW_SETTLE_MS=75, PLAY_CLAIM_MS=600;
+     static boolean browser(String pkg){
+         if(pkg==null)return false;
+         return pkg.equals("com.android.chrome")||pkg.equals("com.sec.android.app.sbrowser")||
+@@ -17,7 +21,8 @@
+     static boolean external(String pkg){return browser(pkg)||StoreExitRules.STORE.equals(pkg);}
+     static boolean cornerSkip(AdExitRules.Target t){
+         return t!=null&&"skip".equals(t.label)&&t.identity==null&&t.width>0&&t.height>0&&
+-            t.x>=t.width*.88f&&t.x<t.width&&t.y>=t.height*.02f&&t.y<=t.height*.12f;
++            t.x>0&&t.x<t.width&&(t.x<=t.width*.12f||t.x>=t.width*.88f)&&
++            t.y>=t.height*.02f&&t.y<=t.height*.12f;
+     }
+     static boolean eligible(AdExitRules.Target t){
+         // Verified, non-reveal skips only. No gameplay, checkout, install,
+@@ -26,43 +31,51 @@
+             (ExploreNextRules.NEXT.equals(t.label)&&t.identity!=null));
+     }
+     static final class Gate {
+-        private long serial,armedAt=-1,arrivedAt=-1;
++        private long serial,armedAt=-1,arrivedAt=-1,windowAt=-1;
+         private int origin=-1,browserWindow=-1;
+-        private String browserPkg="";
++        private String browserPkg="",reason="not armed";
+         private boolean used;
+         synchronized long arm(int gameWindow,long now,boolean confirmed,boolean persistent){
+             cancel();
+-            if(used||!confirmed||!persistent||gameWindow<0||now<0)return -1;
+-            origin=gameWindow;armedAt=now;return ++serial;
++            if(used||!confirmed||!persistent||gameWindow<0||now<0){
++                reason=used?"one-return allowance already used":"skip or origin not verified";return -1;
++            }
++            origin=gameWindow;armedAt=now;reason="armed from verified game exit";return ++serial;
+         }
+         synchronized void changed(String oldPkg,int oldWindow,String newPkg,int newWindow,long now){
+             if(armedAt<0)return;
+             if(arrivedAt>=0){
+-                if(!browserPkg.equals(newPkg))cancel();
++                if(!browserPkg.equals(newPkg))clear("landing package changed before return");
+                 else if(browserWindow!=newWindow){
+-                    if(StoreExitRules.STORE.equals(newPkg)&&newWindow>=0&&now>=arrivedAt&&now-arrivedAt<=CLAIM_AFTER_ARRIVAL_MS)
+-                        browserWindow=newWindow; // same Play package, modal -> listing, no extension
+-                    else cancel();
++                    if(StoreExitRules.STORE.equals(newPkg)&&newWindow>=0&&now>=arrivedAt&&now-arrivedAt<=CLAIM_AFTER_ARRIVAL_MS){
++                        browserWindow=newWindow;windowAt=now;reason="immediate Play window changed; waiting for latest window";
++                    }else clear("landing window changed outside verified transition");
+                 }
+                 return;
+             }
+             if(StoreExitRules.GAME.equals(oldPkg)&&oldWindow==origin&&external(newPkg)&&newWindow>=0&&
+                 now>=armedAt&&now-armedAt<=ARRIVAL_MS){
+-                browserPkg=newPkg;browserWindow=newWindow;arrivedAt=now;
+-            }else cancel(); // any intervening launcher, store, app or changed game window
++                browserPkg=newPkg;browserWindow=newWindow;arrivedAt=windowAt=now;
++                reason=StoreExitRules.STORE.equals(newPkg)?"direct Google Play redirect":"direct browser redirect";
++            }else clear("unexpected or late foreground transition");
+         }
+         synchronized boolean pending(long id,long now){
+             if(id!=serial||armedAt<0||now<armedAt||used)return false;
+-            if(arrivedAt<0)return now-armedAt<=ARRIVAL_MS;
+-            return now>=arrivedAt&&now-arrivedAt<=CLAIM_AFTER_ARRIVAL_MS;
++            boolean valid=arrivedAt<0?now-armedAt<=ARRIVAL_MS:
++                now>=arrivedAt&&now-arrivedAt<=(StoreExitRules.STORE.equals(browserPkg)?PLAY_CLAIM_MS:CLAIM_AFTER_ARRIVAL_MS);
++            if(!valid)clear(arrivedAt<0?"no immediate redirect":"redirect verification expired");
++            return valid;
+         }
+         synchronized boolean claim(long id,String pkg,int window,long now,boolean gestureCompleted){
+             if(!pending(id,now)||!gestureCompleted||arrivedAt<0||!browserPkg.equals(pkg)||browserWindow!=window)return false;
+-            used=true;cancel();return true;
++            if(StoreExitRules.STORE.equals(pkg)&&(now-arrivedAt<PLAY_MIN_SETTLE_MS||now-windowAt<PLAY_WINDOW_SETTLE_MS))return false;
++            used=true;clear("one guarded game return authorized");return true;
+         }
+-        synchronized void interaction(){if(arrivedAt>=0)cancel();}
++        synchronized String diagnostic(){return reason;}
++        synchronized void interaction(){if(arrivedAt>=0)clear("user or external interaction after redirect");}
+         synchronized void cancel(long id){if(id==serial)cancel();}
+-        synchronized void cancel(){armedAt=arrivedAt=-1;origin=browserWindow=-1;browserPkg="";}
++        synchronized void cancel(){if(armedAt>=0)clear("automation cancelled");}
++        private void clear(String why){armedAt=arrivedAt=windowAt=-1;origin=browserWindow=-1;browserPkg="";reason=why;}
+         synchronized void verifiedPuzzle(){cancel();used=false;}
+     }
+ }
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -22,7 +22,10 @@
+         // Track actual foreground transitions, including away and back into
+         // the same window, without reading external-window content.
+         if(!pkg.equals(adForegroundPackage) || window!=adForegroundWindow) {
++            String before=browserReturn.diagnostic();
+             browserReturn.changed(adForegroundPackage,adForegroundWindow,pkg,window,now());
++            String after=browserReturn.diagnostic();
++            if(!before.equals(after))DiagnosticReport.event("Ad redirect: "+after);
+             DiagnosticReport.adForegroundChanged(foregroundKind(adForegroundPackage),adForegroundWindow,
+                 foregroundKind(pkg),window);
+             adForegroundPackage=pkg;adForegroundWindow=window;adForegroundEpoch++;numericCountdown.reset();
+@@ -335,19 +338,23 @@
+             DiagnosticReport.event("Verified skip withheld: stale frame, changed window or inactive run");
+             return false;
+         }
+-        // A generic upper-right "skip" only arms recovery if the live,
+-        // exact game accessibility node independently confirms it.
+-        if(BrowserReturnRules.cornerSkip(target)&&!a.liveCornerSkip(target,window))
++        // Either upper corner is eligible, but an exact, live, enabled
++        // game accessibility Skip must independently confirm the fresh target.
++        if(BrowserReturnRules.cornerSkip(target)&&!a.liveCornerSkip(target,window)){
++            DiagnosticReport.event("Corner Skip: exact live accessibility control not verified; ordinary confirmed skip only, redirect not armed");
+             return tapGenericAdSkip(target.x,target.y,callback);
++        }
+         long id=a.browserReturn.arm(window,t,true,true);
++        DiagnosticReport.event("Ad redirect: "+a.browserReturn.diagnostic()+
++            (BrowserReturnRules.cornerSkip(target)?(target.x<target.width*.5f?" (left corner Skip)":" (right corner Skip)"):""));
+         // Once per verified puzzle; if the allowance has been spent, retain
+         // ordinary skip behavior without granting another browser return.
+         if(id<0)return tapGenericAdSkip(target.x,target.y,callback);
+         boolean sent=tapGenericAdSkip(target.x,target.y,ok->{
+-            if(!ok){a.browserReturn.cancel(id);callback.accept(false);return;}
++            if(!ok){a.browserReturn.cancel(id);DiagnosticReport.event("Ad redirect: skip gesture not completed; return withheld");callback.accept(false);return;}
+             a.browserHandler.post(()->pollBrowserRedirect(a,id,stillActive,restored,callback));
+         });
+-        if(!sent)a.browserReturn.cancel(id);
++        if(!sent){a.browserReturn.cancel(id);DiagnosticReport.event("Ad redirect: skip dispatch rejected");}
+         return sent;
+     }
+     private boolean liveCornerSkip(AdExitRules.Target target,int window){
+@@ -383,17 +390,19 @@
+             try{a.trackAdForeground(root);pkg=packageOf(root);window=root==null?-1:root.getWindowId();}
+             finally{if(root!=null)root.recycle();}
+         }catch(RuntimeException ex){a.browserReturn.cancel(id);callback.accept(true);return;}
+-        long t=now();
+-        if(a.browserReturn.claim(id,pkg,window,t,true)){
+-            // Reconfirm the exact foreground immediately before requesting
+-            // the game's launch intent. No Back, click, or browser URL.
+-            boolean same;
++        // Reconfirm the exact foreground BEFORE consuming the one-use
++        // lease. An immediate same-package Play window update is tracked
++        // rather than consuming the allowance against its transient window.
++        if(BrowserReturnRules.external(pkg)){
+             try{
+                 AccessibilityNodeInfo live=a.getRootInActiveWindow();
+-                try{same=live!=null&&pkg.equals(packageOf(live))&&window==live.getWindowId();}
++                try{a.trackAdForeground(live);pkg=packageOf(live);window=live==null?-1:live.getWindowId();}
+                 finally{if(live!=null)live.recycle();}
+-            }catch(RuntimeException ex){same=false;}
+-            if(!same||!stillActive.getAsBoolean()){callback.accept(true);return;}
++            }catch(RuntimeException ex){a.browserReturn.cancel(id);callback.accept(true);return;}
++        }
++        long t=now();
++        if(!stillActive.getAsBoolean()){a.browserReturn.cancel(id);return;}
++        if(a.browserReturn.claim(id,pkg,window,t,true)){
+             a.storeSession.cancel();
+             DiagnosticReport.event("Immediate "+foregroundKindForReturn(pkg)+" redirect after verified ad exit; one guarded game return");
+             DiagnosticReport.adAttempt("Ad redirect return");
+@@ -407,12 +416,15 @@
+                 DiagnosticReport.event("Ad redirect return launch rejected: "+e.getClass().getSimpleName());
+                 DiagnosticReport.adResult("Ad redirect return",false);callback.accept(true);return;
+             }
+-            a.browserHandler.postDelayed(()->awaitBrowserReturn(a,generation,pkg,window,now()+2200,stillActive,restored,callback),180);
++            final String landingPkg=pkg;
++            final int landingWindow=window;
++            a.browserHandler.postDelayed(()->awaitBrowserReturn(a,generation,landingPkg,landingWindow,now()+2200,stillActive,restored,callback),180);
+             return;
+         }
+         if(a.browserReturn.pending(id,t)){
+             a.browserHandler.postDelayed(()->pollBrowserRedirect(a,id,stillActive,restored,callback),75);return;
+         }
++        DiagnosticReport.event("Ad redirect: "+a.browserReturn.diagnostic()+"; no return sent");
+         a.browserReturn.cancel(id);callback.accept(true);
+     }
+     private static String foregroundKindForReturn(String pkg){return StoreExitRules.STORE.equals(pkg)?"Google Play":"browser";}
+@@ -588,7 +600,8 @@
+                 pkg=StoreExitRules.GAME.equals(p)?"Meowdoku":StoreExitRules.STORE.equals(p)?"Google Play":"Other window (not inspected)";
+             } finally {root.recycle();}
+         }
+-        return "Foreground="+pkg+"; window="+window+"; "+a.storeSession.diagnostic(now());
++        return "Foreground="+pkg+"; window="+window+"; "+a.storeSession.diagnostic(now())+
++            "; redirect="+a.browserReturn.diagnostic();
+     }
+     static boolean diagnosticFrameAllowed() {
+         AutoPlaceService a=active;if(a==null)return false;
+--- a/tests/PlayReturn99Test.java
++++ b/tests/PlayReturn99Test.java
+@@ -12,7 +12,8 @@
+         g.changed(game,20188,play,20190,tap+401);
+         g.changed(play,20190,play,20191,tap+651);
+         check(!g.claim(id,play,20190,tap+670,true),"Only the latest Play window is authorized");
+-        check(g.claim(id,play,20191,tap+670,true),"Replay 401ms Store redirect and 651ms window transition");
++        check(!g.claim(id,play,20191,tap+670,true),"Wait for the replacement Play window to settle");
++        check(g.claim(id,play,20191,tap+731,true),"Replay 401ms Store redirect and 651ms window transition");
+         check(g.arm(20188,tap+900,true,true)<0,"Budget consumed");
+         g=new BrowserReturnRules.Gate();id=g.arm(20188,tap,true,true);g.changed(game,20188,play,20190,tap+401);
+         g.changed(play,20190,play,20191,tap+702);
+--- /dev/null
++++ b/tests/TemuReturn101Test.java
+@@ -0,0 +1,44 @@
++package com.meowdoku.helper;
++public final class TemuReturn101Test {
++    static final String GAME=StoreExitRules.GAME,PLAY=StoreExitRules.STORE;
++    static void check(boolean v,String msg){if(!v)throw new AssertionError(msg);}
++    static void reportReplay(int gameWindow,int playWindow,int listingWindow,long tap,int first,int second){
++        var t=new AdExitRules.Target("skip",89.5f,220.5f,1440,3120,30);
++        check(BrowserReturnRules.cornerSkip(t)&&BrowserReturnRules.eligible(t)&&AdExitRules.scopedExit(t),"Actual upper-left Skip qualifies for scoped verification");
++        var scope=new AdExitRules.Scope(gameWindow,4,17);
++        var confirm=new AdExitRules.Gate();
++        check(confirm.observeExplore(t,new AdExitRules.Evidence(scope,1000,tap-1100),tap-1000)==AdExitRules.Gate.WAIT,"First frame cannot tap");
++        check(confirm.observeExplore(t,new AdExitRules.Evidence(scope,1000,tap-1100),tap-900)==AdExitRules.Gate.WAIT,"Cached frame cannot confirm");
++        check(confirm.observeExplore(t,new AdExitRules.Evidence(scope,1001,tap-100),tap)==AdExitRules.Gate.TAP,"Distinct fresh matching game frames authorize the Skip");
++        var g=new BrowserReturnRules.Gate();
++        long id=g.arm(gameWindow,tap,true,true);
++        g.changed(GAME,gameWindow,PLAY,playWindow,tap+first);
++        check(!g.claim(id,PLAY,playWindow,tap+first+80,true),"Transient Play modal is not immediately used");
++        g.changed(PLAY,playWindow,PLAY,listingWindow,tap+second);
++        check(!g.claim(id,PLAY,listingWindow,tap+second+20,true),"New window must settle");
++        check(!g.claim(id,PLAY,playWindow,tap+second+80,true),"Old Play window cannot authorize return");
++        check(g.claim(id,PLAY,listingWindow,tap+second+100,true),"Reported direct Play redirect permits exactly one guarded game return");
++        check(!g.claim(id,PLAY,listingWindow,tap+second+110,true),"Never return twice");
++        check(g.diagnostic().contains("authorized"),"Report logs successful authorization");
++    }
++    public static void main(String[] args){
++        reportReplay(20831,20833,20834,565130893,322,545);
++        reportReplay(20862,20833,20864,567066935,282,485);
++        check(!BrowserReturnRules.cornerSkip(new AdExitRules.Target("skip",720,220,1440,3120,30)),"Center Skip excluded");
++        check(!BrowserReturnRules.cornerSkip(new AdExitRules.Target("skip",89,1900,1440,3120,30)),"Lower-page Skip excluded");
++        check(!BrowserReturnRules.cornerSkip(new AdExitRules.Target("open",89,220,1440,3120,30)),"CTA excluded");
++        check(!BrowserReturnRules.cornerSkip(new AdExitRules.Target("skip",-1,220,1440,3120,30)),"Offscreen excluded");
++        var g=new BrowserReturnRules.Gate();long id=g.arm(20862,1000,true,true);
++        g.changed(GAME,20862,PLAY,20833,1282);
++        g.interaction();
++        check(!g.claim(id,PLAY,20833,1600,true)&&g.diagnostic().contains("interaction"),"Intervention cancels and is logged");
++        g=new BrowserReturnRules.Gate();id=g.arm(20862,1000,true,true);
++        g.changed(GAME,20862,PLAY,20833,1282);
++        g.changed(PLAY,20833,PLAY,20864,1485);
++        check(!g.claim(id,PLAY,20864,1883,true)&&g.diagnostic().contains("expired"),"Window changes never extend absolute deadline");
++        g=new BrowserReturnRules.Gate();id=g.arm(20862,1000,true,true);
++        g.changed(GAME,20862,PLAY,20833,1282);g.changed(PLAY,20833,"com.android.chrome",55,1485);
++        check(!g.claim(id,"com.android.chrome",55,1585,true),"No chain into different app");
++        System.out.println("TemuReturn101Test passed: both report replays, fresh scoped confirmation, Play modal settling, one-use return and intervention guards");
++    }
++}
