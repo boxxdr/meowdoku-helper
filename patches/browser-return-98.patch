@@ -1,0 +1,418 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 4ca0546..6321959 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@ android {
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 97
+-        versionName '0.97'
++        versionCode 98
++        versionName '0.98'
+     }
+ }
+ 
+diff --git a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+index dd03fb8..01a2d47 100644
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -12,6 +12,8 @@ public class AutoPlaceService extends AccessibilityService {
+     }
+     private static volatile AutoPlaceService active;
+     private static long adForegroundEpoch;
++    private final BrowserReturnRules.Gate browserReturn=new BrowserReturnRules.Gate();
++    private final Handler browserHandler=new Handler(Looper.getMainLooper());
+     private String adForegroundPackage="";
+     private int adForegroundWindow=-1;
+     private void trackAdForeground(AccessibilityNodeInfo root) {
+@@ -20,6 +22,7 @@ public class AutoPlaceService extends AccessibilityService {
+         // Track actual foreground transitions, including away and back into
+         // the same window, without reading external-window content.
+         if(!pkg.equals(adForegroundPackage) || window!=adForegroundWindow) {
++            browserReturn.changed(adForegroundPackage,adForegroundWindow,pkg,window,now());
+             DiagnosticReport.adForegroundChanged(foregroundKind(adForegroundPackage),adForegroundWindow,
+                 foregroundKind(pkg),window);
+             adForegroundPackage=pkg;adForegroundWindow=window;adForegroundEpoch++;numericCountdown.reset();
+@@ -30,11 +33,7 @@ public class AutoPlaceService extends AccessibilityService {
+         if(StoreExitRules.STORE.equals(pkg))return "Google Play";
+         if(getPackageName().equals(pkg))return "Helper";
+         if(pkg.isEmpty())return "Unavailable";
+-        if(pkg.equals("com.android.chrome")||pkg.equals("com.sec.android.app.sbrowser")||
+-            pkg.startsWith("org.mozilla.firefox")||pkg.equals("com.microsoft.emmx")||
+-            pkg.equals("com.brave.browser")||pkg.startsWith("com.opera.browser")||
+-            pkg.equals("com.duckduckgo.mobile.android")||pkg.equals("com.android.browser"))
+-            return "Browser";
++        if(BrowserReturnRules.browser(pkg))return "Browser";
+         return "Other window (not inspected)";
+     }
+     static long adForegroundEpoch() { return adForegroundEpoch; }
+@@ -48,11 +47,11 @@ public class AutoPlaceService extends AccessibilityService {
+     private java.util.function.IntConsumer placed;
+     public static boolean available() { return active != null; }
+     public static boolean busy() { return active != null && active.running; }
+-    public static void cancel() { if (active != null) { active.storeSession.cancel(); active.gameOrigin.stop(); active.stopRun(); } }
++    public static void cancel() { if (active != null) { active.browserReturn.cancel(); active.storeSession.cancel(); active.gameOrigin.stop(); active.stopRun(); } }
+     public static void cancelStoreRecovery() {
+         AutoPlaceService a=active;
+         if(a==null) return;
+-        a.storeSession.cancel();
++        a.storeSession.cancel();a.browserReturn.cancel();
+         // Clearing an old ad lease after a verified puzzle need not discard
+         // fresh game provenance. Never rearm from the external window.
+         a.gameOrigin.forget();
+@@ -77,7 +76,7 @@ public class AutoPlaceService extends AccessibilityService {
+     public static void verifiedGameFrame() {
+         AutoPlaceService a=active;
+         if(a==null)return;
+-        a.numericCountdown.reset();
++        a.numericCountdown.reset();a.browserReturn.verifiedPuzzle();
+         if(!a.gameOrigin.enabled())return;
+         AccessibilityNodeInfo root=a.getRootInActiveWindow();
+         if(root==null) return;
+@@ -132,6 +131,26 @@ public class AutoPlaceService extends AccessibilityService {
+         }
+     }
+     @Override public void onAccessibilityEvent(AccessibilityEvent e) {
++        // Observe only the event type and package identity. Never read a
++        // browser's nodes, URL, text or contents. An interaction in the
++        // landing app while the lease is live cancels it.
++        int type=e.getEventType();
++        if(type==AccessibilityEvent.TYPE_TOUCH_INTERACTION_START||
++                type==AccessibilityEvent.TYPE_VIEW_CLICKED||type==AccessibilityEvent.TYPE_VIEW_SCROLLED){
++            CharSequence pkg=e.getPackageName();
++            if(type==AccessibilityEvent.TYPE_TOUCH_INTERACTION_START||
++                (pkg!=null&&BrowserReturnRules.browser(pkg.toString())))browserReturn.interaction();
++            return;
++        }
++        // Reject an intervening app-window event even if Android has not
++        // yet updated the active root. Our own non-focusable overlay is not
++        // an external window; deliberately opening its menu cancels elsewhere.
++        CharSequence changedPackage=e.getPackageName();
++        if(changedPackage!=null&&changedPackage.length()>0){
++            String pkg=changedPackage.toString();
++            if(!StoreExitRules.GAME.equals(pkg)&&!BrowserReturnRules.browser(pkg)&&!getPackageName().equals(pkg))
++                browserReturn.cancel();
++        }
+         // Track actual window changes independently of the Play recovery lease.
+         if(e.getEventType()==AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                 e.getEventType()==AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
+@@ -156,12 +175,12 @@ public class AutoPlaceService extends AccessibilityService {
+         }
+         if(running && !inGame()) stopRun();
+     }
+-    @Override public void onInterrupt() { storeSession.cancel(); gameOrigin.stop(); stopRun(); }
++    @Override public void onInterrupt() { browserReturn.cancel();storeSession.cancel(); gameOrigin.stop(); stopRun(); }
+     @Override public boolean onUnbind(android.content.Intent intent) {
+         if(active==this){active=null;adForegroundEpoch++;}
+-        storeSession.cancel();gameOrigin.stop();stopRun();return super.onUnbind(intent);
++        browserReturn.cancel();storeSession.cancel();gameOrigin.stop();stopRun();return super.onUnbind(intent);
+     }
+-    @Override public void onDestroy() { storeSession.cancel(); gameOrigin.stop(); stopRun(); if(active==this) active=null; super.onDestroy(); }
++    @Override public void onDestroy() { browserReturn.cancel();storeSession.cancel(); gameOrigin.stop(); stopRun(); if(active==this) active=null; super.onDestroy(); }
+     private static long now() { return android.os.SystemClock.elapsedRealtime(); }
+     private static String packageOf(AccessibilityNodeInfo root) {
+         return root==null || root.getPackageName()==null?"":root.getPackageName().toString();
+@@ -301,6 +320,100 @@ public class AutoPlaceService extends AccessibilityService {
+     public static boolean tapGenericAdSkip(float x,float y,java.util.function.Consumer<Boolean> callback) {
+         return tapOnce(x,y,callback,3);
+     }
++    // Only the confirmed skip branch of persistent automation calls this.
++    // Keep the later normal scan suspended for the brief redirect observation;
++    // no unverified browser frame is passed to the recognition pipeline.
++    static boolean tapConfirmedAdExit(AdExitRules.Target target,java.util.function.BooleanSupplier stillActive,
++            Runnable restored,java.util.function.Consumer<Boolean> callback) {
++        AutoPlaceService a=active;
++        if(a==null||!BrowserReturnRules.eligible(target))return false;
++        AdExitRules.Evidence frame=ScreenCaptureService.freshAdEvidence();
++        long t=now();
++        int window=gameWindowId();
++        if(frame==null||frame.scope.window!=window||t<frame.at||t-frame.at>1500||
++            !stillActive.getAsBoolean()||a.running){
++            DiagnosticReport.event("Verified skip withheld: stale frame, changed window or inactive run");
++            return false;
++        }
++        long id=a.browserReturn.arm(window,t,true,true);
++        // Once per verified puzzle; if the allowance has been spent, retain
++        // ordinary skip behavior without granting another browser return.
++        if(id<0)return tapGenericAdSkip(target.x,target.y,callback);
++        boolean sent=tapGenericAdSkip(target.x,target.y,ok->{
++            if(!ok){a.browserReturn.cancel(id);callback.accept(false);return;}
++            a.browserHandler.post(()->pollBrowserRedirect(a,id,stillActive,restored,callback));
++        });
++        if(!sent)a.browserReturn.cancel(id);
++        return sent;
++    }
++    private static void pollBrowserRedirect(AutoPlaceService a,long id,java.util.function.BooleanSupplier stillActive,
++            Runnable restored,java.util.function.Consumer<Boolean> callback){
++        if(!stillActive.getAsBoolean()){a.browserReturn.cancel(id);return;}
++        if(active!=a){a.browserReturn.cancel(id);callback.accept(false);return;}
++        if(a.running){a.browserReturn.cancel(id);callback.accept(true);return;}
++        String pkg;int window;
++        try{
++            AccessibilityNodeInfo root=a.getRootInActiveWindow();
++            try{a.trackAdForeground(root);pkg=packageOf(root);window=root==null?-1:root.getWindowId();}
++            finally{if(root!=null)root.recycle();}
++        }catch(RuntimeException ex){a.browserReturn.cancel(id);callback.accept(true);return;}
++        long t=now();
++        if(a.browserReturn.claim(id,pkg,window,t,true)){
++            // Reconfirm the exact foreground immediately before requesting
++            // the game's launch intent. No Back, click, or browser URL.
++            boolean same;
++            try{
++                AccessibilityNodeInfo live=a.getRootInActiveWindow();
++                try{same=live!=null&&pkg.equals(packageOf(live))&&window==live.getWindowId();}
++                finally{if(live!=null)live.recycle();}
++            }catch(RuntimeException ex){same=false;}
++            if(!same||!stillActive.getAsBoolean()){callback.accept(true);return;}
++            a.storeSession.cancel();
++            DiagnosticReport.event("Immediate browser redirect after verified ad exit; one guarded game return");
++            DiagnosticReport.adAttempt("Browser redirect return");
++            final int generation=a.generation;
++            try{
++                android.content.Intent launch=a.getPackageManager().getLaunchIntentForPackage(StoreExitRules.GAME);
++                if(launch==null)throw new IllegalStateException("game launch intent unavailable");
++                launch.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK|android.content.Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
++                a.startActivity(launch);
++            }catch(RuntimeException e){
++                DiagnosticReport.event("Browser return launch rejected: "+e.getClass().getSimpleName());
++                DiagnosticReport.adResult("Browser redirect return",false);callback.accept(true);return;
++            }
++            a.browserHandler.postDelayed(()->awaitBrowserReturn(a,generation,pkg,window,now()+2200,stillActive,restored,callback),180);
++            return;
++        }
++        if(a.browserReturn.pending(id,t)){
++            a.browserHandler.postDelayed(()->pollBrowserRedirect(a,id,stillActive,restored,callback),75);return;
++        }
++        a.browserReturn.cancel(id);callback.accept(true);
++    }
++    private static void awaitBrowserReturn(AutoPlaceService a,int generation,String browser,int window,long deadline,
++            java.util.function.BooleanSupplier stillActive,Runnable restored,java.util.function.Consumer<Boolean> callback){
++        if(active!=a||generation!=a.generation||!stillActive.getAsBoolean()){
++            DiagnosticReport.adResult("Browser redirect return",false);
++            if(stillActive.getAsBoolean())callback.accept(false);return;
++        }
++        String pkg;int currentWindow;
++        try{
++            AccessibilityNodeInfo root=a.getRootInActiveWindow();
++            try{a.trackAdForeground(root);pkg=packageOf(root);currentWindow=root==null?-1:root.getWindowId();}
++            finally{if(root!=null)root.recycle();}
++        }catch(RuntimeException ex){
++            DiagnosticReport.adResult("Browser redirect return",false);callback.accept(true);return;
++        }
++        if(StoreExitRules.GAME.equals(pkg)&&currentWindow>=0){
++            DiagnosticReport.event("Browser return verified: Meowdoku foreground; requiring fresh game frame");
++            DiagnosticReport.adResult("Browser redirect return",true);
++            restored.run();callback.accept(true);return;
++        }
++        if(now()>=deadline||(!pkg.isEmpty()&&(!browser.equals(pkg)||window!=currentWindow))){
++            DiagnosticReport.event("Browser return not verified; no further launch or browser action");
++            DiagnosticReport.adResult("Browser redirect return",false);callback.accept(true);return;
++        }
++        a.browserHandler.postDelayed(()->awaitBrowserReturn(a,generation,browser,window,deadline,stillActive,restored,callback),150);
++    }
+     private static boolean tapOnce(float x,float y,java.util.function.Consumer<Boolean> callback,int mode) {
+         boolean storeSkip=mode!=0;
+         AutoPlaceService a=active;
+diff --git a/app/src/main/java/com/meowdoku/helper/BrowserReturnRules.java b/app/src/main/java/com/meowdoku/helper/BrowserReturnRules.java
+new file mode 100644
+index 0000000..0870c89
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/BrowserReturnRules.java
+@@ -0,0 +1,58 @@
++package com.meowdoku.helper;
++
++/** A short, one-use lease from a fresh, confirmed ad exit. It cannot authorize
++ * clicks or content reads in a browser: only requesting the game's existing
++ * task after the exact direct foreground transition. */
++final class BrowserReturnRules {
++    static final long ARRIVAL_MS=900, CLAIM_AFTER_ARRIVAL_MS=300;
++    static boolean browser(String pkg){
++        if(pkg==null)return false;
++        return pkg.equals("com.android.chrome")||pkg.equals("com.sec.android.app.sbrowser")||
++            pkg.equals("org.mozilla.firefox")||pkg.equals("org.mozilla.firefox_beta")||
++            pkg.equals("org.mozilla.fenix")||pkg.equals("com.microsoft.emmx")||
++            pkg.equals("com.brave.browser")||pkg.equals("com.opera.browser")||
++            pkg.equals("com.opera.browser.beta")||pkg.equals("com.duckduckgo.mobile.android")||
++            pkg.equals("com.android.browser");
++    }
++    static boolean eligible(AdExitRules.Target t){
++        // Verified, non-reveal skips only. No gameplay, checkout, install,
++        // playable reveal, or ordinary unscoped tap may open this lease.
++        return t!=null && (VideoPillRules.target(t)||SkipNextRules.NEXT.equals(t.label)||
++            (ExploreNextRules.NEXT.equals(t.label)&&t.identity!=null));
++    }
++    static final class Gate {
++        private long serial,armedAt=-1,arrivedAt=-1;
++        private int origin=-1,browserWindow=-1;
++        private String browserPkg="";
++        private boolean used;
++        synchronized long arm(int gameWindow,long now,boolean confirmed,boolean persistent){
++            cancel();
++            if(used||!confirmed||!persistent||gameWindow<0||now<0)return -1;
++            origin=gameWindow;armedAt=now;return ++serial;
++        }
++        synchronized void changed(String oldPkg,int oldWindow,String newPkg,int newWindow,long now){
++            if(armedAt<0)return;
++            if(arrivedAt>=0){
++                if(!browserPkg.equals(newPkg)||browserWindow!=newWindow)cancel();
++                return;
++            }
++            if(StoreExitRules.GAME.equals(oldPkg)&&oldWindow==origin&&browser(newPkg)&&newWindow>=0&&
++                now>=armedAt&&now-armedAt<=ARRIVAL_MS){
++                browserPkg=newPkg;browserWindow=newWindow;arrivedAt=now;
++            }else cancel(); // any intervening launcher, store, app or changed game window
++        }
++        synchronized boolean pending(long id,long now){
++            if(id!=serial||armedAt<0||now<armedAt||used)return false;
++            if(arrivedAt<0)return now-armedAt<=ARRIVAL_MS;
++            return now>=arrivedAt&&now-arrivedAt<=CLAIM_AFTER_ARRIVAL_MS;
++        }
++        synchronized boolean claim(long id,String pkg,int window,long now,boolean gestureCompleted){
++            if(!pending(id,now)||!gestureCompleted||arrivedAt<0||!browserPkg.equals(pkg)||browserWindow!=window)return false;
++            used=true;cancel();return true;
++        }
++        synchronized void interaction(){if(arrivedAt>=0)cancel();}
++        synchronized void cancel(long id){if(id==serial)cancel();}
++        synchronized void cancel(){armedAt=arrivedAt=-1;origin=browserWindow=-1;browserPkg="";}
++        synchronized void verifiedPuzzle(){cancel();used=false;}
++    }
++}
+diff --git a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+index 8f25b44..8cb0b88 100644
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -593,12 +593,14 @@ public class CatOverlayService extends Service {
+     private int adProbeCount;
+     private boolean tastyPlayable;
+     private final AdFocusRecovery focusRecovery=new AdFocusRecovery();
++    private AdExitRules.Target browserRedirectedTarget;
++    private boolean redirectRepeatLogged;
+ 
+     private void resetAdState() {
+         adGate.reset(); homeGate.reset();
+         AutoPlaceService.cancelStoreRecovery();
+         adBack.reset(); stalledReveal.reset(); playoutGate.reset(); playoutWindow=-1; adProbeCount=0; tastyPlayable=false;
+-        adWaitStarted=0;focusRecovery.reset();
++        adWaitStarted=0;focusRecovery.reset();browserRedirectedTarget=null;redirectRepeatLogged=false;
+     }
+     private volatile boolean singleAdRecovery;
+     private int singleAdToken;
+@@ -780,6 +782,15 @@ public class CatOverlayService extends Service {
+         }
+         if(detection.pillWaiting && ScreenCaptureService.freshAdEvidence()!=null)adGate.pillNotReady();
+         AdExitRules.Target ad=detection.target;
++        // A returned game may still contain the same deceptive skip. Do not
++        // immediately send it into the browser again. The already bounded
++        // focus refresh is the alternative if a new scoped ad frame agrees.
++        if(browserRedirectedTarget!=null&&browserRedirectedTarget.same(ad)){
++            adGate.forgetPending();
++            if(!redirectRepeatLogged){redirectRepeatLogged=true;DiagnosticReport.event("Same redirecting skip withheld after browser return");}
++            if(tryFocusRecovery(detection,true,active,recheck,stop))return;
++            scheduleAdProbe(active,recheck,stop,1500,true);return;
++        }
+         if(PlayoutRevealRules.next(ad)||PlayoutRevealRules.reveal(detection.stalledReveal)){
+             if(adGate.scopedPending())adGate.forgetPending();
+             handlePlayout(detection,active,recheck,stop,0);return;
+@@ -974,7 +985,13 @@ public class CatOverlayService extends Service {
+             DiagnosticReport.adResult(actionLabel,false);
+             scheduleAdProbe(active,recheck,stop,1500,true);return;
+         }
+-        boolean sent=home || reveal || WebsiteAdRules.target(ad) ? AutoPlaceService.tapOnce(ad.x,ad.y,afterTap):
++        boolean sent;
++        if(!home&&!reveal&&scoped&&continuousRunning&&persistentRunning&&BrowserReturnRules.eligible(ad)){
++            final AdExitRules.Target redirectTarget=ad;
++            sent=AutoPlaceService.tapConfirmedAdExit(ad,()->active.getAsBoolean()&&continuousRunning&&persistentRunning&&!userPaused,
++                ()->{browserRedirectedTarget=redirectTarget;redirectRepeatLogged=false;
++                    AutoPlaceService.beginContinuousAdRecovery();forgetFrameEvidence();ScreenCaptureService.resetScreenRecognition();},afterTap);
++        }else sent=home || reveal || WebsiteAdRules.target(ad) ? AutoPlaceService.tapOnce(ad.x,ad.y,afterTap):
+             AutoPlaceService.tapGenericAdSkip(ad.x,ad.y,afterTap);
+         if(!sent) {if(!home)DiagnosticReport.adResult(actionLabel,false);scheduleAdProbe(active,recheck,stop,1500,true);}
+     }
+diff --git a/app/src/main/java/com/meowdoku/helper/MainActivity.java b/app/src/main/java/com/meowdoku/helper/MainActivity.java
+index 6f9f75e..28c108d 100644
+--- a/app/src/main/java/com/meowdoku/helper/MainActivity.java
++++ b/app/src/main/java/com/meowdoku/helper/MainActivity.java
+@@ -213,7 +213,7 @@ public class MainActivity extends Activity {
+                 layout.setPadding(safe.left+dp(16),safe.top+dp(16),safe.right+dp(16),safe.bottom+dp(16));return i;
+             });
+         }
+-        TextView title=new TextView(this);title.setTextSize(22);title.setTextColor(PALE);title.setText("Meowdoku Helper v0.97 — recovery controls");
++        TextView title=new TextView(this);title.setTextSize(22);title.setTextColor(PALE);title.setText("Meowdoku Helper v0.98 — recovery controls");
+         layout.addView(title,new LinearLayout.LayoutParams(-1,0,1.2f));
+         TextView status=new TextView(this);status.setTextColor(GOLD);
+         try{status.setText("Record: "+StreakStatistics.get(this).bestCount()+" puzzles • Dashboard recovery mode");}
+@@ -239,7 +239,7 @@ public class MainActivity extends Activity {
+     private void shareStartupDiagnostics(){
+         Intent send=new Intent(Intent.ACTION_SEND);send.setType("text/plain");
+         send.putExtra(Intent.EXTRA_SUBJECT,"Meowdoku Helper startup diagnostics");
+-        send.putExtra(Intent.EXTRA_TEXT,"Meowdoku Helper v0.97\nAndroid API "+android.os.Build.VERSION.SDK_INT+"\n"+StartupRecovery.detail());
++        send.putExtra(Intent.EXTRA_TEXT,"Meowdoku Helper v0.98\nAndroid API "+android.os.Build.VERSION.SDK_INT+"\n"+StartupRecovery.detail());
+         startActivity(Intent.createChooser(send,"Share startup diagnostics"));
+     }
+     private final class DashboardRoot extends FrameLayout {
+diff --git a/app/src/main/res/xml/auto_place.xml b/app/src/main/res/xml/auto_place.xml
+index a146af7..b37a8bf 100644
+--- a/app/src/main/res/xml/auto_place.xml
++++ b/app/src/main/res/xml/auto_place.xml
+@@ -1 +1 @@
+-<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android" android:accessibilityEventTypes="typeWindowStateChanged" android:accessibilityFeedbackType="feedbackGeneric" android:canPerformGestures="true" android:canRetrieveWindowContent="true" android:accessibilityFlags="flagRetrieveInteractiveWindows" android:notificationTimeout="0"/>
+\ No newline at end of file
++<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android" android:accessibilityEventTypes="typeWindowStateChanged|typeTouchInteractionStart|typeViewClicked|typeViewScrolled" android:accessibilityFeedbackType="feedbackGeneric" android:canPerformGestures="true" android:canRetrieveWindowContent="true" android:accessibilityFlags="flagRetrieveInteractiveWindows" android:notificationTimeout="0"/>
+\ No newline at end of file
+diff --git a/tests/BrowserReturn98Test.java b/tests/BrowserReturn98Test.java
+new file mode 100644
+index 0000000..e10e711
+--- /dev/null
++++ b/tests/BrowserReturn98Test.java
+@@ -0,0 +1,50 @@
++package com.meowdoku.helper;
++public final class BrowserReturn98Test {
++    static void check(boolean result,String reason){if(!result)throw new AssertionError(reason);}
++    static final String GAME=StoreExitRules.GAME, BROWSER="com.sec.android.app.sbrowser";
++    static final int GAME_WINDOW=19841,BROWSER_WINDOW=19789;
++    static final long TAP=536519030,ARRIVAL=TAP+387;
++    static BrowserReturnRules.Gate gate(){return new BrowserReturnRules.Gate();}
++    static void redirect(BrowserReturnRules.Gate g,long arrival){g.changed(GAME,GAME_WINDOW,BROWSER,BROWSER_WINDOW,arrival);}
++    public static void main(String[] args){
++        var target=new AdExitRules.Target(VideoPillRules.LABEL,1261.5f,235.5f,1440,3120,35);
++        check(BrowserReturnRules.eligible(target),"Reported verified video pill is eligible");
++        check(!BrowserReturnRules.eligible(new AdExitRules.Target("reveal",200,500,1440,3120,1)),"Reveal never arms");
++        check(!BrowserReturnRules.eligible(new AdExitRules.Target("x",200,100,1440,3120,1)),"Unscoped visual close never arms");
++        var g=gate();
++        check(g.arm(GAME_WINDOW,TAP,false,true)<0,"Unverified skip");
++        check(g.arm(GAME_WINDOW,TAP,true,false)<0,"Not persistent automation");
++        check(g.arm(-1,TAP,true,true)<0,"No source window");
++        long id=g.arm(GAME_WINDOW,TAP,true,true);
++        check(id>0&&g.pending(id,TAP+100),"Await exact foreground change");
++        check(!g.claim(id,BROWSER,BROWSER_WINDOW,TAP+100,true),"No direct transition, no launch");
++        redirect(g,ARRIVAL);
++        check(!g.claim(id,BROWSER,BROWSER_WINDOW,ARRIVAL+30,false),"Cancelled/uncompleted gesture");
++        check(!g.claim(id,BROWSER,BROWSER_WINDOW+1,ARRIVAL+30,true),"Exact browser window required");
++        check(g.claim(id,BROWSER,BROWSER_WINDOW,ARRIVAL+40,true),"Replay Temu direct 387ms redirect");
++        check(!g.claim(id,BROWSER,BROWSER_WINDOW,ARRIVAL+50,true),"One launch");
++        check(g.arm(GAME_WINDOW,ARRIVAL+500,true,true)<0,"Same puzzle cannot renew budget");
++        g.verifiedPuzzle();check(g.arm(GAME_WINDOW,ARRIVAL+500,true,true)>0,"Verified board renews budget");
++        g=gate();id=g.arm(GAME_WINDOW,TAP,true,true);redirect(g,TAP+901);
++        check(!g.claim(id,BROWSER,BROWSER_WINDOW,TAP+910,true),"Late user browser never authorized");
++        g=gate();id=g.arm(GAME_WINDOW,TAP,true,true);redirect(g,ARRIVAL);
++        check(!g.claim(id,BROWSER,BROWSER_WINDOW,ARRIVAL+301,true),"Expired landing window");
++        g=gate();id=g.arm(GAME_WINDOW,TAP,true,true);redirect(g,ARRIVAL);g.interaction();
++        check(!g.claim(id,BROWSER,BROWSER_WINDOW,ARRIVAL+50,true),"Browser interaction cancels");
++        g=gate();id=g.arm(GAME_WINDOW,TAP,true,true);g.changed(GAME,GAME_WINDOW,"launcher",22,TAP+100);
++        g.changed("launcher",22,BROWSER,BROWSER_WINDOW,ARRIVAL);
++        check(!g.claim(id,BROWSER,BROWSER_WINDOW,ARRIVAL+10,true),"User launcher then browser");
++        g=gate();id=g.arm(GAME_WINDOW,TAP,true,true);g.changed(GAME,GAME_WINDOW,StoreExitRules.STORE,15,TAP+100);
++        g.changed(StoreExitRules.STORE,15,BROWSER,BROWSER_WINDOW,ARRIVAL);
++        check(!g.claim(id,BROWSER,BROWSER_WINDOW,ARRIVAL+10,true),"Store-mediated browser excluded");
++        g=gate();id=g.arm(GAME_WINDOW,TAP,true,true);redirect(g,ARRIVAL);
++        g.changed(BROWSER,BROWSER_WINDOW,BROWSER,BROWSER_WINDOW+1,ARRIVAL+20);
++        check(!g.claim(id,BROWSER,BROWSER_WINDOW+1,ARRIVAL+40,true),"Different browser window cancels");
++        g=gate();id=g.arm(GAME_WINDOW,TAP,true,true);redirect(g,ARRIVAL);g.cancel();
++        check(!g.claim(id,BROWSER,BROWSER_WINDOW,ARRIVAL+40,true),"Pause or stop cancels");
++        g=gate();id=g.arm(GAME_WINDOW,TAP,true,true);g.changed(GAME,GAME_WINDOW+1,BROWSER,BROWSER_WINDOW,ARRIVAL);
++        check(!g.claim(id,BROWSER,BROWSER_WINDOW,ARRIVAL+40,true),"Wrong origin");
++        g=gate();id=g.arm(GAME_WINDOW,TAP,true,true);check(!g.pending(id,TAP+901),"No redirect expires");
++        System.out.println("BrowserReturn98Test passed: Temu 387ms replay, one-use, gesture, timing, manual interaction, scope and intervening-window guards");
++    }
++}
