@@ -1,0 +1,1003 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 6321959..3dacb42 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,9 @@ android {
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 98
+-        versionName '0.98'
++        versionCode 99
++        versionName '0.99'
++        testInstrumentationRunner 'com.meowdoku.helper.RecordingSmoke'
+     }
+ }
+ 
+diff --git a/app/src/androidTest/java/com/meowdoku/helper/RecordingSmoke.java b/app/src/androidTest/java/com/meowdoku/helper/RecordingSmoke.java
+new file mode 100644
+index 0000000..c70d51c
+--- /dev/null
++++ b/app/src/androidTest/java/com/meowdoku/helper/RecordingSmoke.java
+@@ -0,0 +1,63 @@
++package com.meowdoku.helper;
++
++import android.app.Activity;
++import android.app.Instrumentation;
++import android.graphics.Bitmap;
++import android.media.MediaMetadataRetriever;
++import android.os.Bundle;
++import android.os.SystemClock;
++import java.io.File;
++
++/** Real MediaCodec/Muxer smoke test, synthetic frames only: no user capture. */
++public final class RecordingSmoke extends Instrumentation {
++    @Override public void onCreate(Bundle args){super.onCreate(args);start();}
++    @Override public void onStart(){
++        Bundle result=new Bundle();
++        GameplayRecorder recorder=null;File created=null;
++        try{
++            android.content.Context ctx=getTargetContext();
++            File[] prior=GameplayRecorder.recordings(ctx);
++            recorder=new GameplayRecorder(ctx,1440,3120);
++            long deadline=SystemClock.elapsedRealtime()+6000;
++            while(!recorder.wantsFrame()&&recorder.active()&&SystemClock.elapsedRealtime()<deadline)SystemClock.sleep(50);
++            if(!recorder.wantsFrame())throw new AssertionError("AVC encoder did not initialize");
++            int offered=0;
++            for(int i=0;i<22;i++){
++                long until=SystemClock.elapsedRealtime()+500;
++                while(!recorder.wantsFrame()&&recorder.active()&&SystemClock.elapsedRealtime()<until)SystemClock.sleep(20);
++                if(recorder.wantsFrame()){
++                    Bitmap b=Bitmap.createBitmap(recorder.width(),recorder.height(),Bitmap.Config.ARGB_8888);
++                    b.eraseColor(0xff000000|((i*10)<<16)|(90<<8)|120);
++                    recorder.offer(b,SystemClock.elapsedRealtime());offered++;
++                }
++                SystemClock.sleep(70);
++            }
++            if(offered<4)throw new AssertionError("Not enough frames offered: "+offered);
++            recorder.stop("Instrumentation test");
++            deadline=SystemClock.elapsedRealtime()+9000;
++            while(!recorder.done()&&SystemClock.elapsedRealtime()<deadline)SystemClock.sleep(100);
++            for(File f:GameplayRecorder.recordings(ctx)){
++                boolean old=false;for(File p:prior)if(p.equals(f))old=true;
++                if(!old){created=f;break;}
++            }
++            if(created==null||created.length()<1024)throw new AssertionError("No completed MP4");
++            try(MediaMetadataRetriever m=new MediaMetadataRetriever()){
++                m.setDataSource(created.getAbsolutePath());
++                int w=Integer.parseInt(m.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH));
++                int h=Integer.parseInt(m.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT));
++                long duration=Long.parseLong(m.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION));
++                if(w!=recorder.width()||h!=recorder.height()||duration<300)throw new AssertionError("Unexpected MP4 metadata: "+w+"x"+h+" "+duration);
++                Bitmap frame=m.getFrameAtTime(0);
++                if(frame==null)throw new AssertionError("Video cannot be decoded");
++                frame.recycle();
++                result.putString("stream","\nRecording smoke passed: "+w+"x"+h+", "+duration+" ms, "+created.length()+" bytes, decoded frame.\n");
++            }
++            finish(Activity.RESULT_OK,result);
++        }catch(Throwable error){
++            result.putString("stream","\nRECORDING_SMOKE_FAILED: "+error+"\n");finish(Activity.RESULT_CANCELED,result);
++        }finally{
++            if(recorder!=null&&recorder.active())recorder.stop("Test aborted");
++            if(created!=null)created.delete();
++        }
++    }
++}
+diff --git a/app/src/main/java/com/meowdoku/helper/AdExitRules.java b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+index 43906bc..8b68f4a 100644
+--- a/app/src/main/java/com/meowdoku/helper/AdExitRules.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+@@ -371,7 +371,7 @@ final class AdExitRules {
+     }
+ 
+     static boolean scopedExit(Target t) {
+-        return t!=null && (SkipNextRules.NEXT.equals(t.label) || (ExploreNextRules.NEXT.equals(t.label) && t.identity!=null) || ShoppingCardRules.scoped(t) || VideoPillRules.target(t) || SponsoredCloseRules.target(t) || WebsiteAdRules.target(t) || RetailCarouselRules.target(t));
++        return t!=null && (BrowserReturnRules.cornerSkip(t)||SkipNextRules.NEXT.equals(t.label) || (ExploreNextRules.NEXT.equals(t.label) && t.identity!=null) || ShoppingCardRules.scoped(t) || VideoPillRules.target(t) || SponsoredCloseRules.target(t) || WebsiteAdRules.target(t) || RetailCarouselRules.target(t));
+     }
+ 
+     /** Two independent captures of the same label/location before each tap.
+diff --git a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+index 01a2d47..3007ba2 100644
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -139,7 +139,7 @@ public class AutoPlaceService extends AccessibilityService {
+                 type==AccessibilityEvent.TYPE_VIEW_CLICKED||type==AccessibilityEvent.TYPE_VIEW_SCROLLED){
+             CharSequence pkg=e.getPackageName();
+             if(type==AccessibilityEvent.TYPE_TOUCH_INTERACTION_START||
+-                (pkg!=null&&BrowserReturnRules.browser(pkg.toString())))browserReturn.interaction();
++                (pkg!=null&&BrowserReturnRules.external(pkg.toString())))browserReturn.interaction();
+             return;
+         }
+         // Reject an intervening app-window event even if Android has not
+@@ -148,7 +148,7 @@ public class AutoPlaceService extends AccessibilityService {
+         CharSequence changedPackage=e.getPackageName();
+         if(changedPackage!=null&&changedPackage.length()>0){
+             String pkg=changedPackage.toString();
+-            if(!StoreExitRules.GAME.equals(pkg)&&!BrowserReturnRules.browser(pkg)&&!getPackageName().equals(pkg))
++            if(!StoreExitRules.GAME.equals(pkg)&&!BrowserReturnRules.external(pkg)&&!getPackageName().equals(pkg))
+                 browserReturn.cancel();
+         }
+         // Track actual window changes independently of the Play recovery lease.
+@@ -335,6 +335,10 @@ public class AutoPlaceService extends AccessibilityService {
+             DiagnosticReport.event("Verified skip withheld: stale frame, changed window or inactive run");
+             return false;
+         }
++        // A generic upper-right "skip" only arms recovery if the live,
++        // exact game accessibility node independently confirms it.
++        if(BrowserReturnRules.cornerSkip(target)&&!a.liveCornerSkip(target,window))
++            return tapGenericAdSkip(target.x,target.y,callback);
+         long id=a.browserReturn.arm(window,t,true,true);
+         // Once per verified puzzle; if the allowance has been spent, retain
+         // ordinary skip behavior without granting another browser return.
+@@ -346,6 +350,28 @@ public class AutoPlaceService extends AccessibilityService {
+         if(!sent)a.browserReturn.cancel(id);
+         return sent;
+     }
++    private boolean liveCornerSkip(AdExitRules.Target target,int window){
++        AccessibilityNodeInfo root=getRootInActiveWindow();
++        if(root==null)return false;
++        try{return StoreExitRules.GAME.equals(packageOf(root))&&root.getWindowId()==window&&
++            findCornerSkip(root,target,window,new int[]{0});}
++        finally{root.recycle();}
++    }
++    private boolean findCornerSkip(AccessibilityNodeInfo node,AdExitRules.Target target,int window,int[] count){
++        if(++count[0]>350)return false;
++        if(node.getWindowId()==window&&node.isVisibleToUser()&&node.isEnabled()&&node.isClickable()){
++            String text=AdExitRules.normalize(node.getText()==null?"":node.getText().toString());
++            String desc=AdExitRules.normalize(node.getContentDescription()==null?"":node.getContentDescription().toString());
++            android.graphics.Rect b=new android.graphics.Rect();node.getBoundsInScreen(b);
++            if(("skip".equals(text)||"skip".equals(desc))&&b.contains((int)target.x,(int)target.y)&&
++                b.width()<=target.width*.17f&&b.height()<=target.height*.12f)return true;
++        }
++        for(int i=0;i<node.getChildCount()&&count[0]<350;i++){
++            AccessibilityNodeInfo child=node.getChild(i);if(child==null)continue;
++            try{if(findCornerSkip(child,target,window,count))return true;}finally{child.recycle();}
++        }
++        return false;
++    }
+     private static void pollBrowserRedirect(AutoPlaceService a,long id,java.util.function.BooleanSupplier stillActive,
+             Runnable restored,java.util.function.Consumer<Boolean> callback){
+         if(!stillActive.getAsBoolean()){a.browserReturn.cancel(id);return;}
+@@ -369,8 +395,8 @@ public class AutoPlaceService extends AccessibilityService {
+             }catch(RuntimeException ex){same=false;}
+             if(!same||!stillActive.getAsBoolean()){callback.accept(true);return;}
+             a.storeSession.cancel();
+-            DiagnosticReport.event("Immediate browser redirect after verified ad exit; one guarded game return");
+-            DiagnosticReport.adAttempt("Browser redirect return");
++            DiagnosticReport.event("Immediate "+foregroundKindForReturn(pkg)+" redirect after verified ad exit; one guarded game return");
++            DiagnosticReport.adAttempt("Ad redirect return");
+             final int generation=a.generation;
+             try{
+                 android.content.Intent launch=a.getPackageManager().getLaunchIntentForPackage(StoreExitRules.GAME);
+@@ -378,8 +404,8 @@ public class AutoPlaceService extends AccessibilityService {
+                 launch.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK|android.content.Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+                 a.startActivity(launch);
+             }catch(RuntimeException e){
+-                DiagnosticReport.event("Browser return launch rejected: "+e.getClass().getSimpleName());
+-                DiagnosticReport.adResult("Browser redirect return",false);callback.accept(true);return;
++                DiagnosticReport.event("Ad redirect return launch rejected: "+e.getClass().getSimpleName());
++                DiagnosticReport.adResult("Ad redirect return",false);callback.accept(true);return;
+             }
+             a.browserHandler.postDelayed(()->awaitBrowserReturn(a,generation,pkg,window,now()+2200,stillActive,restored,callback),180);
+             return;
+@@ -389,10 +415,11 @@ public class AutoPlaceService extends AccessibilityService {
+         }
+         a.browserReturn.cancel(id);callback.accept(true);
+     }
++    private static String foregroundKindForReturn(String pkg){return StoreExitRules.STORE.equals(pkg)?"Google Play":"browser";}
+     private static void awaitBrowserReturn(AutoPlaceService a,int generation,String browser,int window,long deadline,
+             java.util.function.BooleanSupplier stillActive,Runnable restored,java.util.function.Consumer<Boolean> callback){
+         if(active!=a||generation!=a.generation||!stillActive.getAsBoolean()){
+-            DiagnosticReport.adResult("Browser redirect return",false);
++            DiagnosticReport.adResult("Ad redirect return",false);
+             if(stillActive.getAsBoolean())callback.accept(false);return;
+         }
+         String pkg;int currentWindow;
+@@ -401,16 +428,16 @@ public class AutoPlaceService extends AccessibilityService {
+             try{a.trackAdForeground(root);pkg=packageOf(root);currentWindow=root==null?-1:root.getWindowId();}
+             finally{if(root!=null)root.recycle();}
+         }catch(RuntimeException ex){
+-            DiagnosticReport.adResult("Browser redirect return",false);callback.accept(true);return;
++            DiagnosticReport.adResult("Ad redirect return",false);callback.accept(true);return;
+         }
+         if(StoreExitRules.GAME.equals(pkg)&&currentWindow>=0){
+-            DiagnosticReport.event("Browser return verified: Meowdoku foreground; requiring fresh game frame");
+-            DiagnosticReport.adResult("Browser redirect return",true);
++            DiagnosticReport.event("Ad redirect return verified: Meowdoku foreground; requiring fresh game frame");
++            DiagnosticReport.adResult("Ad redirect return",true);
+             restored.run();callback.accept(true);return;
+         }
+-        if(now()>=deadline||(!pkg.isEmpty()&&(!browser.equals(pkg)||window!=currentWindow))){
+-            DiagnosticReport.event("Browser return not verified; no further launch or browser action");
+-            DiagnosticReport.adResult("Browser redirect return",false);callback.accept(true);return;
++        if(now()>=deadline||(!pkg.isEmpty()&&(!browser.equals(pkg)||(!StoreExitRules.STORE.equals(browser)&&window!=currentWindow)))){
++            DiagnosticReport.event("Ad redirect return not verified; no further launch or external action");
++            DiagnosticReport.adResult("Ad redirect return",false);callback.accept(true);return;
+         }
+         a.browserHandler.postDelayed(()->awaitBrowserReturn(a,generation,browser,window,deadline,stillActive,restored,callback),150);
+     }
+diff --git a/app/src/main/java/com/meowdoku/helper/BrowserReturnRules.java b/app/src/main/java/com/meowdoku/helper/BrowserReturnRules.java
+index 0870c89..26fa28b 100644
+--- a/app/src/main/java/com/meowdoku/helper/BrowserReturnRules.java
++++ b/app/src/main/java/com/meowdoku/helper/BrowserReturnRules.java
+@@ -14,10 +14,15 @@ final class BrowserReturnRules {
+             pkg.equals("com.opera.browser.beta")||pkg.equals("com.duckduckgo.mobile.android")||
+             pkg.equals("com.android.browser");
+     }
++    static boolean external(String pkg){return browser(pkg)||StoreExitRules.STORE.equals(pkg);}
++    static boolean cornerSkip(AdExitRules.Target t){
++        return t!=null&&"skip".equals(t.label)&&t.identity==null&&t.width>0&&t.height>0&&
++            t.x>=t.width*.88f&&t.x<t.width&&t.y>=t.height*.02f&&t.y<=t.height*.12f;
++    }
+     static boolean eligible(AdExitRules.Target t){
+         // Verified, non-reveal skips only. No gameplay, checkout, install,
+         // playable reveal, or ordinary unscoped tap may open this lease.
+-        return t!=null && (VideoPillRules.target(t)||SkipNextRules.NEXT.equals(t.label)||
++        return t!=null && (cornerSkip(t)||VideoPillRules.target(t)||SkipNextRules.NEXT.equals(t.label)||
+             (ExploreNextRules.NEXT.equals(t.label)&&t.identity!=null));
+     }
+     static final class Gate {
+@@ -33,10 +38,15 @@ final class BrowserReturnRules {
+         synchronized void changed(String oldPkg,int oldWindow,String newPkg,int newWindow,long now){
+             if(armedAt<0)return;
+             if(arrivedAt>=0){
+-                if(!browserPkg.equals(newPkg)||browserWindow!=newWindow)cancel();
++                if(!browserPkg.equals(newPkg))cancel();
++                else if(browserWindow!=newWindow){
++                    if(StoreExitRules.STORE.equals(newPkg)&&newWindow>=0&&now>=arrivedAt&&now-arrivedAt<=CLAIM_AFTER_ARRIVAL_MS)
++                        browserWindow=newWindow; // same Play package, modal -> listing, no extension
++                    else cancel();
++                }
+                 return;
+             }
+-            if(StoreExitRules.GAME.equals(oldPkg)&&oldWindow==origin&&browser(newPkg)&&newWindow>=0&&
++            if(StoreExitRules.GAME.equals(oldPkg)&&oldWindow==origin&&external(newPkg)&&newWindow>=0&&
+                 now>=armedAt&&now-armedAt<=ARRIVAL_MS){
+                 browserPkg=newPkg;browserWindow=newWindow;arrivedAt=now;
+             }else cancel(); // any intervening launcher, store, app or changed game window
+diff --git a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+index 8cb0b88..e797acc 100644
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -53,7 +53,7 @@ public class CatOverlayService extends Service {
+ 
+     private volatile boolean userPaused;
+     private boolean pausedContinuous,pausedPersistent;
+-    private boolean menuHeldRun,recordCelebratedThisRun;
++    private boolean menuHeldRun,recordCelebratedThisRun,pausingRun,lastRecordingIndicator;
+     static boolean runActive(){CatOverlayService c=current;return c!=null&&(c.watchdogActive()||c.helpWaiting||c.userPaused);}
+     static void manualReport(Context context){
+         CatOverlayService c=current;
+@@ -94,6 +94,8 @@ public class CatOverlayService extends Service {
+     private final Runnable stallCheck=new Runnable() {
+         @Override public void run() {
+             if(destroyed)return;
++            boolean rec=ScreenCaptureService.recording();
++            if(rec!=lastRecordingIndicator){lastRecordingIndicator=rec;if(cat!=null)cat.invalidate();}
+             if(cat!=null)cat.setCountdown(watchdogActive()?stallWatchdog.countdownSeconds(android.os.SystemClock.elapsedRealtime()):-1,
+                 DiagnosticReport.pendingNotices()>0);
+             refreshReportNotice();
+@@ -377,7 +379,7 @@ public class CatOverlayService extends Service {
+                         float dy = Math.abs(event.getRawY() - touchY);
+ 
+                         if (dx < 25 && dy < 25) {
+-                            showControlMenu();
++                            if(watchdogActive())pauseRun();else startFromControl();
+                         }
+                         return true;
+                 }
+@@ -453,13 +455,15 @@ public class CatOverlayService extends Service {
+         autoArmed=false;scanInProgress=false;
+         continuousRunning=false;singleAdRecovery=false;continuousToken++;singleAdToken++;
+         resetAdState();AutoPlaceService.cancel();
+-        hideSolution();DiagnosticReport.monitor(false);DiagnosticReport.streakEnd();
++        hideSolution();DiagnosticReport.monitor(false);if(!pausingRun)DiagnosticReport.streakEnd();
+         setCatState(R.drawable.cat_ready);showBubble(reason);
+     }
+     private void pauseRun(){
+         pausedContinuous=continuousRunning || (helpWaiting&&helpContinuous);
+         pausedPersistent=persistentRunning;
+-        userPaused=true;haltUserRun("Paused — open controls to resume");
++        userPaused=true;pausingRun=true;
++        DiagnosticReport.streakPause();
++        try{haltUserRun("Paused — tap cat to resume");}finally{pausingRun=false;}
+         DiagnosticReport.event("User paused automation; fresh verification required to resume");
+     }
+     private void resumePaused(){
+@@ -484,7 +488,7 @@ public class CatOverlayService extends Service {
+         stallWatchdog.restart(levelsCompleted,android.os.SystemClock.elapsedRealtime());
+         DiagnosticReport.monitor(true);setCatState(R.drawable.cat_scanning);
+         boolean ok=continuousRunning?ScreenCaptureService.requestNextBoard():ScreenCaptureService.requestScan(autoArmed);
+-        if(!ok){userPaused=true;haltUserRun("Capture busy — try Resume again");}
++        if(!ok){pauseRun();showBubble("Capture busy — tap to resume");}
+         else showBubble("Resuming from a fresh game frame");
+     }
+ 
+@@ -507,9 +511,22 @@ public class CatOverlayService extends Service {
+         panel.addView(row1);panel.addView(row2);panel.addView(row3);
+         addControl(row1,"Settings",0,0xfff3d298,()->{menuHeldRun=false;exitMenu.dismiss();showSettingsMenu();});
+         addControl(row1,running?"Pause":userPaused?"Resume":"Start",running?1:4,0xfff0cb85,()->{
+-            menuHeldRun=false;exitMenu.dismiss();if(running){showBubble("Paused — open controls to resume");}else startFromControl();
++            menuHeldRun=false;exitMenu.dismiss();if(running){showBubble("Paused — tap cat to resume");}else startFromControl();
++        });
++        boolean recording=ScreenCaptureService.recording();
++        addControl(row2,recording?"Stop REC":"Record",recording?2:8,0xffff8b83,()->{
++            // Dismissing the menu restores the run automatically. Recording
++            // is independent of solving and never requests a second projection.
++            exitMenu.dismiss();
++            if(recording){ScreenCaptureService.stopRecording("Recording stopped");showBubble("Saving video… See Reports > Recordings.");}
++            else handler.postDelayed(()->{
++                if(destroyed)return;
++                if(ScreenCaptureService.startRecording(this))showBubble("Recording game • long-press for Stop REC");
++                else showBubble("Recording unavailable. Enable screen reading and open Meowdoku first.");
++                if(cat!=null)cat.invalidate();
++            },400);
++            if(cat!=null)cat.invalidate();
+         });
+-        addControl(row2,"Stop",2,0xffffb6a4,()->{menuHeldRun=false;exitMenu.dismiss();userPaused=false;haltUserRun("Stopped");});
+         addControl(row2,"Exit",3,0xfff3d298,()->{menuHeldRun=false;exitMenu.dismiss();stopSelf();});
+         addControl(row3,"Main Menu",5,0xfff3d298,()->{
+             menuHeldRun=false;exitMenu.dismiss();
+@@ -576,6 +593,7 @@ public class CatOverlayService extends Service {
+             else if(icon==3){p.setStyle(Paint.Style.STROKE);canvas.drawArc(-16,-16,16,16,-50,280,false,p);canvas.drawLine(0,-21,0,-4,p);}
+             else if(icon==5){android.graphics.Path roof=new android.graphics.Path();roof.moveTo(-21,-2);roof.lineTo(0,-20);roof.lineTo(21,-2);roof.close();canvas.drawPath(roof,p);canvas.drawRoundRect(-15,-4,15,19,3,3,p);p.setColor(0xff44352a);canvas.drawRoundRect(-5,4,5,19,2,2,p);}
+             else if(icon==6){android.graphics.Path face=new android.graphics.Path();face.moveTo(-17,-3);face.lineTo(-17,-19);face.lineTo(-5,-10);face.quadTo(0,-12,5,-10);face.lineTo(17,-19);face.lineTo(17,-3);face.quadTo(22,7,14,15);face.quadTo(0,24,-14,15);face.quadTo(-22,7,-17,-3);face.close();canvas.drawPath(face,p);p.setColor(0xff44352a);canvas.drawOval(-10,0,-4,6,p);canvas.drawOval(4,0,10,6,p);canvas.drawCircle(0,10,2,p);}
++            else if(icon==8){canvas.drawCircle(0,0,16,p);}
+             else if(icon==7){p.setStyle(Paint.Style.STROKE);canvas.drawRoundRect(-15,-19,15,19,3,3,p);for(int y=-8;y<=9;y+=8)canvas.drawLine(-8,y,8,y,p);}
+             else {android.graphics.Path path=new android.graphics.Path();path.moveTo(-11,-17);path.lineTo(16,0);path.lineTo(-11,17);path.close();canvas.drawPath(path,p);}
+             canvas.restore();
+@@ -1732,7 +1750,7 @@ public class CatOverlayService extends Service {
+         if(!continuousRunning) return;
+         DiagnosticReport.screenState(ScreenStateTiming.State.IDLE);
+         DiagnosticReport.checkpoint(this,levelsCompleted,reason);
+-        DiagnosticReport.streakEnd();
++        if(!pausingRun)DiagnosticReport.streakEnd();
+         continuousRunning=false; continuousToken++;
+         invalidateVerification();
+         if(phase==0 && scanInProgress && !AutoPlaceService.busy()) discardScan=true;
+@@ -2026,7 +2044,7 @@ public class CatOverlayService extends Service {
+             if(count>0)desc+=": "+count+" new reports";
+             if(seconds>=0)desc+="; diagnostic in "+seconds+" seconds";
+             else if(saving)desc+="; saving diagnostic";
+-            setContentDescription(desc+". Tap for controls");
++            setContentDescription(desc+". Tap to start/pause; hold for controls");
+             invalidate();
+         }
+         void setCountdown(int value,boolean pending) {
+@@ -2049,6 +2067,11 @@ public class CatOverlayService extends Service {
+         }
+         @Override protected void onDraw(Canvas canvas) {
+             super.onDraw(canvas);
++            if(ScreenCaptureService.recording()){
++                paint.setStyle(Paint.Style.FILL);paint.setColor(0xff991e24);
++                canvas.drawCircle(dp(10),dp(10),dp(8),paint);paint.setColor(0xffff625d);
++                canvas.drawCircle(dp(10),dp(10),dp(5),paint);
++            }
+             if(seconds>=0 || saving) {
+                 String label=seconds>=0?String.valueOf(seconds):"Saving";
+                 paint.setStyle(Paint.Style.FILL);paint.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+diff --git a/app/src/main/java/com/meowdoku/helper/DetectiveDetails.java b/app/src/main/java/com/meowdoku/helper/DetectiveDetails.java
+index fb706e1..e4aea56 100644
+--- a/app/src/main/java/com/meowdoku/helper/DetectiveDetails.java
++++ b/app/src/main/java/com/meowdoku/helper/DetectiveDetails.java
+@@ -84,6 +84,7 @@ final class DetectiveDetails {
+         File[] files=DiagnosticReport.reports(a);int unread=DiagnosticReport.unreadNotices();
+         page("Detective's Case Files",files.length+" saved • "+unread+" new","folder",this::close);scrolling();
+         append(body,action("folder","Saved Reports","Browse individual case files",GOLD,this::fileList));
++        append(body,action("file","Recordings",GameplayRecorder.recordings(a).length+" gameplay videos • share or delete",RED,this::recordingList));
+         append(body,action("share","Share All Reports","Export the diagnostic collection",GREEN,()->{
+             if(!DiagnosticReport.share(a))toast("No saved diagnostics yet.");
+         }));
+@@ -93,6 +94,24 @@ final class DetectiveDetails {
+         append(body,action("pulse","Startup Diagnostics","Share application launch diagnostics",PURPLE,startup));
+         append(body,action("trash","Manage & Delete","Review files or remove old reports",RED,this::fileList));
+     }
++    private void recordingList(){
++        File[] videos=GameplayRecorder.recordings(a);
++        page("Gameplay Recordings",videos.length+" saved videos","file",this::reportHome);scrolling();
++        hint("Silent MP4 clips sample only while Meowdoku is foreground. Choose Meowdoku only when granting screen capture; full-screen capture can include notifications. Long-press Kitty and tap Record to begin.");
++        if(videos.length==0){hint("No gameplay videos saved.");return;}
++        java.text.DateFormat df=java.text.DateFormat.getDateTimeInstance();
++        for(File f:videos){
++            String date=df.format(new java.util.Date(f.lastModified()));
++            String size=String.format(Locale.US,"%.1f MB",f.length()/1048576.0);
++            append(body,action("file",date,size+" • Tap to share or delete",GOLD,()->{
++                new AlertDialog.Builder(a).setTitle("Gameplay video").setMessage(date+" • "+size)
++                    .setNeutralButton("Cancel",null)
++                    .setNegativeButton("Delete",(d,w)->new AlertDialog.Builder(a).setTitle("Delete this recording?")
++                        .setNegativeButton("Cancel",null).setPositiveButton("Delete",(x,y)->{if(f.delete())toast("Video deleted");else toast("Unable to delete video");recordingList();}).show())
++                    .setPositiveButton("Share",(d,w)->{if(!GameplayRecorder.share(a,f))toast("Unable to share video");}).show();
++            }));
++        }
++    }
+     private void fileList(){
+         File[] files=DiagnosticReport.reports(a);page("Saved Reports",files.length+" case files","folder",this::reportHome);scrolling();
+         if(files.length==0){hint("No reports saved. Generate a report from the floating detective menu.");return;}
+diff --git a/app/src/main/java/com/meowdoku/helper/DiagnosticProvider.java b/app/src/main/java/com/meowdoku/helper/DiagnosticProvider.java
+index e56e5cd..fbc8b70 100644
+--- a/app/src/main/java/com/meowdoku/helper/DiagnosticProvider.java
++++ b/app/src/main/java/com/meowdoku/helper/DiagnosticProvider.java
+@@ -15,13 +15,13 @@ public final class DiagnosticProvider extends ContentProvider {
+     @Override public boolean onCreate(){return true;}
+     private File file(Uri uri) throws FileNotFoundException {
+         if(uri==null || uri.getPathSegments().size()!=1 ||
+-            !(DiagnosticReport.validName(uri.getLastPathSegment()) || DiagnosticReport.validExportName(uri.getLastPathSegment())))throw new FileNotFoundException("Invalid report");
+-        File f=new File(DiagnosticReport.validExportName(uri.getLastPathSegment())?
++            !(DiagnosticReport.validName(uri.getLastPathSegment()) || DiagnosticReport.validExportName(uri.getLastPathSegment()) || GameplayRecorder.validName(uri.getLastPathSegment())))throw new FileNotFoundException("Invalid report");
++        File f=new File(GameplayRecorder.validName(uri.getLastPathSegment())?GameplayRecorder.directory(getContext()):DiagnosticReport.validExportName(uri.getLastPathSegment())?
+             DiagnosticReport.exportDirectory(getContext()):DiagnosticReport.directory(getContext()),uri.getLastPathSegment());
+         if(!f.isFile())throw new FileNotFoundException("Report is gone");
+         return f;
+     }
+-    @Override public String getType(Uri uri){return "application/zip";}
++    @Override public String getType(Uri uri){return uri!=null&&GameplayRecorder.validName(uri.getLastPathSegment())?"video/mp4":"application/zip";}
+     @Override public Cursor query(Uri uri,String[] projection,String selection,String[] args,String sort) {
+         String[] cols=projection==null?new String[]{OpenableColumns.DISPLAY_NAME,OpenableColumns.SIZE}:projection;
+         MatrixCursor c=new MatrixCursor(cols,1);
+diff --git a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+index a266020..ac9652a 100644
+--- a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
++++ b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+@@ -37,6 +37,7 @@ final class DiagnosticReport {
+     }
+     static synchronized void leaderboardTap(){if(sessionOpen&&monitoring)leaderboard.tap();}
+     static synchronized void streakStart(){if(sessionOpen&&streak!=null)streak.start(SystemClock.elapsedRealtime());}
++    static synchronized void streakPause(){if(streak!=null)streak.pause(SystemClock.elapsedRealtime());}
+     static synchronized void streakEnd(){if(streak!=null)streak.end(SystemClock.elapsedRealtime());}
+     static synchronized void streakHeartbeat(){if(streak!=null)streak.heartbeat(SystemClock.elapsedRealtime());}
+     static synchronized boolean streakComplete(){
+diff --git a/app/src/main/java/com/meowdoku/helper/GameplayRecorder.java b/app/src/main/java/com/meowdoku/helper/GameplayRecorder.java
+new file mode 100644
+index 0000000..abe94f8
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/GameplayRecorder.java
+@@ -0,0 +1,204 @@
++package com.meowdoku.helper;
++
++import android.content.Context;
++import android.content.Intent;
++import android.graphics.Bitmap;
++import android.media.MediaCodec;
++import android.media.MediaCodecInfo;
++import android.media.MediaCodecList;
++import android.media.MediaFormat;
++import android.media.MediaMuxer;
++import android.os.Handler;
++import android.os.HandlerThread;
++import android.os.Looper;
++import android.os.SystemClock;
++import android.widget.Toast;
++import java.io.File;
++import java.nio.ByteBuffer;
++import java.util.Arrays;
++import java.util.Comparator;
++import java.util.concurrent.atomic.AtomicBoolean;
++
++/** Opt-in, silent MP4 encoding from a single existing ImageReader. At most
++ * one downscaled frame is queued. Never block recognition on the codec. */
++final class GameplayRecorder {
++    static final String MIME="video/avc", PREFIX="meowdoku-gameplay-";
++    static final long MIN_FREE=160L*1024*1024;
++    private final Context app;
++    private final int width,height;
++    private final HandlerThread thread=new HandlerThread("MeowGameplayEncoder",android.os.Process.THREAD_PRIORITY_BACKGROUND);
++    private final Handler worker,main=new Handler(Looper.getMainLooper());
++    private final AtomicBoolean queued=new AtomicBoolean();
++    private final File partial,finalFile;
++    private final Runnable limit=()->stop("Ten-minute recording limit reached");
++    private volatile boolean accepting=true,ready,finished;
++    private volatile long accepted,dropped,encoded;
++    private MediaCodec encoder;
++    private MediaMuxer muxer;
++    private boolean muxerStarted,planar;
++    private int track=-1;
++    private long first=-1,lastPts=-1;
++    private int[] pixels;
++    private byte[] yuv;
++    GameplayRecorder(Context context,int sourceW,int sourceH){
++        app=context.getApplicationContext();
++        int[] dim=RecordingRules.dimensions(sourceW,sourceH);width=dim[0];height=dim[1];
++        File dir=directory(app);if(dir.getUsableSpace()<MIN_FREE)throw new IllegalStateException("Not enough storage");
++        finalFile=new File(dir,PREFIX+System.currentTimeMillis()+".mp4");
++        partial=new File(dir,finalFile.getName()+".partial");
++        thread.start();worker=new Handler(thread.getLooper());
++        worker.post(()->{
++            try{init();ready=true;}
++            catch(Exception|OutOfMemoryError ex){fail(ex);}
++        });
++        main.postDelayed(limit,RecordingRules.MAX_MS);
++    }
++    static File directory(Context c){
++        File d=new File(c.getFilesDir(),"gameplay-recordings");if(!d.isDirectory())d.mkdirs();return d;
++    }
++    static boolean validName(String s){return s!=null&&s.matches("meowdoku-gameplay-[0-9]{10,17}\\.mp4");}
++    static File[] recordings(Context c){
++        File[] files=directory(c).listFiles(f->f.isFile()&&validName(f.getName()));
++        if(files==null)return new File[0];Arrays.sort(files,Comparator.comparing(File::getName).reversed());return files;
++    }
++    static boolean share(Context c,File f){
++        if(f==null||!validName(f.getName())||!new File(directory(c),f.getName()).isFile())return false;
++        android.net.Uri uri=android.net.Uri.parse("content://com.meowdoku.helper.diagnostics/"+f.getName());
++        Intent i=new Intent(Intent.ACTION_SEND).setType("video/mp4").putExtra(Intent.EXTRA_STREAM,uri)
++            .setClipData(android.content.ClipData.newRawUri(f.getName(),uri)).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
++        try{c.startActivity(Intent.createChooser(i,"Share gameplay video").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));return true;}
++        catch(RuntimeException ex){return false;}
++    }
++    boolean active(){return accepting;}
++    boolean done(){return finished;}
++    boolean wantsFrame(){return accepting&&ready&&!queued.get();}
++    int width(){return width;} int height(){return height;}
++    // Caller supplies an owned, already downscaled bitmap only from an
++    // independently checked game frame. No capture is performed here.
++    void offer(Bitmap frame,long now){
++        if(frame==null)return;
++        if(!accepting||!ready||frame.getWidth()!=width||frame.getHeight()!=height||!queued.compareAndSet(false,true)){
++            dropped++;frame.recycle();return;
++        }
++        accepted++;
++        if(!worker.post(()->{
++            try{if(!finished)encode(frame,now);}
++            catch(Exception|OutOfMemoryError ex){fail(ex);}
++            finally{frame.recycle();queued.set(false);}
++        })){queued.set(false);frame.recycle();}
++    }
++    void stop(String reason){
++        if(!accepting)return;
++        accepting=false;main.removeCallbacks(limit);
++        worker.post(()->finish(reason));
++    }
++    private void init() throws Exception{
++        MediaFormat format=MediaFormat.createVideoFormat(MIME,width,height);
++        format.setInteger(MediaFormat.KEY_BIT_RATE,2_000_000);
++        format.setInteger(MediaFormat.KEY_FRAME_RATE,RecordingRules.FPS);
++        format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,1);
++        // Explicit byte-buffer planar or semiplanar format; do not assume
++        // that a flexible implementation has contiguous U/V planes.
++        Exception last=null;
++        for(MediaCodecInfo info:new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()){
++            if(!info.isEncoder())continue;
++            MediaCodecInfo.CodecCapabilities caps;
++            try{caps=info.getCapabilitiesForType(MIME);}catch(IllegalArgumentException e){continue;}
++            if(caps.getVideoCapabilities()!=null&&!caps.getVideoCapabilities().isSizeSupported(width,height))continue;
++            for(int color:new int[]{MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar,
++                    MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar}){
++                boolean supported=false;for(int v:caps.colorFormats)if(v==color)supported=true;
++                if(!supported)continue;
++                MediaCodec candidate=null;
++                try{
++                    format.setInteger(MediaFormat.KEY_COLOR_FORMAT,color);
++                    candidate=MediaCodec.createByCodecName(info.getName());
++                    candidate.configure(format,null,null,MediaCodec.CONFIGURE_FLAG_ENCODE);
++                    candidate.start();encoder=candidate;planar=color==MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar;break;
++                }catch(Exception e){last=e;if(candidate!=null)try{candidate.release();}catch(Exception ignored){}}
++            }
++            if(encoder!=null)break;
++        }
++        if(encoder==null)throw new IllegalStateException("No compatible AVC encoder",last);
++        muxer=new MediaMuxer(partial.getAbsolutePath(),MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
++        pixels=new int[width*height];yuv=new byte[width*height*3/2];
++        DiagnosticReport.event("Gameplay recording ready: "+width+"x"+height+" at up to "+RecordingRules.FPS+" fps");
++    }
++    private static byte clamp(int n){return (byte)Math.max(0,Math.min(255,n));}
++    private void convert(Bitmap bitmap){
++        bitmap.getPixels(pixels,0,width,0,0,width,height);
++        int area=width*height;
++        for(int row=0;row<height;row++)for(int col=0;col<width;col++){
++            int i=row*width+col,c=pixels[i],r=(c>>>16)&255,g=(c>>>8)&255,b=c&255;
++            yuv[i]=clamp(((66*r+129*g+25*b+128)>>8)+16);
++            if((row&1)==0&&(col&1)==0){
++                int j=row/2*(width/2)+col/2;
++                byte u=clamp(((-38*r-74*g+112*b+128)>>8)+128);
++                byte v=clamp(((112*r-94*g-18*b+128)>>8)+128);
++                if(planar){yuv[area+j]=u;yuv[area+area/4+j]=v;}
++                else{yuv[area+2*j]=u;yuv[area+2*j+1]=v;}
++            }
++        }
++    }
++    private void encode(Bitmap bitmap,long now) throws Exception{
++        drain(false);
++        int index=encoder.dequeueInputBuffer(0);
++        if(index<0){dropped++;return;}
++        convert(bitmap);
++        ByteBuffer buffer=encoder.getInputBuffer(index);
++        if(buffer==null||buffer.capacity()<yuv.length)throw new IllegalStateException("Encoder input too small");
++        buffer.clear();buffer.put(yuv);
++        if(first<0)first=now;
++        long pts=Math.max(lastPts+1,(now-first)*1000L);lastPts=pts;
++        encoder.queueInputBuffer(index,0,yuv.length,pts,0);encoded++;
++        drain(false);
++    }
++    private boolean drain(boolean wait) throws Exception{
++        MediaCodec.BufferInfo info=new MediaCodec.BufferInfo();
++        for(int i=0;i<100;i++){
++            int index=encoder.dequeueOutputBuffer(info,wait?10_000:0);
++            if(index==MediaCodec.INFO_TRY_AGAIN_LATER)return false;
++            if(index==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED){
++                if(muxerStarted)throw new IllegalStateException("Output format changed twice");
++                track=muxer.addTrack(encoder.getOutputFormat());muxer.start();muxerStarted=true;continue;
++            }
++            if(index<0)continue;
++            boolean end=(info.flags&MediaCodec.BUFFER_FLAG_END_OF_STREAM)!=0;
++            ByteBuffer data=encoder.getOutputBuffer(index);
++            if((info.flags&MediaCodec.BUFFER_FLAG_CODEC_CONFIG)==0&&info.size>0&&muxerStarted&&data!=null){
++                data.position(info.offset);data.limit(info.offset+info.size);muxer.writeSampleData(track,data,info);
++            }
++            encoder.releaseOutputBuffer(index,false);if(end)return true;
++        }
++        return false;
++    }
++    private void finish(String reason){
++        if(finished)return;
++        boolean saved=false;
++        try{
++            if(encoder!=null&&encoded>0){
++                long deadline=SystemClock.elapsedRealtime()+3500;
++                int index=-1;
++                while(index<0&&SystemClock.elapsedRealtime()<deadline){drain(true);index=encoder.dequeueInputBuffer(10_000);}
++                if(index>=0){
++                    encoder.queueInputBuffer(index,0,0,Math.max(0,lastPts+RecordingRules.MIN_FRAME_MS*1000L),MediaCodec.BUFFER_FLAG_END_OF_STREAM);
++                    boolean eos=false;while(!eos&&SystemClock.elapsedRealtime()<deadline)eos=drain(true);
++                    if(eos&&muxerStarted){muxer.stop();muxerStarted=false;muxer.release();muxer=null;saved=partial.renameTo(finalFile);}
++                }
++            }
++        }catch(Exception ex){DiagnosticReport.event("Gameplay recording finalization failed: "+ex.getClass().getSimpleName());}
++        cleanup(saved);
++        DiagnosticReport.event("Gameplay recording "+(saved?"saved":"not saved")+"; "+reason+"; encoded="+encoded+", dropped="+dropped);
++        final boolean ok=saved;main.post(()->Toast.makeText(app,ok?"Gameplay video saved in Reports > Recordings":"No gameplay video saved. Try again with Meowdoku visible.",Toast.LENGTH_LONG).show());
++    }
++    private void fail(Throwable ex){
++        accepting=false;DiagnosticReport.event("Gameplay recording failed: "+ex.getClass().getSimpleName());cleanup(false);
++        main.post(()->Toast.makeText(app,"Recording unavailable on this device. Puzzle solving can continue.",Toast.LENGTH_LONG).show());
++    }
++    private void cleanup(boolean saved){
++        accepting=false;ready=false;main.removeCallbacks(limit);
++        if(encoder!=null){try{encoder.stop();}catch(Exception ignored){}try{encoder.release();}catch(Exception ignored){}encoder=null;}
++        if(muxer!=null){if(muxerStarted)try{muxer.stop();}catch(Exception ignored){}try{muxer.release();}catch(Exception ignored){}muxer=null;}
++        if(!saved)partial.delete();pixels=null;yuv=null;finished=true;thread.quitSafely();
++    }
++}
+diff --git a/app/src/main/java/com/meowdoku/helper/MainActivity.java b/app/src/main/java/com/meowdoku/helper/MainActivity.java
+index 28c108d..9672326 100644
+--- a/app/src/main/java/com/meowdoku/helper/MainActivity.java
++++ b/app/src/main/java/com/meowdoku/helper/MainActivity.java
+@@ -20,7 +20,6 @@ public class MainActivity extends Activity {
+     private TextView best, current, lifetime, catStatus, readingStatus, reportCount, recordDetail;
+     private TextView catLabel,readingLabel,accessLabel,accessStatus,streakLabel;
+     private ProgressBar goalBar;
+-    private ImageView mascot;
+     private long displayedBest=-1;
+     private Boolean lastAccessibilityConnection;
+     private boolean safeMode,recoveryScheduled,firstFrame;
+@@ -117,25 +116,9 @@ public class MainActivity extends Activity {
+             dashboard.setPadding(safe.left+dp(16),safe.top+dp(12),safe.right+dp(16),safe.bottom+dp(12));
+             return insets;
+         });
+-        // Header with the very same mascot used in the floating overlay.
++        // The only cat head is the functional floating overlay.
+         LinearLayout header=row();header.setGravity(Gravity.CENTER_VERTICAL);
+-        mascot=new ImageView(this);
+-        // A tiny static image; never allocate or start a full-size animated
+-        // WebP decoder just to display the dashboard header.
+-        mascot.setImageResource(R.drawable.cat_ready);
+-        try{
+-            BitmapFactory.Options bounds=new BitmapFactory.Options();bounds.inJustDecodeBounds=true;
+-            try(java.io.InputStream in=getAssets().open("detective/cat_ready.webp")){BitmapFactory.decodeStream(in,null,bounds);}
+-            if(bounds.outWidth>0&&bounds.outHeight>0){
+-                BitmapFactory.Options small=new BitmapFactory.Options();small.inSampleSize=1;
+-                while(Math.max(bounds.outWidth,bounds.outHeight)/small.inSampleSize>256)small.inSampleSize*=2;
+-                try(java.io.InputStream in=getAssets().open("detective/cat_ready.webp")){
+-                    Bitmap art=BitmapFactory.decodeStream(in,null,small);if(art!=null)mascot.setImageBitmap(art);
+-                }
+-            }
+-        }catch(Exception|OutOfMemoryError e){android.util.Log.w("MeowdokuStartup","Using static mascot",e);}
+-        mascot.setScaleType(ImageView.ScaleType.FIT_CENTER);mascot.setContentDescription("Detective cat");
+-        header.addView(mascot,new LinearLayout.LayoutParams(dp(58),-1));
++        header.addView(new Trophy(this),new LinearLayout.LayoutParams(dp(42),dp(42)));
+         LinearLayout brand=column();brand.setGravity(Gravity.CENTER_VERTICAL);brand.setPadding(dp(9),0,0,0);
+         header.addView(brand,new LinearLayout.LayoutParams(0,-1,1));
+         brand.addView(label("Meowdoku Helper",24,PALE,true,Gravity.START));
+diff --git a/app/src/main/java/com/meowdoku/helper/RecordingRules.java b/app/src/main/java/com/meowdoku/helper/RecordingRules.java
+new file mode 100644
+index 0000000..5f8e7c1
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/RecordingRules.java
+@@ -0,0 +1,24 @@
++package com.meowdoku.helper;
++
++/** Recording never authorizes an input gesture or capture outside the game. */
++final class RecordingRules {
++    static final int FPS=15, SHORT_SIDE=720, MAX_LONG_SIDE=1600;
++    static final long MIN_FRAME_MS=1000/FPS, MAX_MS=10*60*1000L;
++    static int[] dimensions(int w,int h){
++        if(w<=0||h<=0)throw new IllegalArgumentException("Invalid recording resolution");
++        double scale=Math.min(1,Math.min(SHORT_SIDE/(double)Math.min(w,h),MAX_LONG_SIDE/(double)Math.max(w,h)));
++        int width=Math.max(16,((int)(w*scale))&~15),height=Math.max(16,((int)(h*scale))&~15);
++        return new int[]{width,height};
++    }
++    static final class Gate {
++        private long epoch=-1,stableAt=-1,last=-1;
++        private int window=-1;
++        void reset(){epoch=-1;stableAt=-1;window=-1;last=-1;}
++        boolean allow(int win,long generation,boolean visible,long time){
++            if(!visible||win<0){reset();return false;}
++            if(win!=window||generation!=epoch){window=win;epoch=generation;stableAt=time;return false;}
++            if(time<stableAt||time-stableAt<200||(last>=0&&time-last<MIN_FRAME_MS))return false;
++            last=time;return true;
++        }
++    }
++}
+diff --git a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+index 597a4e4..8819332 100644
+--- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
++++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+@@ -23,6 +23,44 @@ import android.view.WindowManager;
+ import java.nio.ByteBuffer;
+ 
+ public class ScreenCaptureService extends Service {
++    private GameplayRecorder recorder;
++    private final RecordingRules.Gate recordingGate=new RecordingRules.Gate();
++    static boolean recording(){ScreenCaptureService a=active;return a!=null&&a.recorder!=null&&a.recorder.active();}
++    static boolean startRecording(Context context){
++        ScreenCaptureService a=active;
++        if(a==null||a.finished||!a.frameVerified||a.reader==null||!a.captureVisible||!AutoPlaceService.gameVisible()||
++                (a.recorder!=null&&!a.recorder.done()))return false;
++        try{
++            a.recordingGate.reset();a.recorder=new GameplayRecorder(context,a.reader.getWidth(),a.reader.getHeight());
++            DiagnosticReport.event("User started opt-in gameplay recording (no audio; game frames only)");
++            return true;
++        }catch(RuntimeException|OutOfMemoryError e){DiagnosticReport.event("Recording start failed: "+e.getClass().getSimpleName());return false;}
++    }
++    static void stopRecording(String reason){ScreenCaptureService a=active;if(a!=null)a.finishRecording(reason);}
++    private void finishRecording(String reason){if(recorder!=null)recorder.stop(reason);recordingGate.reset();}
++    // Called only on the existing reader handler. Check scope *before*
++    // copying pixels, and recheck the same game window/epoch after downscale.
++    // Redirection, hidden capture, or unsettled window => no video frame.
++    private int recordingWindow(){
++        if(recorder==null||!recorder.wantsFrame())return -1;
++        int window=AutoPlaceService.gameWindowId();
++        return recordingGate.allow(window,AutoPlaceService.adForegroundEpoch(),captureVisible,now())?window:-1;
++    }
++    private void recordRaw(Bitmap raw,int window,long epoch){
++        GameplayRecorder r=recorder;
++        if(window<0||r==null||!r.wantsFrame()||!captureVisible||
++            AutoPlaceService.gameWindowId()!=window||AutoPlaceService.adForegroundEpoch()!=epoch)return;
++        Bitmap small=null;
++        try{
++            small=Bitmap.createScaledBitmap(raw,r.width(),r.height(),true);
++            if(small==raw)small=raw.copy(Bitmap.Config.ARGB_8888,false);
++            if(!captureVisible||AutoPlaceService.gameWindowId()!=window||AutoPlaceService.adForegroundEpoch()!=epoch){small.recycle();return;}
++            r.offer(small,now());small=null;
++        }catch(RuntimeException|OutOfMemoryError e){
++            if(small!=null&&small!=raw)small.recycle();
++            finishRecording("Frame could not be downscaled; solving continues");
++        }
++    }
+     private MediaProjection projection;
+     private VirtualDisplay display;
+     private ImageReader reader;
+@@ -409,6 +447,7 @@ public class ScreenCaptureService extends Service {
+                 }
+                 @Override public void onCapturedContentResize(int width,int height) {
+                     if(capturedW!=width || capturedH!=height) {
++                        recordingGate.reset();
+                         capturedW=width;capturedH=height;mappingReady=false;clearFirstCatReserve();
+                         adCaptureEpoch=++nextAdCaptureEpoch;adFrameEvidence=null;
+                     }
+@@ -418,7 +457,7 @@ public class ScreenCaptureService extends Service {
+                         adCaptureEpoch=++nextAdCaptureEpoch;adFrameEvidence=null;
+                     }
+                     captureVisible=visible;
+-                    if(!visible) { mappingReady=false;clearFirstCatReserve(); }
++                    if(!visible) { mappingReady=false;clearFirstCatReserve();recordingGate.reset(); }
+                 }
+             }, handler);
+ 
+@@ -464,11 +503,16 @@ public class ScreenCaptureService extends Service {
+         if(reader==null)return;
+         try(Image img=reader.acquireLatestImage()) {
+             if(img!=null)lastFreshImageAt=now();
+-            if(img!=null && captureVisible && DiagnosticReport.wantsFrame() &&
+-                AutoPlaceService.diagnosticFrameAllowed()) {
++            if(img==null)return;
++            int recordWindow=recordingWindow();
++            long epoch=AutoPlaceService.adForegroundEpoch();
++            boolean cache=captureVisible&&DiagnosticReport.wantsFrame()&&AutoPlaceService.diagnosticFrameAllowed();
++            if(cache||recordWindow>=0){
+                 Bitmap raw=copyImage(img);
+-                // Ownership is transferred (or recycled on rejection).
+-                DiagnosticReport.cacheOwned(raw,"Idle ImageReader frame");
++                try{recordRaw(raw,recordWindow,epoch);}
++                finally{
++                    if(cache)DiagnosticReport.cacheOwned(raw,"Idle ImageReader frame");else raw.recycle();
++                }
+             }
+         } catch(RuntimeException | OutOfMemoryError ignored) {}
+     }
+@@ -587,6 +631,9 @@ public class ScreenCaptureService extends Service {
+                 image.close();image=null;
+                 missingFrame("ImageReader frame copy error: "+e.getClass().getSimpleName());return;
+             }
++            int recordWindow=storeCallback==null?recordingWindow():-1;
++            long recordEpoch=AutoPlaceService.adForegroundEpoch();
++            recordRaw(raw,recordWindow,recordEpoch);
+             final Bitmap screenshot=storeCallback!=null?raw:normalizeCapture(raw);
+             // Record provenance for this newly acquired, normalized image only.
+             // Replacing an ImageReader surface must not change the projection epoch.
+@@ -950,6 +997,8 @@ private void progress(String message) {
+ }
+ private void finish(String message) {
+         if (finished) return;
++        finishRecording("Screen capture ended");
++        DiagnosticReport.event("Projection ended; any active gameplay recording finalized. Android may revoke capture when another recorder starts.");
+         finished = true;
+         if (active == this) active = null;
+ 
+@@ -978,6 +1027,7 @@ private void finish(String message) {
+ 
+     @Override
+     public void onDestroy() {
++        finishRecording("Helper capture closed");
+         new Thread(AdExitDetector::closeQuickRecognizer,"MeowOcrClose").start();
+         finished = true;
+         if (active == this) active = null;
+diff --git a/app/src/main/java/com/meowdoku/helper/StreakStatistics.java b/app/src/main/java/com/meowdoku/helper/StreakStatistics.java
+index 17fa505..4b7ec6d 100644
+--- a/app/src/main/java/com/meowdoku/helper/StreakStatistics.java
++++ b/app/src/main/java/com/meowdoku/helper/StreakStatistics.java
+@@ -12,7 +12,7 @@ final class StreakStatistics {
+     static final int GOAL=100;
+     private static StreakStatistics instance;
+     private final SharedPreferences prefs;
+-    private long started=-1,lastHeartbeat=-1;
++    private long started=-1,lastHeartbeat=-1,pausedAt=-1;
+     private long current,ads;
+     private boolean pendingAd,ownsRecord;
+     private long best,bestAds,bestDate,longestMs,lastCount,lastAds,lastMs;
+@@ -29,16 +29,22 @@ final class StreakStatistics {
+         lastCount=prefs.getLong("last_count",0);lastAds=prefs.getLong("last_ads",0);lastMs=prefs.getLong("last_ms",0);
+     }
+     synchronized void start(long now){
+-        if(started>=0)return;
++        if(started>=0){if(pausedAt>=0){started+=Math.max(0,now-pausedAt);pausedAt=-1;lastHeartbeat=now;}return;}
+         started=now;lastHeartbeat=now;current=ads=0;pendingAd=false;ownsRecord=false;
+     }
++    synchronized void pause(long now){
++        if(started<0||pausedAt>=0)return;
++        updateDuration(now);checkpointLast(now);persist();
++        pendingAd=false;pausedAt=now;
++    }
+     synchronized void end(long now){
+         if(started<0)return;
++        if(pausedAt>=0)now=pausedAt;
+         updateDuration(now);checkpointLast(now);persist();
+-        started=-1;current=ads=0;pendingAd=false;ownsRecord=false;
++        pausedAt=-1;started=-1;current=ads=0;pendingAd=false;ownsRecord=false;
+     }
+     synchronized boolean complete(long now,long wall,String version){
+-        if(started<0)return false;
++        if(started<0||pausedAt>=0)return false;
+         current++;
+         if(current>best){
+             best=current;bestAds=ads;bestDate=wall;bestVersion=version;ownsRecord=true;
+@@ -49,7 +55,7 @@ final class StreakStatistics {
+     // Count one observed ad exit, not one click, even across retries and
+     // intermediate ad phases. An interrupted ad cannot be credited afterward.
+     synchronized void screen(String state,long now){
+-        if(started<0)return;
++        if(started<0||pausedAt>=0)return;
+         if("AD".equals(state)){pendingAd=true;return;}
+         if(!pendingAd)return;
+         if("IDLE".equals(state)){pendingAd=false;return;}
+@@ -60,7 +66,7 @@ final class StreakStatistics {
+         }
+     }
+     synchronized void heartbeat(long now){
+-        if(started>=0&&current>0&&now-lastHeartbeat>=15000){
++        if(started>=0&&pausedAt<0&&current>0&&now-lastHeartbeat>=15000){
+             lastHeartbeat=now;
+             updateDuration(now);checkpointLast(now);persist();
+         }
+@@ -97,7 +103,7 @@ final class StreakStatistics {
+     synchronized long lastCount(){return lastCount;}
+     synchronized long recordAds(){return bestAds;}
+     synchronized long longestDuration(){return longestMs;}
+-    synchronized String displayLabel(){return started>=0?"CURRENT STREAK":"LAST STREAK";}
++    synchronized String displayLabel(){return pausedAt>=0?"PAUSED STREAK":started>=0?"CURRENT STREAK":"LAST STREAK";}
+ 
+     synchronized String summary(){
+         return "Current: "+current+" / "+GOAL+" • Best: "+best+" / "+GOAL+
+@@ -108,14 +114,14 @@ final class StreakStatistics {
+         return "No-help streak tracking (introduced v0.91):\n"+
+             "Current consecutive verified puzzles: "+current+" / "+GOAL+
+             "\nCurrent streak active: "+(started>=0)+
+-            "; duration: "+duration(started<0?0:now-started)+
++            "; duration: "+duration(started<0?0:(pausedAt>=0?pausedAt:now)-started)+
+             "; observed ad exits: "+ads+
+             "\nAll-time no-help puzzle record: "+best+
+             (best>0?" (v"+bestVersion+(bestDate>0?", "+new Date(bestDate):"")+")":" (not yet set)")+
+             "\nObserved ad exits during record streak: "+bestAds+
+             "\nLongest tracked no-help run: "+duration(longestMs)+
+             "\nLast saved streak checkpoint: "+lastCount+" puzzles; "+lastAds+" observed ad exits; "+duration(lastMs)+
+-            "\nHelp pauses, stops, and recognized foreground interruptions end the streak. "+
++            "\nHelp requests, stops, and unexpected foreground interruptions end the streak. Intentional pause preserves verified puzzles; paused time is excluded. "+
+             "Unobserved manual touches cannot be distinguished reliably. Unverified historical session totals are not imported; a documented record may be restored.\n";
+     }
+ }
+diff --git a/tests/PlayReturn99Test.java b/tests/PlayReturn99Test.java
+new file mode 100644
+index 0000000..747be70
+--- /dev/null
++++ b/tests/PlayReturn99Test.java
+@@ -0,0 +1,27 @@
++package com.meowdoku.helper;
++public final class PlayReturn99Test {
++    static void check(boolean v,String why){if(!v)throw new AssertionError(why);}
++    public static void main(String[] args){
++        var t=new AdExitRules.Target("skip",1349.5f,220.5f,1440,3120,30);
++        check(BrowserReturnRules.cornerSkip(t)&&BrowserReturnRules.eligible(t)&&AdExitRules.scopedExit(t),"Reported Temu button now scoped");
++        check(!BrowserReturnRules.cornerSkip(new AdExitRules.Target("skip",720,220,1440,3120,30)),"No generic center tap");
++        check(!BrowserReturnRules.cornerSkip(new AdExitRules.Target("open",1349,220,1440,3120,30)),"No CTA");
++        long tap=554961724;
++        String game=StoreExitRules.GAME,play=StoreExitRules.STORE;
++        var g=new BrowserReturnRules.Gate();long id=g.arm(20188,tap,true,true);
++        g.changed(game,20188,play,20190,tap+401);
++        g.changed(play,20190,play,20191,tap+651);
++        check(!g.claim(id,play,20190,tap+670,true),"Only the latest Play window is authorized");
++        check(g.claim(id,play,20191,tap+670,true),"Replay 401ms Store redirect and 651ms window transition");
++        check(g.arm(20188,tap+900,true,true)<0,"Budget consumed");
++        g=new BrowserReturnRules.Gate();id=g.arm(20188,tap,true,true);g.changed(game,20188,play,20190,tap+401);
++        g.changed(play,20190,play,20191,tap+702);
++        check(!g.claim(id,play,20191,tap+703,true),"No extension to arrival deadline");
++        g=new BrowserReturnRules.Gate();id=g.arm(20188,tap,true,true);g.changed(game,20188,play,20190,tap+401);g.interaction();
++        check(!g.claim(id,play,20190,tap+450,true),"Manual interaction cancels");
++        g=new BrowserReturnRules.Gate();id=g.arm(20188,tap,true,true);g.changed(game,20188,play,20190,tap+401);
++        g.changed(play,20190,"com.android.chrome",33,tap+500);
++        check(!g.claim(id,"com.android.chrome",33,tap+520,true),"No follow-through into other app");
++        System.out.println("PlayReturn99Test passed: report replay, narrow target, manual cancel, same-package changes, one return");
++    }
++}
+diff --git a/tests/Recording99Test.java b/tests/Recording99Test.java
+new file mode 100644
+index 0000000..c120f16
+--- /dev/null
++++ b/tests/Recording99Test.java
+@@ -0,0 +1,20 @@
++package com.meowdoku.helper;
++public final class Recording99Test {
++    static void check(boolean v,String why){if(!v)throw new AssertionError(why);}
++    public static void main(String[] args){
++        int[] dims=RecordingRules.dimensions(1440,3120);
++        check(dims[0]==720&&dims[1]==1552,"S25 portrait downscale, codec alignment");
++        var g=new RecordingRules.Gate();
++        check(!g.allow(10,1,true,1000),"Wait for stable game");
++        check(!g.allow(10,1,true,1199),"Do not capture stale transition");
++        check(g.allow(10,1,true,1200),"Verified stable game foreground");
++        check(!g.allow(10,1,true,1230),"Rate limit");
++        check(g.allow(10,1,true,1270),"Next frame");
++        check(!g.allow(-1,2,true,1350),"No outside window");
++        check(!g.allow(10,3,true,1400),"Re-entry requires new stable scope");
++        check(!g.allow(10,3,false,1700),"Hidden capture denied");
++        check(!g.allow(10,4,true,1800),"Fresh transition");
++        check(g.allow(10,4,true,2000),"Fresh stable frame");
++        System.out.println("Recording99Test passed: resolution, 15 fps limit, game-window, capture visibility and re-entry guards");
++    }
++}
+diff --git a/tests/metrics/StreakStatisticsTest.java b/tests/metrics/StreakStatisticsTest.java
+index b42e096..7a03f21 100644
+--- a/tests/metrics/StreakStatisticsTest.java
++++ b/tests/metrics/StreakStatisticsTest.java
+@@ -46,6 +46,14 @@ public final class StreakStatisticsTest {
+         check(verification.lifetimePuzzles()==48,"Lifetime lower bound restored");
+         verification.puzzle(1000,false);verification.ensureMinimumLifetime(48);
+         check(verification.lifetimePuzzles()==49,"Recovery cannot double count new puzzles");
++        s.start(1000000);s.complete(1002000,700000,"0.99");
++        s.pause(1003000);
++        check(s.displayCount()==1&&s.displayLabel().equals("PAUSED STREAK"),"Deliberate pause preserves current count");
++        check(!s.complete(1090000,800000,"0.99"),"Paused puzzle cannot count");
++        s.heartbeat(1090000);s.start(1103000);s.complete(1105000,810000,"0.99");
++        check(s.displayCount()==2&&s.displayLabel().equals("CURRENT STREAK"),"Resume preserves current streak");
++        check(s.report(1105000).contains("duration: 0h 00m 05s"),"Paused time is excluded");
++        s.end(1106000);check(s.displayLabel().equals("LAST STREAK"),"Actual end still terminates");
+         System.out.println("v0.91 streak, interruption, ad episodes, milestone, persistence, and reset tests passed.");
+     }
+ }
