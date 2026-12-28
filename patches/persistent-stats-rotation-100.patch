@@ -1,0 +1,1090 @@
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 99
+-        versionName '0.99'
++        versionCode 100
++        versionName '1.00'
+         testInstrumentationRunner 'com.meowdoku.helper.RecordingSmoke'
+     }
+ }
+--- a/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+@@ -20,7 +20,8 @@
+         final int width,height;
+         final List<AdExitRules.Caption> captions=new ArrayList<>();
+         AdExitRules.Target retailCarousel, cross,redditCloseBadge,playableFinalCross,shoppingCross,next,fastBadge,labeledNext,rapidBadge,circleSkip,quietReveal,playoutNext,playoutBlank;
+-        boolean playoutCard;
++        boolean playoutCard,panelEvidence;
++        AdExitRules.Target panelClose;
+         VideoPillRules.Reading videoPill;
+         boolean rapidWrapper,rapidReveal,rapidCountdown,crownHud;
+         AdExitRules.Target crownBlank;
+@@ -212,12 +213,19 @@
+         Scan playout=inspectPlayout(bitmap);
+         if(playout.playoutCard)return playout; // independent current accessibility corroboration is required
+         Scan scan=inspectFastBadge(bitmap);
+-        if(scan.height<=scan.width || scan.fastBadge!=null || scan.rapidBadge!=null || scan.rapidCountdown) return scan;
++        if(scan.fastBadge!=null || scan.rapidBadge!=null || scan.rapidCountdown) return scan;
+         scan.homeAllowed=!CompletionDetector.dim(bitmap);
+         TextRecognizer recognizer=null;
+         try {
+             recognizer=TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
+             read(recognizer,bitmap,scan);
++            scan.panelEvidence=PanelAdRules.evidence(scan.captions,scan.width,scan.height);
++            if(scan.panelEvidence){
++                scan.panelClose=PanelAdRules.choose(scan.captions,scan.width,scan.height,bitmap::getPixel);
++                return scan;
++            }
++            // In landscape, do not run portrait layout heuristics.
++            if(scan.height<=scan.width){scan.homeAllowed=false;return scan;}
+             // The independently recognized embedded listing needs only its
+             // panel-local X, not repeated generic header/footer OCR passes.
+             if(ShoppingCardRules.sheetEvidence(scan.captions,scan.width,scan.height)) {
+--- a/app/src/main/java/com/meowdoku/helper/AdExitRules.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+@@ -371,7 +371,7 @@
+     }
+ 
+     static boolean scopedExit(Target t) {
+-        return t!=null && (BrowserReturnRules.cornerSkip(t)||SkipNextRules.NEXT.equals(t.label) || (ExploreNextRules.NEXT.equals(t.label) && t.identity!=null) || ShoppingCardRules.scoped(t) || VideoPillRules.target(t) || SponsoredCloseRules.target(t) || WebsiteAdRules.target(t) || RetailCarouselRules.target(t));
++        return t!=null && (PanelAdRules.target(t)||BrowserReturnRules.cornerSkip(t)||SkipNextRules.NEXT.equals(t.label) || (ExploreNextRules.NEXT.equals(t.label) && t.identity!=null) || ShoppingCardRules.scoped(t) || VideoPillRules.target(t) || SponsoredCloseRules.target(t) || WebsiteAdRules.target(t) || RetailCarouselRules.target(t));
+     }
+ 
+     /** Two independent captures of the same label/location before each tap.
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -742,7 +742,7 @@
+         // exit action. Only independently recognized ads qualify, so game
+         // numbers alone never stop ordinary puzzle/home navigation.
+         int retailStage=RetailCarouselRules.stage(scan.captions,scan.width,scan.height);
+-        boolean recognizedAd=retailStage!=0||website||scan.adChoices||scan.rapidWrapper||scan.footerCloseMark||
++        boolean recognizedAd=scan.panelEvidence||retailStage!=0||website||scan.adChoices||scan.rapidWrapper||scan.footerCloseMark||
+             scan.infoBadge||scan.fastBadge!=null||scan.rapidBadge!=null||scan.busPlayable||
+             scan.playoutCard||scan.videoPill!=null||scan.circleSkip!=null||
+             AdExitRules.hasEvidence(scan.captions,scan.width,scan.height)||
+@@ -762,6 +762,11 @@
+             DiagnosticReport.recognition("Game ad",scan,null,
+                 "Verified ad countdown (including numeric corner control); all exit actions withheld");
+             return new AdExitRules.Detection(true,null,true,false);
++        }
++        if(scan.panelEvidence){
++            DiagnosticReport.recognition("Game ad",scan,scan.panelClose,
++                scan.panelClose==null?"Verified embedded ad; no safe Close yet":"Verified embedded panel Close, separate from destination");
++            return new AdExitRules.Detection(true,scan.panelClose,false,false);
+         }
+         if(retailStage!=0){
+             AdExitRules.Target exit=RetailCarouselRules.choose(scan.captions,scan.width,scan.height,scan.retailCarousel);
+--- a/app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java
++++ b/app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java
+@@ -95,6 +95,10 @@
+     // Fast verification first checks the known grid geometry. Only fall back to
+     // locating the grid again if it moved, disappeared, or looks different.
+     static Result recheck(Bitmap bitmap, Result previous) {
++        Result candidate=recheckKnown(bitmap,previous);
++        return candidate!=null?candidate:relocate(bitmap,previous);
++    }
++    static Result recheckKnown(Bitmap bitmap, Result previous) {
+         solveNanos.get()[0] = 0;
+         if (bitmap.getWidth() == previous.screenWidth &&
+             bitmap.getHeight() == previous.screenHeight) {
+@@ -105,7 +109,7 @@
+             if (candidate != null && java.util.Arrays.equals(candidate.regions, previous.regions))
+                 return describe(bitmap, candidate);
+         }
+-        return relocate(bitmap,previous);
++        return null;
+     }
+ 
+     // Small visual fingerprints of the grid, the cat-indicator strip just
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -475,6 +475,7 @@
+             showBubble("Finishing cancelled scan. Try resume again.");return;
+         }
+         if(ScreenCaptureService.captureState()!=2){
++            if(retainedVerification)invalidateVerification();
+             userPaused=false;startFromControl();return;
+         }
+         boolean resumeContinuous=pausedContinuous&&autoPlace&&AutoPlaceService.available()&&
+@@ -487,6 +488,15 @@
+             DiagnosticReport.streakStart();AutoPlaceService.beginContinuousAdRecovery();}
+         stallWatchdog.restart(levelsCompleted,android.os.SystemClock.elapsedRealtime());
+         DiagnosticReport.monitor(true);setCatState(R.drawable.cat_scanning);
++        if(retainedVerification){
++            retainedVerification=false;resumingRetained=true;
++            long now=android.os.SystemClock.elapsedRealtime();
++            retainedNavigationAllowed=retainedWindow>=0&&retainedWindow==AutoPlaceService.gameWindowId()&&now-retainedAt<=30000;
++            puzzleTiming.resume(now);verifyingPlacement=true;verificationToken++;verificationChecks=0;quickCompletionChecks=0;
++            phase=5;autoArmed=false;scanInProgress=true;
++            DiagnosticReport.event("Resuming pending verification with fresh evidence");
++            scheduleVerification(verificationToken,0);return;
++        }
+         boolean ok=continuousRunning?ScreenCaptureService.requestNextBoard():ScreenCaptureService.requestScan(autoArmed);
+         if(!ok){pauseRun();showBubble("Capture busy — tap to resume");}
+         else showBubble("Resuming from a fresh game frame");
+@@ -1009,7 +1019,7 @@
+             sent=AutoPlaceService.tapConfirmedAdExit(ad,()->active.getAsBoolean()&&continuousRunning&&persistentRunning&&!userPaused,
+                 ()->{browserRedirectedTarget=redirectTarget;redirectRepeatLogged=false;
+                     AutoPlaceService.beginContinuousAdRecovery();forgetFrameEvidence();ScreenCaptureService.resetScreenRecognition();},afterTap);
+-        }else sent=home || reveal || WebsiteAdRules.target(ad) ? AutoPlaceService.tapOnce(ad.x,ad.y,afterTap):
++        }else sent=home || reveal || WebsiteAdRules.target(ad) || PanelAdRules.target(ad) ? AutoPlaceService.tapOnce(ad.x,ad.y,afterTap):
+             AutoPlaceService.tapGenericAdSkip(ad.x,ad.y,afterTap);
+         if(!sent) {if(!home)DiagnosticReport.adResult(actionLabel,false);scheduleAdProbe(active,recheck,stop,1500,true);}
+     }
+@@ -1114,6 +1124,9 @@
+     private long firstCatStarted=-1;
+     private boolean firstCatMissing;
+     private PuzzleTiming puzzleTiming;
++    private boolean batchAllDispatched,retainedVerification,resumingRetained,retainedNavigationAllowed;
++    private int quickCompletionChecks,retainedWindow=-1;
++    private long retainedAt;
+     private int[] completedRegions;
+     private BoardAnalyzer.Result verificationBoard, changedBoard;
+     private PlacementRecovery recovery;
+@@ -1130,6 +1143,15 @@
+     }
+ 
+     private void invalidateVerification() {
++        if(pausingRun && verifyingPlacement && batchAllDispatched && !preflightPending && firstRecovery==null && recovery!=null && puzzleTiming!=null){
++            // Preserve an already-dispatched plan, never count from gesture
++            // callbacks. Cancellation invalidates every old verification callback.
++            retainedVerification=true;retainedAt=android.os.SystemClock.elapsedRealtime();
++            retainedWindow=AutoPlaceService.gameWindowId();puzzleTiming.pause(retainedAt);
++            verifyingPlacement=false;verificationToken++;resetAdState();ScreenCaptureService.cancelFirstCatFrame();
++            DiagnosticReport.event("Preserved pending puzzle verification across pause");return;
++        }
++        retainedVerification=false;resumingRetained=false;retainedNavigationAllowed=false;batchAllDispatched=false;quickCompletionChecks=0;
+         finishFirstCat(VerificationStatistics.Outcome.INTERRUPTED,"Verification stopped or replaced");
+         DiagnosticReport.puzzleInterrupted();
+         verifyingPlacement=false; retryBackoff=false; verificationToken++; resetAdState();
+@@ -1161,6 +1183,7 @@
+             DiagnosticReport.event("Watchdog renewed: "+plan.confirmedCount()+" positively verified cats");
+     }
+     private void beginVerification(BoardAnalyzer.Result board) {
++        retainedVerification=false;resumingRetained=false;retainedNavigationAllowed=false;batchAllDispatched=false;quickCompletionChecks=0;
+         finishFirstCat(VerificationStatistics.Outcome.INTERRUPTED,"Replaced by a new verification");
+         if(board.regions==null || board.fixedColumns==null) {
+             scanInProgress=false; autoArmed=false;
+@@ -1209,8 +1232,11 @@
+             else stopVerification("Game not in foreground");
+             return;
+         }
+-        if(!ScreenCaptureService.requestVerification(verificationBoard,preflightPending,firstRecovery!=null,(screen,board,ad)->{
++        boolean quick=batchAllDispatched&&!preflightPending&&firstRecovery==null&&quickCompletionChecks<3;
++        if(!ScreenCaptureService.requestVerification(verificationBoard,preflightPending,firstRecovery!=null,quick,(screen,board,ad)->{
+             if(!verifyingPlacement || token!=verificationToken) return;
++            if(quick)quickCompletionChecks++;
++            if(screen==CompletionDetector.WAITING_ANIMATION){scheduleVerification(token,250);return;}
+             if(screen==CatTrayRules.LOADING_SCREEN) {
+                 adGate.forgetPending();
+                 // No initial or retry gesture from a gray input tray.
+@@ -1236,6 +1262,11 @@
+             adGate.forgetPending(); adBack.interrupt();
+             if(board!=null || screen!=CompletionDetector.NONE) resetAdState();
+             if(screen==CompletionDetector.LEVEL || screen==CompletionDetector.LEADERBOARD) {
++                if(resumingRetained&&(!retainedNavigationAllowed||retainedWindow!=AutoPlaceService.gameWindowId())){
++                    // A long pause or a changed game window cannot prove that
++                    // an unrelated leaderboard belongs to the old plan.
++                    invalidateVerification();if(continuousRunning)waitForCompletion();else showBubble("Previous puzzle no longer verifiable");return;
++                }
+                 verifiedComplete();
+                 return;
+             }
+@@ -1258,7 +1289,7 @@
+                         askForHelp("First cat could not be verified — no clear fresh board",true);return;
+                     }
+                 }
+-                scheduleVerification(token,1000);
++                scheduleVerification(token,quick?250:1000);
+                 return;
+             }
+             if(!recovery.sameBoard(board.size,board.regions)) {
+@@ -1503,6 +1534,7 @@
+         }
+         if(bubble!=null) bubble.setVisibility(View.INVISIBLE);
+         final boolean first=firstRecovery!=null;
++        batchAllDispatched=false;quickCompletionChecks=0;resumingRetained=false;
+         if(first) {
+             if(firstCatStarted<0) {firstCatStarted=android.os.SystemClock.elapsedRealtime();firstCatMissing=false;statistics.start();}
+             if(puzzleTiming!=null)puzzleTiming.firstQueued(firstCatStarted);
+@@ -1511,8 +1543,10 @@
+             puzzleTiming.remainingBatchStarted(android.os.SystemClock.elapsedRealtime());
+         }
+         DiagnosticReport.batch(columns,PlacementSpeedSettings.get(this));
++        final int expectedGestures=count;
+         if(AutoPlaceService.start(xs,ys,first,placed->{
+             if(!verifyingPlacement || token!=verificationToken) return;
++            if(!first && placed==expectedGestures)batchAllDispatched=true;
+             // Keep the celebratory animation running for the entire batch.
+             // Per-cat gesture callbacks no longer restart the artwork.
+         },()->{
+--- a/app/src/main/java/com/meowdoku/helper/CompletionDetector.java
++++ b/app/src/main/java/com/meowdoku/helper/CompletionDetector.java
+@@ -3,7 +3,7 @@
+ import android.graphics.Color;
+ 
+ final class CompletionDetector {
+-    static final int NONE=0, LEADERBOARD=1, LEVEL=2, COLLECT=3, MILESTONE=4, RATING=5, LAST_CHANCE=6;
++    static final int WAITING_ANIMATION=-3, NONE=0, LEADERBOARD=1, LEVEL=2, COLLECT=3, MILESTONE=4, RATING=5, LAST_CHANCE=6;
+     private static final int DARK=0, ORANGE=1, YELLOW=2, WHITE=3;
+     private static double ratio(Bitmap b,double x1,double y1,double x2,double y2,int mode) {
+         int w=b.getWidth(), h=b.getHeight(), count=0, hit=0;
+--- a/app/src/main/java/com/meowdoku/helper/DetectiveDetails.java
++++ b/app/src/main/java/com/meowdoku/helper/DetectiveDetails.java
+@@ -27,6 +27,7 @@
+     private LinearLayout root,body;
+     private Runnable startup,reset;
+     private int tab;
++    private int scope=PerformanceHistory.ALL;
+     DetectiveDetails(Activity a){this.a=a;}
+     private int dp(float n){return Math.round(n*a.getResources().getDisplayMetrics().density);}
+     private LinearLayout col(){LinearLayout l=new LinearLayout(a);l.setOrientation(LinearLayout.VERTICAL);return l;}
+@@ -83,14 +84,12 @@
+     private void reportHome(){
+         File[] files=DiagnosticReport.reports(a);int unread=DiagnosticReport.unreadNotices();
+         page("Detective's Case Files",files.length+" saved • "+unread+" new","folder",this::close);scrolling();
+-        append(body,action("folder","Saved Reports","Browse individual case files",GOLD,this::fileList));
+-        append(body,action("file","Recordings",GameplayRecorder.recordings(a).length+" gameplay videos • share or delete",RED,this::recordingList));
+         append(body,action("share","Share All Reports","Export the diagnostic collection",GREEN,()->{
+             if(!DiagnosticReport.share(a))toast("No saved diagnostics yet.");
+         }));
+-        append(body,action("bell","Clear Notifications","Keep all saved reports",BLUE,()->{
+-            DiagnosticReport.acknowledge(DiagnosticReport.totalNotices());toast("Report alerts cleared");reportHome();
+-        }));
++        append(body,action("folder","Saved Reports","Browse individual case files",GOLD,this::fileList));
++        append(body,action("chart","Performance Report","Share timings, puzzle and ad statistics",BLUE,()->DiagnosticReport.sharePerformance(a)));
++        append(body,action("file","Recordings",GameplayRecorder.recordings(a).length+" gameplay videos • share or delete",RED,this::recordingList));
+         append(body,action("pulse","Startup Diagnostics","Share application launch diagnostics",PURPLE,startup));
+         append(body,action("trash","Manage & Delete","Review files or remove old reports",RED,this::fileList));
+     }
+@@ -160,17 +159,23 @@
+         },"CaseFilePreview").start();
+     }
+     private void toast(String s){Toast.makeText(a,s,Toast.LENGTH_SHORT).show();}
+-    void statistics(Runnable reset){this.reset=reset;tab=0;statPage();}
++    void statistics(Runnable reset){this.reset=reset;tab=0;scope=PerformanceHistory.ALL;statPage();}
+     private void statPage(){
+         page("Detective Statistics","Records & performance","chart",this::close);
+         LinearLayout tabs=row();String[] names={"Overview","Puzzles","Ads","Performance"};
+         for(int i=0;i<names.length;i++){final int index=i;TextView v=t(names[i],a.getResources().getConfiguration().screenWidthDp<365?11:12,i==tab?INK:GOLD,true);
+             v.setGravity(Gravity.CENTER);v.setBackground(tile(i==tab?GOLD:PANEL,EDGE,10,true));v.setOnClickListener(w->{tab=index;statPage();});
+             LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,dp(42),1);p.setMargins(dp(2),0,dp(2),0);tabs.addView(v,p);}
+-        append(root,tabs);scrolling();
++        append(root,tabs);
++        LinearLayout periods=row();String[] periodNames={"Current","Previous","All time"};
++        for(int i=0;i<periodNames.length;i++){final int index=i;TextView v=t(periodNames[i],12,scope==i?INK:GOLD,true);
++            v.setGravity(Gravity.CENTER);v.setBackground(tile(scope==i?GOLD:PANEL,EDGE,10,true));v.setOnClickListener(w->{scope=index;statPage();});
++            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,dp(34),1);lp.setMargins(dp(2),0,dp(2),0);periods.addView(v,lp);}
++        append(root,periods);scrolling();
++        String period=scope==PerformanceHistory.CURRENT?"current session":scope==PerformanceHistory.PREVIOUS?"previous session":"all recorded detail";
+         StreakStatistics s=StreakStatistics.get(a);
+         VerificationStatistics v=VerificationStatistics.get(a);
+-        PerformanceDiagnostics.Snapshot p=DiagnosticReport.performanceSnapshot();
++        PerformanceDiagnostics.Snapshot p=DiagnosticReport.performanceSnapshot(a,scope);
+         if(tab==0){
+             LinearLayout hero=col();hero.setGravity(Gravity.CENTER);hero.setPadding(dp(16),dp(14),dp(16),dp(14));hero.setBackground(tile(PANEL,GOLD,22,false));
+             hero.addView(new Emblem("trophy",GOLD),new LinearLayout.LayoutParams(dp(40),dp(40)));
+@@ -182,36 +187,38 @@
+             metrics(s.displayLabel(),""+s.displayCount(),GOLD,"Lifetime puzzles",""+v.lifetimePuzzles(),GOLD);
+             metrics("Average verified solve",avg(v.verifiedPuzzleMs(),v.verifiedPuzzles()),BLUE,"Ads in displayed streak",""+s.displayAds(),GREEN);
+             metrics("Record ad exits",""+s.recordAds(),GREEN,"Longest tracked run",duration(s.longestDuration()),PURPLE);
+-            heading("This overlay session");metrics("Verified puzzles",""+p.solved,GOLD,"Verified new cats",""+p.cats,GREEN);
++            heading("Selected period • "+period);metrics("Verified puzzles",""+p.solved,GOLD,"Verified new cats",""+p.cats,GREEN);
+             metrics("Placement anomalies",""+p.anomalies,p.anomalies==0?GREEN:RED,"Avg. session solve",avg(p.solveMs,p.solved),BLUE);
+         }else if(tab==1){
+-            heading("Puzzle sizes • this overlay session");
++            heading("Puzzle sizes • "+period);
+             long max=1;for(int n=7;n<=12;n++)max=Math.max(max,p.sizes[n][4]);
+-            for(int n=7;n<=12;n++){long[] r=p.sizes[n];bar(n+" × "+n,r[4],max,GOLD,avg(r[5],r[4]));}
++            for(int n=7;n<=12;n++){long[] r=p.sizes[n];bar(n+" × "+n,r[4],max,GOLD,avg(r[5],r[4])+(p.fastest[n]>0?"\nbest "+avg(p.fastest[n],1):""));}
+             metrics("Completed puzzles",""+p.solved,GOLD,"New cats verified",""+p.cats,GREEN);
+             heading("First-cat verification • since reset");metrics("Verified puzzles",""+v.verifiedPuzzles(),GOLD,"Anomalies",""+v.firstCatAnomalies(),v.firstCatAnomalies()==0?GREEN:RED);
+             hint("First-cat checks may be disabled. Session placement anomalies and first-cat anomalies are separate measurements.");
+         }else if(tab==2){
+-            heading("Advertisements • this overlay session");
++            heading("Advertisements • "+period);
+             metrics("Observed ad exits",""+p.adEpisodes,GREEN,"Interrupted episodes",""+p.adPartial,RED);
+             metrics("Mean episode",avg(p.adMs,p.adEpisodes),BLUE,"Waiting / probing",duration(p.adWaitMs),GOLD);
+             heading("Exit methods");hint("Last observed method before an exit, not proof that the method caused it.");
+-            if(p.ads.isEmpty())hint("No ad actions recorded in this overlay session.");
++            if(p.ads.isEmpty())hint("No ad actions recorded for this period.");
+             for(Map.Entry<String,long[]> e:p.ads.entrySet()){
+                 long[] r=e.getValue();LinearLayout c=col();c.setBackground(tile(PANEL,EDGE,12,false));c.setPadding(dp(12),dp(9),dp(12),dp(9));
+                 c.addView(t(e.getKey().replace('-',' '),15,GOLD,true));c.addView(t(r[0]+" attempts  •  "+r[1]+" accepted  •  "+r[2]+" rejected",12,MUTED,false));c.addView(t(r[3]+" observed exits after this method",13,GREEN,true));append(body,c);
+             }
+         }else{
+-            heading("Placement speed • this overlay session");
++            heading("Placement speed • "+period);
+             long max=1;for(int n=1;n<=6;n++)max=Math.max(max,p.speeds[n][5]);
+             for(int n=1;n<=6;n++){long[] r=p.speeds[n];bar(n+"×",r[5],max,BLUE,avg(r[6],r[5]));}
+             heading("Recognition & capture");metrics("Fresh images",""+p.fresh,GREEN,"Missing reads",""+p.misses,p.misses==0?GREEN:RED);
+             metrics("Tray load average",avg(p.loadingTime,p.loadingRuns),BLUE,"Reused math plans",""+p.preparedUsed,GOLD);
+             metrics("Early valid plans",""+p.prepareSuccess+" / "+p.prepareAttempts,GOLD,"Rejected reuse",""+p.preparedRejected,PURPLE);
++            metrics("Avg. board recognition",avg(p.workMs[ScreenStateTiming.Work.BOARD_ANALYSIS.ordinal()],p.workCalls[ScreenStateTiming.Work.BOARD_ANALYSIS.ordinal()]),BLUE,"Avg. ad recognition",avg(p.workMs[ScreenStateTiming.Work.AD_RECOGNITION.ordinal()],p.workCalls[ScreenStateTiming.Work.AD_RECOGNITION.ordinal()]),GOLD);
++            metrics("Avg. with recording",avg(p.recordingSolveMs[1],p.recordingSolveCount[1]),BLUE,"Avg. without recording",avg(p.recordingSolveMs[0],p.recordingSolveCount[0]),GREEN);
+             hint("Speed counts exclude mixed-speed puzzles. Fresh-image misses can occur when Android supplies no new image.");
+             append(body,action("trash","Reset persistent performance","Preserves lifetime count, record and reports",RED,()->{close();reset.run();}));
+         }
+-        hint("Session measures reset with a new overlay session; lifetime and streak records are persistent.");
++        hint("Detailed totals persist from v1.00. The last older checkpoint may be recovered with rounded averages; earlier detail and historical best times are not known. Lifetime puzzle and streak records are kept separately.");
+     }
+     private String avg(long ms,long count){return count==0?"—":String.format(Locale.US,"%.2f s",ms/(1000.0*count));}
+     private String duration(long ms){long sec=Math.max(0,ms)/1000;return sec>=3600?String.format(Locale.US,"%dh %02dm",sec/3600,sec/60%60):String.format(Locale.US,"%dm %02ds",sec/60,sec%60);}
+--- a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
++++ b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+@@ -30,7 +30,26 @@
+     private static StreakStatistics streak;
+     private static String streakVersion="unknown";
+     private static LeaderboardRules.Timing leaderboard=new LeaderboardRules.Timing();
+-    static synchronized PerformanceDiagnostics.Snapshot performanceSnapshot(){return performance.snapshot(SystemClock.elapsedRealtime());}
++    private static PerformanceHistory history;
++    private static long lastPerformanceSave=-1;
++    private static PerformanceHistory history(Context context){
++        if(history==null)history=new PerformanceHistory(context,context.getSharedPreferences(HISTORY_PREFS,0).getString(HISTORY_KEY,""));
++        return history;
++    }
++    static synchronized PerformanceDiagnostics.Snapshot performanceSnapshot(Context context,int scope){
++        return history(context).selected(scope,sessionOpen?performance:null).snapshot(SystemClock.elapsedRealtime());
++    }
++    static synchronized void resetPerformance(Context context){
++        history(context).reset();performance=new PerformanceDiagnostics();lastPerformanceSave=-1;
++    }
++    static synchronized boolean sessionActive(){return sessionOpen;}
++    private static void savePerformance(boolean force){
++        long now=SystemClock.elapsedRealtime();
++        if(sessionOpen&&history!=null&&(force||lastPerformanceSave<0||now-lastPerformanceSave>=5000)){
++            history.save(performance);lastPerformanceSave=now;
++        }
++    }
++    static synchronized void recordingPuzzle(boolean recording){if(sessionOpen)performance.recording(recording);}
+     static synchronized void leaderboardFrame(int screen,boolean knownOther) {
+         if(sessionOpen&&monitoring)leaderboard.frame(screen==CompletionDetector.LEADERBOARD,knownOther,
+             SystemClock.elapsedRealtime());
+@@ -47,7 +66,7 @@
+         if(sessionOpen && monitoring){long now=SystemClock.elapsedRealtime();screenTimings.state(state,now);performance.screen(state,now);if(streak!=null)streak.screen(state.name(),now);}
+     }
+     static synchronized void screenWork(ScreenStateTiming.Work work,long ms) {
+-        if(sessionOpen && monitoring)screenTimings.work(work,ms);
++        if(sessionOpen && monitoring){screenTimings.work(work,ms);performance.work(work,ms);}
+     }
+     static synchronized void trayFrame(CatTrayRules.Reading tray) {
+         if(sessionOpen && monitoring){screenTimings.trayFrame(tray.state);performance.tray(tray,SystemClock.elapsedRealtime());}
+@@ -62,15 +81,15 @@
+         if(sessionOpen&&monitoring&&tray.state==CatTrayRules.State.READY&&board==null)event("Ready tray "+tray.size+" but preflight grid locator failed");
+     }
+     private static int fixed(BoardAnalyzer.Result b){int n=0;if(b.fixedColumns!=null)for(int c:b.fixedColumns)if(c>=0)n++;return n;}
+-    static synchronized void puzzleStart(BoardAnalyzer.Result board,int speed){if(sessionOpen)performance.start(board.size,speed,board.trayDirect,fixed(board));}
++    static synchronized void puzzleStart(BoardAnalyzer.Result board,int speed){if(sessionOpen){performance.start(board.size,speed,board.trayDirect,fixed(board));performance.recording(ScreenCaptureService.recording());}}
+     static synchronized void preflightAccepted(BoardAnalyzer.Result board){if(sessionOpen)performance.preflight(fixed(board));}
+     static synchronized void puzzleScan(){if(sessionOpen)performance.scan();}
+     static synchronized void batch(int[] columns,int speed){if(sessionOpen)performance.batch(columns,speed);}
+     static synchronized void gesture(int speed,int outcome){if(sessionOpen)performance.gesture(speed,outcome);}
+     static synchronized void placementAnomaly(){if(sessionOpen)performance.anomaly();}
+-    static synchronized void puzzleCompleted(long ms){if(sessionOpen)performance.completed(ms);}
++    static synchronized void puzzleCompleted(long ms){if(sessionOpen){performance.completed(ms);savePerformance(true);}}
+     static synchronized void puzzleInterrupted(){if(sessionOpen)performance.interrupted();}
+-    static synchronized void freshFrame(long timestamp){if(sessionOpen&&monitoring)performance.fresh(timestamp,SystemClock.elapsedRealtime());}
++    static synchronized void freshFrame(long timestamp){if(sessionOpen&&monitoring){performance.fresh(timestamp,SystemClock.elapsedRealtime());performance.recording(ScreenCaptureService.recording());savePerformance(false);}}
+     static synchronized void captureMiss(){if(sessionOpen&&monitoring)performance.captureMiss();}
+     static synchronized void animation(boolean changed){if(sessionOpen)performance.animation(changed);}
+     private static long lastAdAttemptAt=-1;
+@@ -90,7 +109,7 @@
+         event("Foreground after ad action "+lastAdAttemptLabel+" ("+elapsed+" ms): "+
+             from+"/"+oldWindow+" -> "+to+"/"+newWindow);
+     }
+-    static synchronized void adResult(String label,boolean ok){if(sessionOpen&&monitoring)performance.adResult(label,ok,SystemClock.elapsedRealtime());}
++    static synchronized void adResult(String label,boolean ok){if(sessionOpen&&monitoring){performance.adResult(label,ok,SystemClock.elapsedRealtime());savePerformance(true);}}
+ 
+     static synchronized void trayResult(boolean direct) {
+         if(sessionOpen && monitoring)screenTimings.trayResult(direct);
+@@ -101,6 +120,7 @@
+     // Text only, app-private, bounded to recent decisions and timings. No
+     // previous-session screenshot, OCR text or reusable placement plan is stored.
+     static synchronized void checkpoint(Context context,int completed,String status) {
++        savePerformance(true);
+         if(!sessionOpen || !screenTimings.useful())return;
+         StringBuilder text=new StringBuilder("Run checkpoint: "+new java.util.Date()+"\n")
+             .append("Completed puzzles: ").append(completed).append("\n")
+@@ -124,6 +144,7 @@
+     private static final java.util.Map<String,Integer> reportNotices=new java.util.HashMap<>();
+     static synchronized void beginSession(Context context) {
+         previousRun=context.getSharedPreferences(HISTORY_PREFS,0).getString(HISTORY_KEY,"");
++        history=new PerformanceHistory(context,previousRun);lastPerformanceSave=-1;
+         streak=StreakStatistics.get(context);streak.end(SystemClock.elapsedRealtime());
+         try {streakVersion=context.getPackageManager().getPackageInfo(context.getPackageName(),0).versionName;}
+         catch(Exception ignored){streakVersion="unknown";}
+@@ -190,7 +211,7 @@
+         boolean next=sessionOpen && active;
+         if(monitoring && !next){screenTimings.state(ScreenStateTiming.State.IDLE,SystemClock.elapsedRealtime());performance.screen(ScreenStateTiming.State.IDLE,SystemClock.elapsedRealtime());}
+         else if(!monitoring && next)screenTimings.state(ScreenStateTiming.State.RECOGNIZING,SystemClock.elapsedRealtime());
+-        monitoring=next;
++        monitoring=next;if(!next)savePerformance(true);
+     }
+     static synchronized void endSession(Context context,int completed,String status) {
+         screenTimings.state(ScreenStateTiming.State.IDLE,SystemClock.elapsedRealtime());
+@@ -321,6 +342,9 @@
+         body.append(StreakStatistics.get(app).report(now)).append("\n");
+         body.append(screenTimings.report(now)).append("\n");
+         body.append(performance.report(now)).append("\n").append(leaderboard.report()).append("\n");
++        savePerformance(true);
++        body.append("\nPersistent detailed totals (v1.00 onward; last legacy checkpoint if recoverable):\n")
++            .append(history(app).selected(PerformanceHistory.ALL,sessionOpen?performance:null).report(now));
+         if(!previousRun.isEmpty())body.append("Previous saved overlay session (text only):\n").append(previousRun).append("\n");
+         body.append(boardPlan).append("\n").append(recognition).append("\nLast 10 completed puzzle timings:\n").append(timings.report()).append("\nRecent decisions:\n");
+         for(String e:events)body.append(e).append('\n');
+@@ -388,7 +412,7 @@
+         return files;
+     }
+     static File exportDirectory(Context c){return new File(c.getCacheDir(),"detective-exports");}
+-    static boolean validExportName(String name){return name!=null && name.matches("meowdoku-reports-[0-9]+\\.zip");}
++    static boolean validExportName(String name){return name!=null && name.matches("meowdoku-(reports|performance)-[0-9]+\\.zip");}
+     static synchronized boolean delete(Context c,String name) {
+         if(!validName(name))return false;
+         File f=new File(directory(c),name);
+@@ -396,6 +420,35 @@
+         Integer notice=reportNotices.remove(name);
+         if(notice!=null && session!=null)session.discard(notice);
+         return true;
++    }
++    static synchronized void sharePerformance(Context context){
++        final Context app=context.getApplicationContext();
++        final long now=SystemClock.elapsedRealtime();
++        savePerformance(true);
++        StringBuilder b=new StringBuilder("Meowdoku Helper performance report\nCaptured at: "+new java.util.Date()+"\n")
++            .append(VerificationStatistics.get(app).report()).append("\n").append(StreakStatistics.get(app).report(now));
++        if(sessionOpen)b.append("\nCurrent session:\n").append(performance.report(now)).append(screenTimings.report(now)).append(leaderboard.report()).append("\n").append(timings.report());
++        b.append("\nPrevious session:\n").append(history(app).selected(PerformanceHistory.PREVIOUS,sessionOpen?performance:null).report(now))
++         .append("\nAll recorded detail (since v1.00; at most one recovered older checkpoint, rounded averages):\n")
++         .append(history(app).selected(PerformanceHistory.ALL,sessionOpen?performance:null).report(now));
++        final String report=b.toString();
++        writer.execute(()->{
++            try{
++                File dir=exportDirectory(app);if(!dir.isDirectory()&&!dir.mkdirs())throw new java.io.IOException("Cannot create export directory");
++                File file=new File(dir,"meowdoku-performance-"+System.currentTimeMillis()+".zip");
++                try(ZipOutputStream z=new ZipOutputStream(new FileOutputStream(file))){
++                    z.putNextEntry(new ZipEntry("performance.txt"));z.write(report.getBytes(StandardCharsets.UTF_8));z.closeEntry();
++                }
++                new android.os.Handler(android.os.Looper.getMainLooper()).post(()->{
++                    Uri uri=Uri.parse("content://"+app.getPackageName()+".diagnostics/"+file.getName());
++                    Intent intent=new Intent(Intent.ACTION_SEND).setType("application/zip").putExtra(Intent.EXTRA_STREAM,uri)
++                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
++                    intent.setClipData(android.content.ClipData.newRawUri("Performance report",uri));
++                    try{app.startActivity(Intent.createChooser(intent,"Share performance report").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));}
++                    catch(RuntimeException e){android.widget.Toast.makeText(app,"Unable to share performance report",android.widget.Toast.LENGTH_SHORT).show();}
++                });
++            }catch(Exception e){new android.os.Handler(android.os.Looper.getMainLooper()).post(()->android.widget.Toast.makeText(app,"Unable to export performance report",android.widget.Toast.LENGTH_SHORT).show());}
++        });
+     }
+     static boolean share(Context c) {
+         final File[] files;
+--- a/app/src/main/java/com/meowdoku/helper/MainActivity.java
++++ b/app/src/main/java/com/meowdoku/helper/MainActivity.java
+@@ -326,7 +326,7 @@
+         new AlertDialog.Builder(this).setTitle("Reset performance statistics?")
+             .setMessage("The lifetime puzzle count, unassisted record and saved reports will be kept.")
+             .setNegativeButton("Cancel",null).setPositiveButton("Reset",(d,w)->{
+-                if(!CatOverlayService.runActive()){VerificationStatistics.get(this).reset();toast("Performance statistics reset.");}
++                if(!CatOverlayService.runActive()){VerificationStatistics.get(this).reset();DiagnosticReport.resetPerformance(this);toast("Performance statistics reset.");}
+                 else toast("Stop the current run first.");
+             }).show();
+     }
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/PanelAdRules.java
+@@ -0,0 +1,50 @@
++package com.meowdoku.helper;
++import java.util.List;
++import java.util.function.IntBinaryOperator;
++
++/** Embedded, landscape-shaped commercial panel. Match its explicit Close
++ * control against the panel's own text and dark button, not screen corners.
++ * Never select the destination button or presume arbitrary artwork is an ad. */
++final class PanelAdRules {
++    static final String CLOSE="embedded-panel-close";
++    static boolean target(AdExitRules.Target t){return t!=null&&CLOSE.equals(t.label);}
++    static boolean evidence(List<AdExitRules.Caption> captions,int w,int h){
++        if(w<300||h<300)return false;
++        boolean brand=false,cta=false,disclosure=false;
++        for(AdExitRules.Caption c:captions){
++            String t=AdExitRules.normalize(c.text).replace(" ","");
++            if(t.contains("leovegas"))brand=true;
++            if(t.equals("playhere"))cta=true;
++            if(t.contains("igaming")||t.contains("playresponsibly")||t.contains("tigerng")||t.contains("ourgames")||t.contains("nowhereelse"))disclosure=true;
++        }
++        return brand&&cta&&disclosure;
++    }
++    static AdExitRules.Target choose(List<AdExitRules.Caption> captions,int w,int h,IntBinaryOperator pixel){
++        if(!evidence(captions,w,h)||pixel==null)return null;
++        AdExitRules.Caption brand=null,cta=null;
++        for(AdExitRules.Caption c:captions){
++            String t=AdExitRules.normalize(c.text).replace(" ","");
++            if(t.contains("leovegas"))brand=c;
++            if(t.equals("playhere"))cta=c;
++        }
++        if(brand==null||cta==null||cta.top<=brand.bottom)return null;
++        for(AdExitRules.Caption c:captions){
++            String t=AdExitRules.normalize(c.text);
++            if(!t.matches("^(?:[x×✕✖]\\s*)?close$"))continue;
++            if(c.accessible||c.left<0||c.top<0||c.right>w||c.bottom>h||c.right<=c.left||c.bottom<=c.top)continue;
++            if(c.right-c.left>w*.22||c.bottom-c.top>h*.055||c.bottom>brand.top+h*.01||
++                brand.top-c.bottom>h*.12||Math.abs(c.left-brand.left)>w*.16||c.right>cta.right+w*.1)continue;
++            int dark=0,light=0,total=0;
++            for(int y=0;y<7;y++)for(int x=0;x<18;x++){
++                int p=pixel.applyAsInt(c.left+(int)((x+.5)*(c.right-c.left)/18),c.top+(int)((y+.5)*(c.bottom-c.top)/7));
++                int r=(p>>16)&255,g=(p>>8)&255,b=p&255;
++                if(Math.max(r,Math.max(g,b))<115)dark++;
++                if(Math.min(r,Math.min(g,b))>175)light++;
++                total++;
++            }
++            if(dark<total*.30||light<total*.035)continue;
++            return new AdExitRules.Target(CLOSE,(c.left+c.right)*.5f,(c.top+c.bottom)*.5f,w,h,85,"verified-embedded-panel");
++        }
++        return null;
++    }
++}
+--- a/app/src/main/java/com/meowdoku/helper/PerformanceDiagnostics.java
++++ b/app/src/main/java/com/meowdoku/helper/PerformanceDiagnostics.java
+@@ -7,6 +7,10 @@
+  * A completed gesture is NOT necessarily an accepted game placement. */
+ final class PerformanceDiagnostics {
+     private final long[][] sizes=new long[13][9], speeds=new long[7][11];
++    private final long[] fastest=new long[13];
++    private final long[] recordingSolveCount=new long[2],recordingSolveMs=new long[2];
++    private final long[] workCalls=new long[ScreenStateTiming.Work.values().length],workMs=new long[ScreenStateTiming.Work.values().length];
++    private boolean recordedPuzzle;
+     private final LinkedHashMap<String,long[]> ads=new LinkedHashMap<>();
+     private long trayPartial,trayCompletedFrames,trayUnusual,loadingSince=-1,loadingTime,loadingRuns;
+     private long prepareAttempts,prepareSuccess,prepareMs,preparedUsed,preparedRejected;
+@@ -49,8 +53,10 @@
+     void start(int n,int multiplier,boolean trayDirect,int fixed){
+         interrupted();
+         size=n;speed=PlacementSpeedRules.clamp(multiplier);initial=fixed;direct=trayDirect;
+-        scans=0;mixed=false;plannedRows=0;
+-    }
++        scans=0;mixed=false;plannedRows=0;recordedPuzzle=false;
++    }
++    void work(ScreenStateTiming.Work kind,long ms){workCalls[kind.ordinal()]++;workMs[kind.ordinal()]+=Math.max(0,ms);}
++    void recording(boolean recording){if(size>0&&recording)recordedPuzzle=true;}
+     void scan(){if(size>0)scans++;}
+     void preflight(int fixed){if(size>0){initial=fixed;}}
+     void batch(int[] columns,int multiplier){
+@@ -72,6 +78,8 @@
+     void completed(long ms) {
+         if(size<7 || size>12)return;
+         long[] a=sizes[size];a[4]++;a[5]+=Math.max(0,ms);if(direct)a[6]++;if(initial>0)a[7]++;a[8]+=initial;
++        long time=Math.max(0,ms);if(time>0&&(fastest[size]==0||time<fastest[size]))fastest[size]=time;
++        int recording=recordedPuzzle?1:0;recordingSolveCount[recording]++;recordingSolveMs[recording]+=time;
+         if(mixed)mixedCompleted++;
+         else {
+             long[] b=speeds[speed];b[5]++;b[6]+=Math.max(0,ms);b[7]+=Math.max(0,size-initial);b[9]+=scans;
+@@ -124,7 +132,7 @@
+         final long[][] sizes,speeds;
+         final java.util.Map<String,long[]> ads;
+         final long solved,cats,solveMs,anomalies,adEpisodes,adMs,adPartial,adWaitMs,adActiveMs,fresh,misses,duplicates,loadingRuns,loadingTime,prepareAttempts,prepareSuccess,preparedUsed,preparedRejected;
+-        final long[] trayPatterns;
++        final long[] trayPatterns,fastest,recordingSolveCount,recordingSolveMs,workCalls,workMs;
+         Snapshot(PerformanceDiagnostics p,long now){
+             sizes=copy(p.sizes);speeds=copy(p.speeds);ads=new java.util.LinkedHashMap<>();
+             for(java.util.Map.Entry<String,long[]> e:p.ads.entrySet())ads.put(e.getKey(),e.getValue().clone());
+@@ -136,11 +144,90 @@
+             adActiveMs=p.adActiveMs+(p.adSince>=0&&p.adActive?Math.max(0,now-p.adPhaseSince):0);
+             fresh=p.fresh;misses=p.misses;duplicates=p.duplicates;loadingRuns=p.loadingRuns;loadingTime=p.loadingTime;
+             prepareAttempts=p.prepareAttempts;prepareSuccess=p.prepareSuccess;preparedUsed=p.preparedUsed;preparedRejected=p.preparedRejected;
+-            trayPatterns=p.trayPatterns.clone();
++            trayPatterns=p.trayPatterns.clone();fastest=p.fastest.clone();
++            recordingSolveCount=p.recordingSolveCount.clone();recordingSolveMs=p.recordingSolveMs.clone();workCalls=p.workCalls.clone();workMs=p.workMs.clone();
+         }
+         private static long[][] copy(long[][] src){long[][] out=new long[src.length][];for(int i=0;i<src.length;i++)out[i]=src[i].clone();return out;}
+     }
+     Snapshot snapshot(long now){return new Snapshot(this,now);}
++    // Only finalized counters are persisted, not live elapsed-realtime clocks,
++    // screenshots, action targets or partially completed placements.
++    private long[] scalarTotals(){return new long[]{trayPartial,trayCompletedFrames,trayUnusual,loadingTime,loadingRuns,
++        prepareAttempts,prepareSuccess,prepareMs,preparedUsed,preparedRejected,fresh,duplicates,misses,intervals,intervalMs,
++        animationChanges,animationSuppressed,adEpisodes,adMs,adPartial,adWaitMs,adActiveMs,unresolved,aborted,mixedCompleted,unknownLocatorMiss};}
++    private void setScalars(long[] v){int i=0;
++        trayPartial=v[i++];trayCompletedFrames=v[i++];trayUnusual=v[i++];loadingTime=v[i++];loadingRuns=v[i++];
++        prepareAttempts=v[i++];prepareSuccess=v[i++];prepareMs=v[i++];preparedUsed=v[i++];preparedRejected=v[i++];
++        fresh=v[i++];duplicates=v[i++];misses=v[i++];intervals=v[i++];intervalMs=v[i++];animationChanges=v[i++];animationSuppressed=v[i++];
++        adEpisodes=v[i++];adMs=v[i++];adPartial=v[i++];adWaitMs=v[i++];adActiveMs=v[i++];unresolved=v[i++];aborted=v[i++];mixedCompleted=v[i++];unknownLocatorMiss=v[i++];
++    }
++    private static void add(long[] a,long[] b){for(int i=0;i<a.length;i++)a[i]+=b[i];}
++    void merge(PerformanceDiagnostics p){
++        for(int i=0;i<sizes.length;i++){add(sizes[i],p.sizes[i]);if(p.fastest[i]>0&&(fastest[i]==0||p.fastest[i]<fastest[i]))fastest[i]=p.fastest[i];}
++        for(int i=0;i<speeds.length;i++)add(speeds[i],p.speeds[i]);
++        add(trayPatterns,p.trayPatterns);add(recordingSolveCount,p.recordingSolveCount);add(recordingSolveMs,p.recordingSolveMs);add(workCalls,p.workCalls);add(workMs,p.workMs);
++        for(java.util.Map.Entry<String,long[]> e:p.ads.entrySet())add(ad(e.getKey()),e.getValue());
++        long[] scalars=scalarTotals();add(scalars,p.scalarTotals());setScalars(scalars);
++    }
++    boolean useful(){Snapshot s=snapshot(0);return s.solved>0||s.fresh>0||s.adEpisodes>0||!s.ads.isEmpty();}
++    private static void writeArray(java.io.DataOutputStream o,long[] values)throws java.io.IOException{for(long v:values)o.writeLong(v);}
++    private static void readArray(java.io.DataInputStream in,long[] values)throws java.io.IOException{
++        for(int i=0;i<values.length;i++){values[i]=in.readLong();if(values[i]<0)throw new java.io.IOException("Negative counter");}
++    }
++    String encode(){
++        try {
++            java.io.ByteArrayOutputStream b=new java.io.ByteArrayOutputStream();
++            try(java.io.DataOutputStream o=new java.io.DataOutputStream(b)){
++                o.writeInt(100);for(long[] a:sizes)writeArray(o,a);for(long[] a:speeds)writeArray(o,a);
++                writeArray(o,fastest);writeArray(o,trayPatterns);writeArray(o,recordingSolveCount);writeArray(o,recordingSolveMs);writeArray(o,workCalls);writeArray(o,workMs);
++                writeArray(o,scalarTotals());o.writeInt(ads.size());
++                for(java.util.Map.Entry<String,long[]> e:ads.entrySet()){o.writeUTF(e.getKey());writeArray(o,e.getValue());}
++            }
++            return java.util.Base64.getEncoder().encodeToString(b.toByteArray());
++        }catch(java.io.IOException ex){throw new IllegalStateException(ex);}
++    }
++    static PerformanceDiagnostics decode(String encoded){
++        PerformanceDiagnostics p=new PerformanceDiagnostics();
++        if(encoded==null||encoded.isEmpty()||encoded.length()>100000)return p;
++        try(java.io.DataInputStream in=new java.io.DataInputStream(new java.io.ByteArrayInputStream(java.util.Base64.getDecoder().decode(encoded)))){
++            if(in.readInt()!=100)throw new java.io.IOException("Wrong counter format");
++            for(long[] a:p.sizes)readArray(in,a);for(long[] a:p.speeds)readArray(in,a);
++            readArray(in,p.fastest);readArray(in,p.trayPatterns);readArray(in,p.recordingSolveCount);readArray(in,p.recordingSolveMs);readArray(in,p.workCalls);readArray(in,p.workMs);
++            long[] v=p.scalarTotals();readArray(in,v);p.setScalars(v);
++            int n=in.readInt();if(n<0||n>25)throw new java.io.IOException("Invalid ad count");
++            for(int i=0;i<n;i++){String name=in.readUTF();if(name.length()>100)throw new java.io.IOException("Invalid ad name");readArray(in,p.ad(name));}
++            if(in.available()!=0)throw new java.io.IOException("Unexpected counter data");return p;
++        }catch(java.io.IOException|IllegalArgumentException e){return new PerformanceDiagnostics();}
++    }
++    // Older builds retained exactly one textual checkpoint. Restore only that
++    // checkpoint once; historical means were rounded, and fastest times unknown.
++    static PerformanceDiagnostics legacy(String report){
++        PerformanceDiagnostics p=new PerformanceDiagnostics();
++        if(report==null||!report.contains("Extended session performance"))return p;
++        try{
++            java.util.regex.Matcher m=java.util.regex.Pattern.compile("(?m)^([7-9]|1[012])x\\1: (.+)$").matcher(report);
++            while(m.find()){
++                int n=Integer.parseInt(m.group(1));String[] fields=m.group(2).split(" / ");
++                if(fields.length!=9)continue;
++                for(int i=0;i<9;i++){if(!fields[i].equals("n/a"))p.sizes[n][i]=Long.parseLong(fields[i]);}
++                p.sizes[n][5]*=p.sizes[n][4];
++            }
++            m=java.util.regex.Pattern.compile("(?m)^([1-6])x: (.+)$").matcher(report);
++            while(m.find()){
++                int n=Integer.parseInt(m.group(1));String[] fields=m.group(2).split(" / ");
++                if(fields.length!=11)continue;
++                for(int i=0;i<11;i++){if(!fields[i].equals("n/a"))p.speeds[n][i]=Long.parseLong(fields[i]);}
++                p.speeds[n][6]*=p.speeds[n][5];
++            }
++            m=java.util.regex.Pattern.compile("Ad episodes with observed exit=(\\d+); mean episode ms=([0-9]+|n/a); interrupted=(\\d+); waiting/probing ms=(\\d+); active dispatch ms=(\\d+)").matcher(report);
++            if(m.find()){p.adEpisodes=Long.parseLong(m.group(1));p.adMs=p.adEpisodes*(m.group(2).equals("n/a")?0:Long.parseLong(m.group(2)));p.adPartial=Long.parseLong(m.group(3));p.adWaitMs=Long.parseLong(m.group(4));p.adActiveMs=Long.parseLong(m.group(5));}
++            m=java.util.regex.Pattern.compile("(?m)^([^:\\n]{1,90}): \\[([0-9]+), ([0-9]+), ([0-9]+), ([0-9]+)\\]$").matcher(report);
++            while(m.find()){long[] a=p.ad(m.group(1));for(int i=0;i<4;i++)a[i]=Long.parseLong(m.group(i+2));}
++            m=java.util.regex.Pattern.compile("Analyzed fresh image reads=(\\d+); identical consecutive image timestamp=(\\d+); missing reads=(\\d+)").matcher(report);
++            if(m.find()){p.fresh=Long.parseLong(m.group(1));p.duplicates=Long.parseLong(m.group(2));p.misses=Long.parseLong(m.group(3));}
++        }catch(RuntimeException ex){return new PerformanceDiagnostics();}
++        return p;
++    }
+     private static String mean(long total,long count){return count==0?"n/a":Long.toString(total/count);}
+     String report(long now) {
+         StringBuilder b=new StringBuilder("Extended session performance (v0.75):\n");
+@@ -181,6 +268,10 @@
+         b.append("Analyzed fresh image reads=").append(fresh).append("; identical consecutive image timestamp=").append(duplicates)
+             .append("; missing reads=").append(misses).append("; mean interval between analyzed reads ms=").append(mean(intervalMs,intervals)).append('\n');
+         b.append("Animation changes=").append(animationChanges).append("; redundant changes suppressed=").append(animationSuppressed).append('\n');
++        for(ScreenStateTiming.Work kind:ScreenStateTiming.Work.values())b.append(kind).append(" mean ms: ").append(mean(workMs[kind.ordinal()],workCalls[kind.ordinal()])).append(" (").append(workCalls[kind.ordinal()]).append(" calls)\n");
++        b.append("Fastest verified solve ms by size (0 = unknown): ").append(Arrays.toString(fastest)).append('\n');
++        b.append("Recorded vs non-recorded puzzles: ").append(recordingSolveCount[1]).append(" / ").append(recordingSolveCount[0])
++            .append("; mean ms: ").append(mean(recordingSolveMs[1],recordingSolveCount[1])).append(" / ").append(mean(recordingSolveMs[0],recordingSolveCount[0])).append('\n');
+         return b.toString();
+     }
+ }
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/PerformanceHistory.java
+@@ -0,0 +1,37 @@
++package com.meowdoku.helper;
++import android.content.Context;
++import android.content.SharedPreferences;
++
++/** Persist a finalized per-overlay snapshot and a cumulative snapshot in one
++ * preference transaction. Replacing the same run never adds it twice. */
++final class PerformanceHistory {
++    static final int CURRENT=0,PREVIOUS=1,ALL=2;
++    private static final String PREFS="performance-history-v100";
++    private final SharedPreferences prefs;
++    private PerformanceDiagnostics base,previous;
++    PerformanceHistory(Context context,String legacy){
++        prefs=context.getSharedPreferences(PREFS,Context.MODE_PRIVATE);
++        if(!prefs.getBoolean("initialized",false)){
++            PerformanceDiagnostics recovered=PerformanceDiagnostics.legacy(legacy);
++            prefs.edit().putBoolean("initialized",true).putString("last",recovered.encode()).putString("all",recovered.encode()).apply();
++        }
++        base=read("all");previous=read("last");
++    }
++    private PerformanceDiagnostics read(String key){return PerformanceDiagnostics.decode(prefs.getString(key,""));}
++    PerformanceDiagnostics total(PerformanceDiagnostics active){
++        PerformanceDiagnostics out=new PerformanceDiagnostics();out.merge(base);if(active!=null)out.merge(active);return out;
++    }
++    void save(PerformanceDiagnostics active){
++        if(active==null||!active.useful())return;
++        prefs.edit().putString("last",active.encode()).putString("all",total(active).encode()).apply();
++    }
++    PerformanceDiagnostics selected(int scope,PerformanceDiagnostics active){
++        if(scope==ALL)return active==null?read("all"):total(active);
++        if(scope==PREVIOUS)return active==null?read("last"):previous;
++        return active==null?new PerformanceDiagnostics():active;
++    }
++    void reset(){
++        base=new PerformanceDiagnostics();previous=new PerformanceDiagnostics();
++        prefs.edit().clear().putBoolean("initialized",true).apply();
++    }
++}
+--- a/app/src/main/java/com/meowdoku/helper/PuzzleTiming.java
++++ b/app/src/main/java/com/meowdoku/helper/PuzzleTiming.java
+@@ -7,6 +7,7 @@
+     private final long start,preflightStart;
+     private long recognition,math,firstStart=-1,firstEnd=-1,batchStart=-1,batchEnd=-1;
+     private int scans;
++    private long pauseSince=-1,pausedMs;
+     PuzzleTiming(int size,long started,long now,long recognition,long math) {
+         this.size=size;start=started<0?now:Math.min(started,now);preflightStart=now;
+         scan(recognition,math);
+@@ -21,15 +22,17 @@
+     private static String duration(long from,long to) {
+         return from<0 || to<from?"n/a":(to-from)+" ms";
+     }
+-    long elapsed(long now){return Math.max(0,now-start);}
++    void pause(long now){if(pauseSince<0)pauseSince=now;}
++    void resume(long now){if(pauseSince>=0){pausedMs+=Math.max(0,now-pauseSince);pauseSince=-1;}}
++    long elapsed(long now){return Math.max(0,now-start-pausedMs);}
+     String completed(long now) {
+         return size+"x"+size+" | verified scans="+scans+
+             " | board recognition="+recognition+" ms | math solver="+math+" ms"+
+             " | preflight="+duration(preflightStart,firstStart>=0?firstStart:batchStart)+
+             " | first-cat verification="+duration(firstStart,firstEnd)+
+             " | remaining placement="+duration(batchStart>=0?batchStart:firstEnd,batchEnd)+
+-            " | completion verification="+duration(batchEnd,now)+
+-            " | total (first recognition to verified completion)="+duration(start,now);
++            " | completion verification="+duration(batchEnd,now-pausedMs)+
++            " | total (first recognition to verified completion)="+elapsed(now)+" ms";
+     }
+     static final class History {
+         private final ArrayDeque<String> recent=new ArrayDeque<>();
+--- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
++++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+@@ -42,7 +42,7 @@
+     // copying pixels, and recheck the same game window/epoch after downscale.
+     // Redirection, hidden capture, or unsettled window => no video frame.
+     private int recordingWindow(){
+-        if(recorder==null||!recorder.wantsFrame())return -1;
++        if(recorder==null||!recorder.wantsFrame()||reader==null||((reader.getWidth()>reader.getHeight())!=(recorder.width()>recorder.height())))return -1;
+         int window=AutoPlaceService.gameWindowId();
+         return recordingGate.allow(window,AutoPlaceService.adForegroundEpoch(),captureVisible,now())?window:-1;
+     }
+@@ -84,6 +84,7 @@
+     private boolean lightweightAdProbe,fastBadgeProbe,playoutProbe,completionMonitor,scopedAdConfirmation;
+     private int capturedW,capturedH;
+     private boolean captureVisible=true,mappingReady;
++    private long geometryEpoch=0;
+     private static long nextAdCaptureEpoch;
+     private long adCaptureEpoch=++nextAdCaptureEpoch;
+     private AdExitRules.Evidence adFrameEvidence;
+@@ -118,7 +119,7 @@
+         if(plan!=null){preparedTray=plan;preparedAt=now();}
+     }
+ 
+-    private boolean verificationRelocate;
++    private boolean verificationRelocate,verificationQuickCompletion;
+     private long firstCatReserveUntil=-1;
+     private ImageReader firstCatReader;
+     private android.graphics.Rect firstCatBounds;
+@@ -154,11 +155,11 @@
+         return active!=null && !active.finished && active.verificationCallback!=null;
+     }
+ 
+-    public static boolean requestVerification(BoardAnalyzer.Result previous, boolean preflight, boolean firstCat,
++    public static boolean requestVerification(BoardAnalyzer.Result previous, boolean preflight, boolean firstCat,boolean quickCompletion,
+             ScreenCheck cb) {
+         ScreenCaptureService a=active;
+         if(a==null || a.finished || a.busy || a.reader==null || !AutoPlaceService.gameVisible()) return false;
+-        a.verificationBoard=previous; a.verificationRelocate=preflight;
++        a.verificationBoard=previous; a.verificationRelocate=preflight;a.verificationQuickCompletion=quickCompletion;
+         // A reserved frame was produced after we emptied the queue immediately
+         // before the first gesture. Ordinary retries still require a fresh queue.
+         boolean reserved=firstCat && a.firstCatReserved();
+@@ -184,6 +185,7 @@
+         else if(HomeScreenRules.isHome(detection.target))DiagnosticReport.screenState(ScreenStateTiming.State.HOME);
+         else if(detection.visible || detection.target!=null)DiagnosticReport.screenState(ScreenStateTiming.State.AD);
+         else if(screen==CatTrayRules.LOADING_SCREEN)DiagnosticReport.screenState(ScreenStateTiming.State.LOADING);
++        else if(screen==CompletionDetector.WAITING_ANIMATION)DiagnosticReport.screenState(ScreenStateTiming.State.NAVIGATION);
+         else if(screen==FrameRecoveryRules.FRAME_UNAVAILABLE)DiagnosticReport.screenState(ScreenStateTiming.State.CAPTURE_WAIT);
+         else DiagnosticReport.screenState(ScreenStateTiming.State.UNKNOWN);
+         if(cb!=null) cb.accept(detection.lastChance?CompletionDetector.LAST_CHANCE:screen,board,detection);
+@@ -240,6 +242,7 @@
+         else if(HomeScreenRules.isHome(detection.target))DiagnosticReport.screenState(ScreenStateTiming.State.HOME);
+         else if(detection.visible || detection.target!=null)DiagnosticReport.screenState(ScreenStateTiming.State.AD);
+         else if(screen==CatTrayRules.LOADING_SCREEN)DiagnosticReport.screenState(ScreenStateTiming.State.LOADING);
++        else if(screen==CompletionDetector.WAITING_ANIMATION)DiagnosticReport.screenState(ScreenStateTiming.State.NAVIGATION);
+         else if(screen==FrameRecoveryRules.FRAME_UNAVAILABLE)DiagnosticReport.screenState(ScreenStateTiming.State.CAPTURE_WAIT);
+         else DiagnosticReport.screenState(ScreenStateTiming.State.UNKNOWN);
+         if(cb!=null) cb.accept(detection.lastChance?CompletionDetector.LAST_CHANCE:screen,board,detection);
+@@ -274,7 +277,7 @@
+     private static ScreenCaptureService active;
+     public static boolean uiActionsAllowed() {
+         ScreenCaptureService a=active;
+-        if(a==null || a.finished || !a.mappingReady || !a.captureVisible) return false;
++        if(a==null || a.finished || !a.mappingReady || !a.captureVisible || !a.displayMatchesReader()) return false;
+         return a.mappedBounds==null || a.mappedBounds.equals(AutoPlaceService.gameBounds());
+     }
+     private boolean prepareOnly;
+@@ -325,6 +328,54 @@
+         r.setOnImageAvailableListener(source -> {
+             if(!awaitingFrame && !finished && reader==source && !firstCatReserved()) drainForDiagnostics();
+         },handler);
++    }
++
++    private DisplayMetrics realDisplayMetrics(){
++        DisplayMetrics m=new DisplayMetrics();
++        ((WindowManager)getSystemService(WINDOW_SERVICE)).getDefaultDisplay().getRealMetrics(m);return m;
++    }
++    private boolean displayMatchesReader(){
++        ImageReader r=reader;if(r==null)return false;
++        try{DisplayMetrics m=realDisplayMetrics();return r.getWidth()==m.widthPixels&&r.getHeight()==m.heightPixels;}
++        catch(RuntimeException e){return false;}
++    }
++    private void invalidateGeometry(){
++        geometryEpoch++;mappingReady=false;mappedBounds=null;clearFirstCatReserve();
++        adCaptureEpoch=++nextAdCaptureEpoch;adFrameEvidence=null;recordingGate.reset();
++        unknownFrames.reset();clearPreparedTray();lastLoadingAt=-1;
++    }
++    // Resize the existing MediaProjection virtual display, not the projection
++    // itself. The real display geometry is authoritative, not the ad aspect ratio.
++    private boolean syncDisplayGeometry(){
++        if(reader==null||display==null||finished)return false;
++        DisplayMetrics m=realDisplayMetrics();
++        if(m.widthPixels<=0||m.heightPixels<=0)return false;
++        if(reader.getWidth()==m.widthPixels&&reader.getHeight()==m.heightPixels)return true;
++        invalidateGeometry();
++        ImageReader previous=reader,next=null;
++        try{
++            next=ImageReader.newInstance(m.widthPixels,m.heightPixels,PixelFormat.RGBA_8888,2);
++            listen(next);
++            display.setSurface(null);
++            display.resize(m.widthPixels,m.heightPixels,m.densityDpi);
++            display.setSurface(next.getSurface());reader=next;next=null;readerRefreshes++;
++            previous.close();
++            DiagnosticReport.event("Rotation recovery: resized existing projection to "+m.widthPixels+"x"+m.heightPixels+"; fresh geometry required");
++            updateDiagnosticCaptureState();return true;
++        }catch(RuntimeException|OutOfMemoryError ex){
++            try{display.setSurface(previous.getSurface());}catch(RuntimeException ignored){}
++            DiagnosticReport.event("Rotation recovery: resize deferred: "+ex.getClass().getSimpleName());return false;
++        }finally{if(next!=null)try{next.close();}catch(RuntimeException ignored){}}
++    }
++    @Override public void onConfigurationChanged(android.content.res.Configuration config){
++        super.onConfigurationChanged(config);
++        if(display!=null&&!finished){invalidateGeometry();syncDisplayGeometry();}
++    }
++    private boolean currentGeometry(long epoch){
++        if(finished)return false;
++        if(epoch==geometryEpoch&&captureVisible&&displayMatchesReader())return true;
++        clearPreparedTray();mappingReady=false;
++        report(FrameRecoveryRules.NO_FRAME+". Capture geometry changed during recognition.");return false;
+     }
+ 
+     // Android permits swapping the backing Surface of the existing virtual
+@@ -447,9 +498,10 @@
+                 }
+                 @Override public void onCapturedContentResize(int width,int height) {
+                     if(capturedW!=width || capturedH!=height) {
+-                        recordingGate.reset();
+-                        capturedW=width;capturedH=height;mappingReady=false;clearFirstCatReserve();
+-                        adCaptureEpoch=++nextAdCaptureEpoch;adFrameEvidence=null;
++                        int oldW=capturedW,oldH=capturedH;capturedW=width;capturedH=height;
++                        invalidateGeometry();
++                        DiagnosticReport.event("Captured content resized: "+oldW+"x"+oldH+" -> "+width+"x"+height);
++                        if(display!=null)syncDisplayGeometry();
+                     }
+                 }
+                 @Override public void onCapturedContentVisibilityChanged(boolean visible) {
+@@ -586,6 +638,7 @@
+             return;
+         }
+         if(!busy || !awaitingFrame)return;
++        if(!syncDisplayGeometry()){missingFrame("Waiting for resized display geometry");return;}
+         if(!captureVisible) {
+             mappingReady=false;
+             DiagnosticReport.event("Android reports selected capture not visible");
+@@ -635,6 +688,7 @@
+             long recordEpoch=AutoPlaceService.adForegroundEpoch();
+             recordRaw(raw,recordWindow,recordEpoch);
+             final Bitmap screenshot=storeCallback!=null?raw:normalizeCapture(raw);
++            final long frameGeometry=geometryEpoch;
+             // Record provenance for this newly acquired, normalized image only.
+             // Replacing an ImageReader surface must not change the projection epoch.
+             AdExitRules.Scope scope=storeCallback==null?adScope():null;
+@@ -646,7 +700,7 @@
+             if(screenshot==null) {
+                 raw.recycle(); mappingReady=false;
+                 image.close();image=null;
+-                finish("Capture geometry could not be verified. Share Meowdoku fullscreen again."); return;
++                missingFrame("Capture geometry not ready"); return;
+             }
+             if(raw!=screenshot) raw.recycle();
+             if (storeCallback != null) {
+@@ -658,7 +712,7 @@
+                 new Thread(()->{
+                     try {
+                         AdExitDetector.Scan ad=AdExitDetector.inspectStore(screenshot);
+-                        handler.post(()->deliverStore(ad,window));
++                        handler.post(()->{if(currentGeometry(frameGeometry))deliverStore(ad,window);});
+                     } catch(Throwable e) {
+                         handler.post(()->deliverStore(null,window));
+                     } finally { screenshot.recycle(); }
+@@ -671,16 +725,29 @@
+                 image=null;
+                 awaitingFrame=false;
+                 final BoardAnalyzer.Result previous=verificationBoard;
+-                final boolean relocate=verificationRelocate;
++                final boolean relocate=verificationRelocate,quickCompletion=verificationQuickCompletion;
+                 new Thread(() -> {
+                     try {
+                         int screen=CompletionDetector.detect(screenshot);
+                         long recognitionStart=now();
+-                        boolean playable=screen==CompletionDetector.NONE && !CompletionDetector.dim(screenshot);
++                        boolean playable=screen==CompletionDetector.NONE && screenshot.getHeight()>screenshot.getWidth() && !CompletionDetector.dim(screenshot);
+                         CatTrayRules.Reading tray=playable && relocate?inspectTray(screenshot):CatTrayRules.Reading.NONE;
+                         if(tray.state==CatTrayRules.State.LOADING) {
+-                            handler.post(()->deliverVerification(CatTrayRules.LOADING_SCREEN,null,null));
++                            handler.post(()->{if(currentGeometry(frameGeometry))deliverVerification(CatTrayRules.LOADING_SCREEN,null,null);});
+                             return;
++                        }
++                        if(quickCompletion&&playable&&previous!=null){
++                            BoardAnalyzer.Result known=BoardAnalyzer.recheckKnown(screenshot,previous);
++                            if(known!=null){
++                                stampTiming(known,recognitionStart);
++                                handler.post(()->{if(currentGeometry(frameGeometry))deliverVerification(CompletionDetector.NONE,known,null);});return;
++                            }
++                            if(ScreenRecognitionRules.boardHint(screenshot.getWidth(),screenshot.getHeight(),screenshot::getPixel)){
++                                // A bounded cheaper probe while the board is visibly still
++                                // animating. It proves neither success nor a safe retry.
++                                DiagnosticReport.event("Completion probe: board animation; waiting for clean evidence");
++                                handler.post(()->{if(currentGeometry(frameGeometry))deliverVerification(CompletionDetector.WAITING_ANIMATION,null,null);});return;
++                            }
+                         }
+                         BoardAnalyzer.Result board=playable?
+                             (relocate && tray.state==CatTrayRules.State.READY?
+@@ -696,7 +763,7 @@
+                             if(previous!=null)DiagnosticReport.event("Known-board verification: "+(now()-recognitionStart)+" ms; "+(board==null?"no verified board":"board identified"));
+                             if((previous==null || relocate) && board!=null)DiagnosticReport.plan(screenshot,board);
+                         }
+-                        handler.post(() -> deliverVerification(screen,board,ad));
++                        handler.post(() -> {if(currentGeometry(frameGeometry))deliverVerification(screen,board,ad);});
+                     } catch (Throwable e) {
+                         android.util.Log.e("MeowdokuHelper", "Placement verification failed", e);
+                         handler.post(() -> deliverVerification(CompletionDetector.NONE,null,null));
+@@ -713,12 +780,12 @@
+                     try {
+                         if(fast) {
+                             AdExitDetector.Scan ad=playout?AdExitDetector.inspectPlayout(screenshot):AdExitDetector.inspectFastBadge(screenshot);
+-                            handler.post(()->deliverTransition(CompletionDetector.NONE,null,ad));
++                            handler.post(()->{if(currentGeometry(frameGeometry))deliverTransition(CompletionDetector.NONE,null,ad);});
+                             return;
+                         }
+                         Recognition result=recognize(screenshot,true,light,monitor);
+                         handler.post(() -> {
+-                            if(finished || transitionCallback==null)return;
++                            if(finished || transitionCallback==null||!currentGeometry(frameGeometry))return;
+                             if(monitor && !result.unchanged) {
+                                 if(result.screen==CompletionDetector.NONE && result.board==null)
+                                     unknownFrames.unknown(result.fingerprint,now());
+@@ -743,7 +810,7 @@
+                     if(result.board!=null && result.board.solution!=null) {
+                         if(diagnosticAllowed)DiagnosticReport.plan(screenshot,result.board);
+                         handler.post(()->{
+-                            if(finished || !busy)return;
++                            if(finished || !busy||!currentGeometry(frameGeometry))return;
+                             unknownFrames.reset();
+                             DiagnosticReport.leaderboardFrame(CompletionDetector.NONE,true);
+                             DiagnosticReport.screenState(ScreenStateTiming.State.PUZZLE);
+@@ -752,7 +819,7 @@
+                         return;
+                     }
+                     handler.post(()->{
+-                        if(finished || !busy)return;
++                        if(finished || !busy||!currentGeometry(frameGeometry))return;
+                         DiagnosticReport.leaderboardFrame(result.screen,result.screen>CompletionDetector.NONE||result.screen==CatTrayRules.LOADING_SCREEN);
+                         if(result.screen==CatTrayRules.LOADING_SCREEN) {
+                             unknownFrames.reset();
+@@ -829,7 +896,7 @@
+         } finally {DiagnosticReport.screenWork(ScreenStateTiming.Work.BOARD_ANALYSIS,now()-started);}
+     }
+     private static boolean knownAd(AdExitDetector.Scan ad) {
+-        return ad!=null && (ad.fastBadge!=null || ad.rapidBadge!=null || ad.rapidCountdown || ad.rapidWrapper || ad.labeledNext!=null || ad.busPlayable ||
++        return ad!=null && (ad.panelEvidence || ad.fastBadge!=null || ad.rapidBadge!=null || ad.rapidCountdown || ad.rapidWrapper || ad.labeledNext!=null || ad.busPlayable ||
+             ad.playoutCard || ad.circleSkip!=null || RetailCarouselRules.stage(ad.captions,ad.width,ad.height)!=0 ||
+             CompactAdRules.endCardEvidence(ad.captions,ad.width,ad.height,ad.cross,ad.compactEndCard) || AdExitRules.hasEvidence(ad.captions,ad.width,ad.height) ||
+             AdExitRules.cornerAdCross(ad.captions,ad.width,ad.height,ad.cross)!=null ||
+@@ -842,6 +909,9 @@
+     }
+     private Recognition recognize(Bitmap frame,boolean lookForAd,boolean preferAd,boolean continuous) {
+         Recognition out=new Recognition();
++        if(frame.getWidth()>=frame.getHeight()){
++            if(lookForAd)out.ad=inspectAd(frame);return out;
++        }
+         long started=now();
+         // Completion and warning checks remain authoritative. The sparse
+         // puzzle hint is a scheduling hint, not a new solver or tap rule.
+--- /dev/null
++++ b/tests/Version100Test.java
+@@ -0,0 +1,35 @@
++package com.meowdoku.helper;
++import java.util.*;
++public final class Version100Test {
++    static void check(boolean ok,String why){if(!ok)throw new AssertionError(why);}
++    static AdExitRules.Caption c(String t,int l,int top,int r,int b){return new AdExitRules.Caption(t,l,top,r,b,false,false);}
++    public static void main(String[] args){
++        PerformanceDiagnostics p=new PerformanceDiagnostics();
++        p.start(10,6,true,0);p.recording(true);p.completed(7000);
++        p.start(10,6,true,1);p.completed(5000);
++        p.screen(ScreenStateTiming.State.AD,1000);p.adAttempt("close",1100);p.adResult("close",true,1200);p.screen(ScreenStateTiming.State.PUZZLE,2000);
++        p.work(ScreenStateTiming.Work.BOARD_ANALYSIS,200);p.fresh(1,1000);
++        PerformanceDiagnostics restored=PerformanceDiagnostics.decode(p.encode());
++        var a=restored.snapshot(2000);
++        check(a.solved==2&&a.cats==19&&a.fastest[10]==5000&&a.solveMs==12000,"Durable counters and fastest");
++        check(a.recordingSolveCount[1]==1&&a.recordingSolveMs[1]==7000&&a.workCalls[2]==1,"Recording and work split");
++        check(a.adEpisodes==1&&a.ads.get("close")[3]==1,"Durable ad counts");
++        var combined=new PerformanceDiagnostics();combined.merge(restored);combined.merge(p);
++        check(combined.snapshot(2000).solved==4&&combined.snapshot(2000).fastest[10]==5000,"Aggregate without adding fastest");
++        var old=PerformanceDiagnostics.legacy("Extended session performance\n9x9: 2 / 0 / 0 / 0 / 2 / 8000 / 2 / 0 / 0\n6x: 18 / 18 / 0 / 18 / 0 / 2 / 8000 / 18 / 0 / 0 / 0\nAd episodes with observed exit=1; mean episode ms=5000; interrupted=0; waiting/probing ms=4000; active dispatch ms=1000\nclose: [1, 1, 0, 1]\n");
++        check(old.snapshot(0).solved==2&&old.snapshot(0).solveMs==16000&&old.snapshot(0).fastest[9]==0&&old.snapshot(0).adEpisodes==1,"Import one legacy checkpoint, no invented fastest");
++        check(PerformanceDiagnostics.decode("junk").snapshot(0).solved==0,"Invalid data rejected");
++        List<AdExitRules.Caption> panel=List.of(c("× Close",20,560,115,581),c("LeoVegas",40,620,290,675),c("PLAY HERE",100,900,220,940),c("Play responsibly",20,1000,170,1025));
++        check(PanelAdRules.evidence(panel,720,1552),"Embedded panel is ad evidence");
++        var target=PanelAdRules.choose(panel,720,1552,(x,y)->x%3==0?0xffffff:0x333333);
++        check(PanelAdRules.target(target)&&AdExitRules.scopedExit(target)&&target.y<600,"Panel close, not CTA");
++        check(PanelAdRules.choose(panel.subList(1,4),720,1552,(x,y)->0xffffff)==null,"No close must not produce click");
++        check(PanelAdRules.choose(panel,720,1552,(x,y)->0xffffff)==null,"No matching dark control means no tap");
++        PuzzleTiming timing=new PuzzleTiming(10,0,100,50,10);timing.remainingBatchStarted(200);timing.remainingBatchFinished(500);timing.pause(600);timing.resume(10600);
++        check(timing.elapsed(10800)==800,"Pause excluded from solve time");
++        check(timing.completed(10800).contains("completion verification=300 ms"),"Pause excluded from verification");
++        check(CaptureFrameRules.map(3120,1440,3120,1440,0,0,3120,1440)!=null,"Landscape mapping allowed after real resize");
++        check(CaptureFrameRules.map(1440,3120,3120,1440,0,0,3120,1440)==null,"Mismatched rotation not actionable");
++        System.out.println("v1.00 persistent counters, legacy import, panel close, timing and rotation checks passed.");
++    }
++}
+--- /dev/null
++++ b/tests/metrics/PerformanceHistoryTest.java
+@@ -0,0 +1,20 @@
++package com.meowdoku.helper;
++import android.content.Context;
++import android.content.SharedPreferences;
++import java.util.*;
++public final class PerformanceHistoryTest {
++    static void check(boolean ok,String why){if(!ok)throw new AssertionError(why);}
++    public static void main(String[] args){
++        Map<String,VerificationStatisticsTest.MemoryPrefs> map=new HashMap<>();
++        Context ctx=new Context(){public SharedPreferences getSharedPreferences(String n,int m){return map.computeIfAbsent(n,k->new VerificationStatisticsTest.MemoryPrefs());}};
++        PerformanceHistory h=new PerformanceHistory(ctx,"");PerformanceDiagnostics current=new PerformanceDiagnostics();
++        current.start(9,6,true,0);current.completed(8000);h.save(current);h.save(current);
++        check(h.selected(PerformanceHistory.ALL,current).snapshot(0).solved==1,"Repeated checkpoints not added");
++        h=new PerformanceHistory(ctx,"");check(h.selected(PerformanceHistory.PREVIOUS,new PerformanceDiagnostics()).snapshot(0).solved==1,"Prior session after restart");
++        current=new PerformanceDiagnostics();current.start(10,6,true,0);current.completed(9000);h.save(current);
++        check(h.selected(PerformanceHistory.ALL,current).snapshot(0).solved==2,"Two distinct sessions");
++        h=new PerformanceHistory(ctx,"");check(h.selected(PerformanceHistory.ALL,null).snapshot(0).solved==2,"Closed app totals");
++        h.reset();check(h.selected(PerformanceHistory.ALL,null).snapshot(0).solved==0,"Explicit reset");
++        System.out.println("PerformanceHistoryTest passed.");
++    }
++}
