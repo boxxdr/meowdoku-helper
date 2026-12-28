@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper 0.95
+name: Build Meowdoku Helper 0.96
 
 on:
   workflow_dispatch:
@@ -3305,6 +3305,20 @@ jobs:
           java -cp /tmp/meow-v95-metrics com.meowdoku.helper.VerificationStatisticsTest
           java -cp /tmp/meow-v95-metrics com.meowdoku.helper.StreakStatisticsTest
 
+      - name: Live accessibility readiness, compact controls, Factor gallery and focus recovery (0.96)
+        run: |
+          set -euo pipefail
+          patch --batch --forward --fuzz=0 -p1 < patches/readiness-menu-factor-96.patch
+          mkdir -p /tmp/meow-v96-tests /tmp/meow-v96-metrics
+          root=app/src/main/java/com/meowdoku/helper
+          javac -d /tmp/meow-v96-tests "$root"/{AdExitRules,AdBackRecovery,PlacementRecovery,PlayableAdFlow,StoreExitRules,HomeScreenRules,SkipNextRules,FastPlayableRules,CaptureFrameRules,CompactAdRules,RapidNextRules,StallWatchdog,CircleSkipRules,ReportNoticeRules,HelpRecoveryRules,FooterCloseRules,PlayablePuzzleExitRules,BoardReadyRules,FirstCatRecovery,FrameRecoveryRules,ExploreNextRules,InMobiRules,KnownPlanRules,AccessibleSkipRules,PuzzleTiming,InfoBadgeRules,StalledAdReveal,PlayoutRevealRules,GoldenFishRules,PlacementSpeedRules,ScreenRecognitionRules,ScreenStateTiming,CatTrayRules,PerformanceDiagnostics,ShoppingCardRules,VideoPillRules,SponsoredCloseRules,WebsiteAdRules,NumericCountdownRules,AdFocusRecovery,LeaderboardRules,RetailCarouselRules}.java tests/*.java
+          for test in tests/*Test.java; do
+            java -Djava.awt.headless=true -cp /tmp/meow-v96-tests com.meowdoku.helper."$(basename "$test" .java)"
+          done
+          javac -d /tmp/meow-v96-metrics tests/metrics/android/content/*.java "$root"/{VerificationStatistics,FirstCatSettings,StreakStatistics}.java tests/metrics/{VerificationStatisticsTest,StreakStatisticsTest}.java
+          java -cp /tmp/meow-v96-metrics com.meowdoku.helper.VerificationStatisticsTest
+          java -cp /tmp/meow-v96-metrics com.meowdoku.helper.StreakStatisticsTest
+
       - name: Build APK
         run: |
           set -euo pipefail
@@ -3363,13 +3377,27 @@ jobs:
           import sys,xml.etree.ElementTree as ET
           root=ET.parse(sys.argv[1]).getroot()
           labels=[v for n in root.iter('node') for v in (n.get('text',''),n.get('content-desc','')) if v]
-          for label in ['Meowdoku Helper','48','0','Enable floating cat','Enable screen reading','Open Meowdoku','Reports','Statistics']:
+          for label in ['Meowdoku Helper','48','0','Enable floating cat','Enable screen reading','Accessibility','Open Meowdoku','Reports','Statistics']:
               assert label in labels,(label,labels)
           assert 'ALL-TIME UNASSISTED RECORD' in ' '.join(labels),labels
           assert not any('recovery controls' in label for label in labels),labels
+          assert any('DISCONNECTED' in label for label in labels),labels
           print("Fresh-install dashboard rendered; primary controls and restored record visible.")
           PY
-          "$adb" exec-out screencap -p > "$RUNNER_TEMP/dashboard-v95.png"
+          "$adb" exec-out screencap -p > "$RUNNER_TEMP/dashboard-v96.png"
+          # Toggle only the test emulator's own service and verify the live
+          # dashboard actually observes the binding, not just the settings bit.
+          "$adb" shell settings put secure enabled_accessibility_services "$pkg/$pkg.AutoPlaceService"
+          "$adb" shell settings put secure accessibility_enabled 1
+          for i in $(seq 1 15); do
+            if "$adb" logcat -d -s MeowdokuReadiness:I | grep -q "Accessibility indicator: CONNECTED"; then break; fi
+            sleep 1
+          done
+          "$adb" logcat -d -s MeowdokuReadiness:I | grep "Accessibility indicator: CONNECTED"
+          "$adb" shell settings delete secure enabled_accessibility_services
+          "$adb" shell settings put secure accessibility_enabled 0
+          sleep 2
+          "$adb" logcat -d -s MeowdokuReadiness:I | tail -1 | grep "Accessibility indicator: DISCONNECTED"
           "$adb" shell am force-stop "$pkg"
           # Simulate an interrupted launch by changing ONLY the private
           # startup marker in this disposable test emulator.
@@ -3383,7 +3411,7 @@ jobs:
           import sys,xml.etree.ElementTree as ET
           labels=[n.get('text','') for n in ET.parse(sys.argv[1]).getroot().iter('node')]
           assert any('recovery controls' in label for label in labels),labels
-          for label in ['Enable / manage floating cat','Enable screen reading','Open Meowdoku','Reports','Statistics','Share startup diagnostics','Try dashboard again']:
+          for label in ['Enable / manage floating cat','Enable screen reading','Accessibility settings','Open Meowdoku','Reports','Statistics','Share startup diagnostics','Try dashboard again']:
               assert label in labels,(label,labels)
           print("Interrupted-launch recovery controls rendered successfully.")
           PY
@@ -3395,7 +3423,7 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: dashboard-launch-test
-          path: ${{ runner.temp }}/dashboard-v95.png
+          path: ${{ runner.temp }}/dashboard-v96.png
 
       - name: Sign APK with permanent key
         env:

@@ -1,0 +1,575 @@
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 95
+-        versionName '0.95'
++        versionCode 96
++        versionName '0.96'
+     }
+ }
+ 
+--- a/app/src/main/java/com/meowdoku/helper/AdFocusRecovery.java
++++ b/app/src/main/java/com/meowdoku/helper/AdFocusRecovery.java
+@@ -1,18 +1,32 @@
+ package com.meowdoku.helper;
+ 
+-/** One lifecycle refresh per confirmed ad episode, never during countdown. */
++/** One guarded lifecycle refresh, then at most one delayed retry of an
++ * independently recognized ad. Never refresh during a countdown. */
+ final class AdFocusRecovery {
+-    static final long WAIT_MS=24000, MAX_FRAME_AGE_MS=3500;
+-    private long first=-1;
+-    private boolean used;
+-    void reset(){first=-1;used=false;}
++    static final long WAIT_MS=24000, MAX_FRAME_AGE_MS=3500, RETRY_MS=5000, POST_RESTORE_WAIT_MS=8000;
++    private long first=-1,retryAfter=Long.MAX_VALUE,restoredAt=-1;
++    private int attempts;
++    private boolean inFlight,awaitingAdAfterRestore;
++    void reset(){first=-1;retryAfter=Long.MAX_VALUE;restoredAt=-1;attempts=0;inFlight=false;awaitingAdAfterRestore=false;}
+     boolean shouldTry(long now,boolean confirmedAd,boolean countdown,boolean retryExhausted,AdExitRules.Evidence evidence){
+-        if(used||!confirmedAd||evidence==null||evidence.scope==null||evidence.scope.window<0||
++        if(inFlight||attempts>=2||!confirmedAd||evidence==null||evidence.scope==null||evidence.scope.window<0||
+             now<evidence.at||now-evidence.at>MAX_FRAME_AGE_MS)return false;
+         if(first<0)first=now;
+         if(countdown)return false;
++        if(attempts!=0)return now>=retryAfter;
+         return retryExhausted||now-first>=WAIT_MS;
+     }
+-    void attempted(){used=true;}
+-    boolean used(){return used;}
++    void attempted(){attempts++;inFlight=true;retryAfter=Long.MAX_VALUE;awaitingAdAfterRestore=false;}
++    void finished(boolean restored,long now){
++        if(!inFlight)return;
++        inFlight=false;
++        if(restored){restoredAt=now;awaitingAdAfterRestore=true;}
++        else {retryAfter=now+RETRY_MS;awaitingAdAfterRestore=false;}
++    }
++    boolean stillAdAfterRestore(long now,AdExitRules.Evidence e){
++        if(!awaitingAdAfterRestore||e==null||e.at<restoredAt||now<e.at||now-e.at>MAX_FRAME_AGE_MS)return false;
++        awaitingAdAfterRestore=false;retryAfter=now+POST_RESTORE_WAIT_MS;return true;
++    }
++    int attempts(){return attempts;}
++    boolean used(){return attempts>0;}
+ }
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -10,7 +10,7 @@
+     private int placementSpeed() {
+         return PlacementSpeedSettings.get(this);
+     }
+-    private static AutoPlaceService active;
++    private static volatile AutoPlaceService active;
+     private static long adForegroundEpoch;
+     private String adForegroundPackage="";
+     private int adForegroundWindow=-1;
+@@ -157,6 +157,10 @@
+         if(running && !inGame()) stopRun();
+     }
+     @Override public void onInterrupt() { storeSession.cancel(); gameOrigin.stop(); stopRun(); }
++    @Override public boolean onUnbind(android.content.Intent intent) {
++        if(active==this){active=null;adForegroundEpoch++;}
++        storeSession.cancel();gameOrigin.stop();stopRun();return super.onUnbind(intent);
++    }
+     @Override public void onDestroy() { storeSession.cancel(); gameOrigin.stop(); stopRun(); if(active==this) active=null; super.onDestroy(); }
+     private static long now() { return android.os.SystemClock.elapsedRealtime(); }
+     private static String packageOf(AccessibilityNodeInfo root) {
+@@ -497,33 +501,85 @@
+     }
+     // No force-stop / restart. Only the default launcher may be encountered
+     // between the preverified game and a single explicit return to that game.
++    private static boolean focusRejected(String reason){
++        DiagnosticReport.event("Focus refresh rejected before minimize: "+reason);
++        return false;
++    }
+     static boolean refreshGameFocus(java.util.function.BooleanSupplier stillActive,java.util.function.Consumer<Boolean> finished){
+         AutoPlaceService a=active;
+-        if(a==null||a.running||!a.inGame()||ScreenCaptureService.freshAdEvidence()==null||
+-            !stillActive.getAsBoolean()||a.storeSession.active(now()))return false;
++        if(a==null)return focusRejected("accessibility disconnected");
++        if(a.running)return focusRejected("another gesture is active");
++        if(!a.inGame())return focusRejected("game is not the foreground window");
++        if(ScreenCaptureService.freshAdEvidence()==null)return focusRejected("fresh scoped ad frame no longer available");
++        if(!stillActive.getAsBoolean())return focusRejected("run was paused or stopped");
++        if(a.storeSession.active(now()))return focusRejected("an existing Play Store recovery is active");
+         android.content.Intent home=new android.content.Intent(android.content.Intent.ACTION_MAIN).addCategory(android.content.Intent.CATEGORY_HOME);
+-        android.content.pm.ResolveInfo resolved=a.getPackageManager().resolveActivity(home,android.content.pm.PackageManager.MATCH_DEFAULT_ONLY);
+-        android.content.Intent launch=a.getPackageManager().getLaunchIntentForPackage(StoreExitRules.GAME);
+-        if(resolved==null||resolved.activityInfo==null||launch==null||
+-            "android".equals(resolved.activityInfo.packageName))return false;
++        final android.content.pm.ResolveInfo resolved;
++        final android.content.Intent launch;
++        try{
++            resolved=a.getPackageManager().resolveActivity(home,android.content.pm.PackageManager.MATCH_DEFAULT_ONLY);
++            launch=a.getPackageManager().getLaunchIntentForPackage(StoreExitRules.GAME);
++        }catch(RuntimeException e){return focusRejected("launcher resolution failed: "+e.getClass().getSimpleName());}
++        if(resolved==null||resolved.activityInfo==null)return focusRejected("default launcher unavailable");
++        if(launch==null)return focusRejected("game launch intent unavailable");
++        if("android".equals(resolved.activityInfo.packageName))return focusRejected("ambiguous launcher");
+         String launcher=resolved.activityInfo.packageName;
+         int generation=a.generation;
+-        if(!a.performGlobalAction(GLOBAL_ACTION_HOME))return false;
+-        a.h.postDelayed(()->{
+-            if(active!=a||generation!=a.generation||!stillActive.getAsBoolean()){finished.accept(false);return;}
+-            AccessibilityNodeInfo root=a.getRootInActiveWindow();
+-            String pkg=packageOf(root);
+-            if(root!=null)root.recycle();
+-            if(StoreExitRules.GAME.equals(pkg)){finished.accept(true);return;}
+-            if(!launcher.equals(pkg)){finished.accept(false);return;}
++        try{
++            if(!a.performGlobalAction(GLOBAL_ACTION_HOME))return focusRejected("Android declined HOME action");
++        }catch(RuntimeException e){return focusRejected("HOME action threw "+e.getClass().getSimpleName());}
++        DiagnosticReport.event("Focus refresh: HOME action accepted; waiting for verified launcher");
++        // A HOME gesture being accepted does not prove the app minimized.
++        // Wait briefly for the actual default launcher. Never launch over a
++        // different foreground app; do not interact with launcher contents.
++        a.h.postDelayed(()->awaitLauncher(a,generation,launcher,launch,stillActive,finished,now()+2100),450);
++        return true;
++    }
++    private static String foregroundPackage(AutoPlaceService a){
++        AccessibilityNodeInfo root=a.getRootInActiveWindow();
++        try{return packageOf(root);}finally{if(root!=null)root.recycle();}
++    }
++    private static void focusFinish(java.util.function.Consumer<Boolean> done,boolean success,String reason){
++        DiagnosticReport.event("Focus refresh: "+reason);
++        done.accept(success);
++    }
++    private static void awaitLauncher(AutoPlaceService a,int generation,String launcher,android.content.Intent launch,
++            java.util.function.BooleanSupplier stillActive,java.util.function.Consumer<Boolean> finished,long deadline){
++        if(active!=a||generation!=a.generation||!stillActive.getAsBoolean()){
++            focusFinish(finished,false,"cancelled before launcher confirmation");return;
++        }
++        final String pkg;
++        try{pkg=foregroundPackage(a);}catch(RuntimeException e){focusFinish(finished,false,"could not verify launcher window");return;}
++        if(launcher.equals(pkg)){
++            DiagnosticReport.event("Focus refresh: default launcher verified; requesting game foreground");
+             try{
+                 launch.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK|android.content.Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+                 a.startActivity(launch);
+-            }catch(RuntimeException e){finished.accept(false);return;}
+-            a.h.postDelayed(()->finished.accept(active==a&&generation==a.generation&&
+-                stillActive.getAsBoolean()&&a.inGame()),1200);
+-        },650);
+-        return true;
++            }catch(RuntimeException e){focusFinish(finished,false,"game launch rejected: "+e.getClass().getSimpleName());return;}
++            a.h.postDelayed(()->awaitRestored(a,generation,launcher,stillActive,finished,now()+2800),650);
++            return;
++        }
++        if(!pkg.isEmpty()&&!StoreExitRules.GAME.equals(pkg)){
++            focusFinish(finished,false,"unexpected foreground; no restore sent");return;
++        }
++        if(now()>=deadline){focusFinish(finished,false,"HOME accepted but launcher never appeared");return;}
++        a.h.postDelayed(()->awaitLauncher(a,generation,launcher,launch,stillActive,finished,deadline),300);
++    }
++    private static void awaitRestored(AutoPlaceService a,int generation,String launcher,
++            java.util.function.BooleanSupplier stillActive,java.util.function.Consumer<Boolean> finished,long deadline){
++        if(active!=a||generation!=a.generation||!stillActive.getAsBoolean()){
++            focusFinish(finished,false,"cancelled before game return confirmation");return;
++        }
++        final String pkg;
++        try{pkg=foregroundPackage(a);}catch(RuntimeException e){focusFinish(finished,false,"could not verify game return");return;}
++        if(StoreExitRules.GAME.equals(pkg)){
++            focusFinish(finished,true,"game foreground verified after launcher; awaiting fresh game/ad image");return;
++        }
++        if(!pkg.isEmpty()&&!launcher.equals(pkg)){
++            focusFinish(finished,false,"different foreground after restore request; no further action");return;
++        }
++        if(now()>=deadline){focusFinish(finished,false,"game did not return after launch request");return;}
++        a.h.postDelayed(()->awaitRestored(a,generation,launcher,stillActive,finished,deadline),300);
+     }
+     // The tree is read only in Meowdoku, and only for a failed board scan.
+     static AdExitRules.Detection adDetection(AdExitDetector.Scan scan) {
+--- a/app/src/main/java/com/meowdoku/helper/CapturePermissionActivity.java
++++ b/app/src/main/java/com/meowdoku/helper/CapturePermissionActivity.java
+@@ -27,6 +27,7 @@
+             Intent service = new Intent(this, ScreenCaptureService.class);
+             service.putExtra("prepareOnly", getIntent().getBooleanExtra("prepareOnly", false));
+             service.putExtra("adEscape", getIntent().getBooleanExtra("adEscape", false));
++            service.putExtra("continuousBoard", getIntent().getBooleanExtra("continuousBoard", false));
+             service.putExtra("resultCode", result);
+             service.putExtra("captureData", data);
+ 
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -394,6 +394,11 @@
+         if(userPaused){resumePaused();return;}
+         if(helpWaiting){helpManual=false;helpBoard=null;pollHelp(helpToken);return;}
+         if(watchdogActive())return;
++        if(autoPlace&&!AutoPlaceService.available()){
++            showBubble("Accessibility disconnected. Enable it in Main Menu, or turn off automatic placement for manual scans.");
++            DiagnosticReport.event("Start withheld: accessibility service disconnected");
++            return;
++        }
+         if(AutoPlaceService.available()&&!AutoPlaceService.gameVisible()&&!AutoPlaceService.playStoreForeground()){
+             showBubble("Open Meowdoku before starting.");return;
+         }
+@@ -429,6 +434,7 @@
+                                     CapturePermissionActivity.class);
+                                 capture.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                 capture.putExtra("adEscape",autoArmed);
++                                capture.putExtra("continuousBoard",continuousRunning);
+                                 if (!(continuousRunning ? ScreenCaptureService.requestNextBoard() : ScreenCaptureService.requestScan(autoArmed))) {
+                                     if(ScreenCaptureService.captureState()==0)startActivity(capture);
+                                     else {scanInProgress=false;haltUserRun("Capture busy — tap Start again");}
+@@ -457,6 +463,7 @@
+         DiagnosticReport.event("User paused automation; fresh verification required to resume");
+     }
+     private void resumePaused(){
++        if(autoPlace&&!AutoPlaceService.available()){showBubble("Accessibility disconnected. Enable it in Main Menu before resuming.");return;}
+         if(!AutoPlaceService.gameVisible()){
+             showBubble("Return to Meowdoku first, then resume.");return;
+         }
+@@ -493,34 +500,38 @@
+         else menuHeldRun=false;
+         boolean running=menuHeldRun;
+         android.widget.LinearLayout panel=new android.widget.LinearLayout(this);
+-        panel.setOrientation(android.widget.LinearLayout.VERTICAL);panel.setPadding(dp(7),dp(7),dp(7),dp(7));
++        panel.setOrientation(android.widget.LinearLayout.VERTICAL);panel.setPadding(dp(7),dp(6),dp(7),dp(6));
+         android.graphics.drawable.GradientDrawable shape=new android.graphics.drawable.GradientDrawable();
+         shape.setColor(0xff30251d);shape.setCornerRadius(dp(14));shape.setStroke(dp(1),0xffc9a56e);panel.setBackground(shape);
+-        android.widget.LinearLayout row1=new android.widget.LinearLayout(this), row2=new android.widget.LinearLayout(this);
+-        panel.addView(row1);panel.addView(row2);
++        android.widget.LinearLayout row1=new android.widget.LinearLayout(this), row2=new android.widget.LinearLayout(this), row3=new android.widget.LinearLayout(this);
++        panel.addView(row1);panel.addView(row2);panel.addView(row3);
+         addControl(row1,"Settings",0,0xfff3d298,()->{menuHeldRun=false;exitMenu.dismiss();showSettingsMenu();});
+         addControl(row1,running?"Pause":userPaused?"Resume":"Start",running?1:4,0xfff0cb85,()->{
+             menuHeldRun=false;exitMenu.dismiss();if(running){showBubble("Paused — open controls to resume");}else startFromControl();
+         });
+         addControl(row2,"Stop",2,0xffffb6a4,()->{menuHeldRun=false;exitMenu.dismiss();userPaused=false;haltUserRun("Stopped");});
+         addControl(row2,"Exit",3,0xfff3d298,()->{menuHeldRun=false;exitMenu.dismiss();stopSelf();});
+-        android.widget.LinearLayout open=new android.widget.LinearLayout(this);
+-        open.setGravity(Gravity.CENTER);android.graphics.drawable.GradientDrawable openBg=new android.graphics.drawable.GradientDrawable();
+-        openBg.setColor(0xffe0ba7c);openBg.setCornerRadius(dp(10));open.setBackground(openBg);
+-        android.widget.LinearLayout.LayoutParams openParams=new android.widget.LinearLayout.LayoutParams(-1,dp(39));
+-        openParams.setMargins(dp(2),dp(5),dp(2),dp(2));panel.addView(open,openParams);
+-        open.addView(new ControlIcon(this,5,0xff30251d),new android.widget.LinearLayout.LayoutParams(dp(22),dp(22)));
+-        TextView openLabel=new TextView(this);openLabel.setText("  Open Helper");openLabel.setTextColor(0xff30251d);openLabel.setTextSize(12);openLabel.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+-        open.addView(openLabel);open.setContentDescription("Open Meowdoku Helper");open.setFocusable(true);
+-        open.setOnClickListener(v->{menuHeldRun=false;exitMenu.dismiss();
++        addControl(row3,"Main Menu",5,0xfff3d298,()->{
++            menuHeldRun=false;exitMenu.dismiss();
+             Intent app=new Intent(this,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_CLEAR_TOP|Intent.FLAG_ACTIVITY_SINGLE_TOP);
+-            try{startActivity(app);}catch(RuntimeException e){showBubble("Unable to open Helper");}});
+-        exitMenu=new android.widget.PopupWindow(panel,dp(166),dp(184),true);
++            try{startActivity(app);}catch(RuntimeException e){showBubble("Unable to open Helper");}
++        });
++        addControl(row3,"Game",6,0xfff3d298,()->{
++            // Explicit user request: foreground the installed game, never
++            // force-stop, clear its task, restart a level, or resume a paused run.
++            menuHeldRun=false;exitMenu.dismiss();
++            if(AutoPlaceService.gameVisible())return;
++            Intent game=getPackageManager().getLaunchIntentForPackage(StoreExitRules.GAME);
++            if(game==null){showBubble("Meowdoku is not installed or cannot be opened.");return;}
++            try{game.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);startActivity(game);}
++            catch(RuntimeException e){showBubble("Unable to open Meowdoku.");}
++        });
++        exitMenu=new android.widget.PopupWindow(panel,dp(158),dp(174),true);
+         exitMenu.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+         exitMenu.setOutsideTouchable(true);
+         exitMenu.setElevation(dp(12));
+         exitMenu.setOnDismissListener(()->{if(menuHeldRun){menuHeldRun=false;handler.postDelayed(()->{if(!destroyed&&userPaused)resumePaused();},300);}});
+-        showAnchoredMenu(dp(166),dp(184));
++        showAnchoredMenu(dp(158),dp(174));
+         panel.setAlpha(0f);panel.setScaleX(.92f);panel.setScaleY(.92f);
+         panel.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(150).start();
+     }
+@@ -530,10 +541,10 @@
+         android.graphics.drawable.GradientDrawable bg=new android.graphics.drawable.GradientDrawable();
+         bg.setColor(0xff44352a);bg.setCornerRadius(dp(10));bg.setStroke(dp(1),0xff876842);
+         item.setBackground(new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x335f4935),bg,null));
+-        android.widget.LinearLayout.LayoutParams cell=new android.widget.LinearLayout.LayoutParams(dp(72),dp(56));
++        android.widget.LinearLayout.LayoutParams cell=new android.widget.LinearLayout.LayoutParams(dp(68),dp(50));
+         cell.setMargins(dp(2),dp(2),dp(2),dp(2));row.addView(item,cell);
+-        item.addView(new ControlIcon(this,icon,color),new android.widget.LinearLayout.LayoutParams(dp(30),dp(30)));
+-        TextView text=new TextView(this);text.setText(label);text.setTextColor(color);text.setTextSize(10);text.setGravity(Gravity.CENTER);
++        item.addView(new ControlIcon(this,icon,color),new android.widget.LinearLayout.LayoutParams(dp(25),dp(25)));
++        TextView text=new TextView(this);text.setText(label);text.setTextColor(color);text.setTextSize(10);text.setGravity(Gravity.CENTER);text.setSingleLine(true);text.setIncludeFontPadding(false);
+         item.addView(text);item.setOnClickListener(v->action.run());
+     }
+     private static final class ControlIcon extends View {
+@@ -547,7 +558,8 @@
+             else if(icon==1){canvas.drawRoundRect(-13,-17,-4,17,3,3,p);canvas.drawRoundRect(4,-17,13,17,3,3,p);}
+             else if(icon==2)canvas.drawRoundRect(-15,-15,15,15,4,4,p);
+             else if(icon==3){p.setStyle(Paint.Style.STROKE);canvas.drawArc(-16,-16,16,16,-50,280,false,p);canvas.drawLine(0,-21,0,-4,p);}
+-            else if(icon==5){p.setStyle(Paint.Style.STROKE);canvas.drawRoundRect(-18,-16,18,16,4,4,p);canvas.drawLine(-18,-6,18,-6,p);canvas.drawLine(-5,-6,-5,16,p);}
++            else if(icon==5){android.graphics.Path roof=new android.graphics.Path();roof.moveTo(-21,-2);roof.lineTo(0,-20);roof.lineTo(21,-2);roof.close();canvas.drawPath(roof,p);canvas.drawRoundRect(-15,-4,15,19,3,3,p);p.setColor(0xff44352a);canvas.drawRoundRect(-5,4,5,19,2,2,p);}
++            else if(icon==6){android.graphics.Path face=new android.graphics.Path();face.moveTo(-17,-3);face.lineTo(-17,-19);face.lineTo(-5,-10);face.quadTo(0,-12,5,-10);face.lineTo(17,-19);face.lineTo(17,-3);face.quadTo(22,7,14,15);face.quadTo(0,24,-14,15);face.quadTo(-22,7,-17,-3);face.close();canvas.drawPath(face,p);p.setColor(0xff44352a);canvas.drawOval(-10,0,-4,6,p);canvas.drawOval(4,0,10,6,p);canvas.drawCircle(0,10,2,p);}
+             else {android.graphics.Path path=new android.graphics.Path();path.moveTo(-11,-17);path.lineTo(16,0);path.lineTo(-11,17);path.close();canvas.drawPath(path,p);}
+             canvas.restore();
+         }
+@@ -726,22 +738,29 @@
+                 detection.countdown||detection.pillWaiting,exhausted,ScreenCaptureService.freshAdEvidence()))return false;
+         focusRecovery.attempted();
+         adGate.forgetPending();homeGate.forgetPending();stalledReveal.interrupt();adBack.interrupt();
+-        DiagnosticReport.event("Stalled verified ad: one guarded game minimize / restore");
++        DiagnosticReport.event("Stalled verified ad: guarded game minimize / restore attempt "+focusRecovery.attempts()+" of 2");
+         DiagnosticReport.adAttempt("Game focus refresh");
+         boolean sent=AutoPlaceService.refreshGameFocus(active,ok->{
+             DiagnosticReport.adResult("Game focus refresh",ok);
+             if(!active.getAsBoolean())return;
+-            if(ok){forgetFrameEvidence();ScreenCaptureService.resetScreenRecognition();
++            focusRecovery.finished(ok,android.os.SystemClock.elapsedRealtime());
++            if(ok){AutoPlaceService.beginContinuousAdRecovery();forgetFrameEvidence();ScreenCaptureService.resetScreenRecognition();
+                 scheduleAdProbe(active,recheck,stop,250,true);}
+             else {DiagnosticReport.streakEnd();recheck.run();}
+         });
+-        if(!sent){DiagnosticReport.adResult("Game focus refresh",false);return false;}
++        if(!sent){DiagnosticReport.adResult("Game focus refresh",false);focusRecovery.finished(false,android.os.SystemClock.elapsedRealtime());return false;}
+         return true;
+     }
+     private void handleAd(AdExitRules.Detection detection,java.util.function.BooleanSupplier active,
+             Runnable recheck,Runnable stop) {
+         if(!active.getAsBoolean()) return;
+-        if(detection.visible)focusRecovery.shouldTry(android.os.SystemClock.elapsedRealtime(),true,true,false,ScreenCaptureService.freshAdEvidence());
++        if(detection.visible){
++            long now=android.os.SystemClock.elapsedRealtime();
++            AdExitRules.Evidence fresh=ScreenCaptureService.freshAdEvidence();
++            if(focusRecovery.stillAdAfterRestore(now,fresh))
++                DiagnosticReport.event("Focus refresh: returned to game but a fresh frame still shows an advertisement");
++            focusRecovery.shouldTry(now,true,true,false,fresh);
++        }
+         if(detection.pillWaiting && ScreenCaptureService.freshAdEvidence()!=null)adGate.pillNotReady();
+         AdExitRules.Target ad=detection.target;
+         if(PlayoutRevealRules.next(ad)||PlayoutRevealRules.reveal(detection.stalledReveal)){
+--- a/app/src/main/java/com/meowdoku/helper/MainActivity.java
++++ b/app/src/main/java/com/meowdoku/helper/MainActivity.java
+@@ -16,12 +16,13 @@
+  * remain available in dialogs rather than scrolling the primary dashboard. */
+ public class MainActivity extends Activity {
+     private static final int INK=0xff201813, PANEL=0xff36281f, PANEL2=0xff2c231d,
+-        GOLD=0xffe8c483, PALE=0xffffedcf, MUTED=0xffd3bea3, GOOD=0xffabdfaa;
++        GOLD=0xffe8c483, PALE=0xffffedcf, MUTED=0xffd3bea3, GOOD=0xffabdfaa, ALERT=0xffffbb9f;
+     private TextView best, current, lifetime, catStatus, readingStatus, reportCount, recordDetail;
+-    private TextView catLabel,readingLabel;
++    private TextView catLabel,readingLabel,accessLabel,accessStatus;
+     private ProgressBar goalBar;
+     private ImageView mascot;
+     private long displayedBest=-1;
++    private Boolean lastAccessibilityConnection;
+     private boolean safeMode,recoveryScheduled,firstFrame;
+     private final Runnable markReady=()->{if(!safeMode&&firstFrame)StartupRecovery.ready();};
+     private final android.os.Handler captureUi=new android.os.Handler(android.os.Looper.getMainLooper());
+@@ -50,6 +51,14 @@
+             updateText(readingLabel,state==2?"Screen reading":"Enable screen reading");
+             updateText(readingStatus,state==2?"READY":state==1?"Testing capture…":"OFF · Tap to enable");
+             if(readingStatus.getCurrentTextColor()!=(state==2?GOOD:MUTED))readingStatus.setTextColor(state==2?GOOD:MUTED);
++            boolean connected=AutoPlaceService.available();
++            if(lastAccessibilityConnection==null||lastAccessibilityConnection!=connected){
++                android.util.Log.i("MeowdokuReadiness","Accessibility indicator: "+(connected?"CONNECTED":"DISCONNECTED"));
++                lastAccessibilityConnection=connected;
++            }
++            updateText(accessStatus,connected?"CONNECTED · Tap to manage":
++                accessibilityEnabled()?"ENABLED · Waiting for connection":"DISCONNECTED · Tap to enable");
++            if(accessStatus.getCurrentTextColor()!=(connected?GOOD:ALERT))accessStatus.setTextColor(connected?GOOD:ALERT);
+             int count=DiagnosticReport.reports(MainActivity.this).length;
+             int unread=DiagnosticReport.unreadNotices();
+             updateText(reportCount,count+" saved"+(unread>0?" · "+unread+" new":"")+(DiagnosticReport.pendingNotices()>0?" · Saving…":""));
+@@ -131,7 +140,7 @@
+         brand.addView(label("Meowdoku Helper",24,PALE,true,Gravity.START));
+         String version="";try{version=getPackageManager().getPackageInfo(getPackageName(),0).versionName;}catch(Exception ignored){}
+         brand.addView(label("DETECTIVE HEADQUARTERS  •  v"+version,11,GOLD,true,Gravity.START));
+-        put(dashboard,header,1.10f);
++        put(dashboard,header,1.0f);
+ 
+         LinearLayout hero=column();hero.setGravity(Gravity.CENTER);hero.setBackground(card(PANEL,24,true));
+         hero.setPadding(dp(14),dp(9),dp(14),dp(9));
+@@ -151,27 +160,29 @@
+         LinearLayout.LayoutParams gp=new LinearLayout.LayoutParams(-1,dp(9));gp.setMargins(dp(15),dp(4),dp(15),dp(4));hero.addView(goalBar,gp);
+         recordDetail=label("0 of 100 • 100 to go",12,MUTED,true,Gravity.CENTER);
+         hero.addView(recordDetail,new LinearLayout.LayoutParams(-1,0,.60f));
+-        put(dashboard,hero,2.80f);
++        put(dashboard,hero,2.65f);
+ 
+         LinearLayout stats=row();current=label("0",34,PALE,true,Gravity.CENTER);lifetime=label("0",34,PALE,true,Gravity.CENTER);
+         metric(stats,"CURRENT STREAK",current,0);metric(stats,"TRACKED LIFETIME",lifetime,1);
+-        put(dashboard,stats,1.32f);
++        put(dashboard,stats,1.25f);
+ 
+         catLabel=label("Enable floating cat",18,PALE,true,Gravity.START);catStatus=label("Checking…",12,MUTED,false,Gravity.START);
+-        put(dashboard,action(0,catLabel,catStatus,()->manageCat()),1.10f);
++        put(dashboard,action(0,catLabel,catStatus,()->manageCat()),.92f);
+         readingLabel=label("Enable screen reading",18,PALE,true,Gravity.START);readingStatus=label("Checking…",12,MUTED,false,Gravity.START);
+-        put(dashboard,action(1,readingLabel,readingStatus,()->enableCapture()),1.10f);
++        put(dashboard,action(1,readingLabel,readingStatus,()->enableCapture()),.92f);
++        accessLabel=label("Accessibility",18,PALE,true,Gravity.START);accessStatus=label("Checking…",12,MUTED,false,Gravity.START);
++        put(dashboard,action(5,accessLabel,accessStatus,()->openAccessibility()),.92f);
+ 
+         LinearLayout game=row();game.setGravity(Gravity.CENTER);game.setBackground(ripple(0xffddba7c,0xff9d773d,18));
+         game.addView(new DashboardIcon(this,2,INK),new LinearLayout.LayoutParams(dp(28),dp(28)));
+         TextView open=label("Open Meowdoku",20,INK,true,Gravity.CENTER);
+         game.addView(open,new LinearLayout.LayoutParams(-2,-1));game.setContentDescription("Open Meowdoku");
+-        game.setOnClickListener(v->openGame());put(dashboard,game,1.05f);
++        game.setOnClickListener(v->openGame());put(dashboard,game,.96f);
+ 
+         LinearLayout lower=row();reportCount=label("0 saved",12,MUTED,false,Gravity.CENTER);
+         quick(lower,3,"Reports",reportCount,()->showDiagnosticMenu(),0);
+         quick(lower,4,"Statistics",label("Performance & record",11,MUTED,false,Gravity.CENTER),()->showStatistics(),1);
+-        put(dashboard,lower,1.28f);
++        put(dashboard,lower,1.18f);
+         setContentView(frame);frame.requestApplyInsets();
+         // Wait for attachment; the controller belongs to the attached view,
+         // not the as-yet-uninitialized PhoneWindow.
+@@ -201,7 +212,7 @@
+                 layout.setPadding(safe.left+dp(16),safe.top+dp(16),safe.right+dp(16),safe.bottom+dp(16));return i;
+             });
+         }
+-        TextView title=new TextView(this);title.setTextSize(22);title.setTextColor(PALE);title.setText("Meowdoku Helper v0.95 — recovery controls");
++        TextView title=new TextView(this);title.setTextSize(22);title.setTextColor(PALE);title.setText("Meowdoku Helper v0.96 — recovery controls");
+         layout.addView(title,new LinearLayout.LayoutParams(-1,0,1.2f));
+         TextView status=new TextView(this);status.setTextColor(GOLD);
+         try{status.setText("Record: "+StreakStatistics.get(this).bestCount()+" puzzles • Dashboard recovery mode");}
+@@ -209,6 +220,7 @@
+         layout.addView(status,new LinearLayout.LayoutParams(-1,0,1f));
+         safeButton(layout,"Enable / manage floating cat",this::manageCat);
+         safeButton(layout,"Enable screen reading",this::enableCapture);
++        safeButton(layout,"Accessibility settings",this::openAccessibility);
+         safeButton(layout,"Open Meowdoku",this::openGame);
+         safeButton(layout,"Reports",this::showDiagnosticMenu);
+         safeButton(layout,"Statistics",this::showStatistics);
+@@ -226,7 +238,7 @@
+     private void shareStartupDiagnostics(){
+         Intent send=new Intent(Intent.ACTION_SEND);send.setType("text/plain");
+         send.putExtra(Intent.EXTRA_SUBJECT,"Meowdoku Helper startup diagnostics");
+-        send.putExtra(Intent.EXTRA_TEXT,"Meowdoku Helper v0.95\nAndroid API "+android.os.Build.VERSION.SDK_INT+"\n"+StartupRecovery.detail());
++        send.putExtra(Intent.EXTRA_TEXT,"Meowdoku Helper v0.96\nAndroid API "+android.os.Build.VERSION.SDK_INT+"\n"+StartupRecovery.detail());
+         startActivity(Intent.createChooser(send,"Share startup diagnostics"));
+     }
+     private final class DashboardRoot extends FrameLayout {
+@@ -301,6 +313,22 @@
+     private void enableCapture(){
+         if(ScreenCaptureService.captureState()!=0){toast(ScreenCaptureService.captureState()==2?"Screen reading is ready.":"Screen reading is being tested.");return;}
+         Intent i=new Intent(this,CapturePermissionActivity.class);i.putExtra("prepareOnly",true);startActivity(i);
++    }
++    private boolean accessibilityEnabled(){
++        try{
++            android.view.accessibility.AccessibilityManager manager=(android.view.accessibility.AccessibilityManager)getSystemService(ACCESSIBILITY_SERVICE);
++            if(manager==null)return false;
++            for(android.accessibilityservice.AccessibilityServiceInfo info:manager.getEnabledAccessibilityServiceList(android.accessibilityservice.AccessibilityServiceInfo.FEEDBACK_ALL_MASK)){
++                android.content.pm.ResolveInfo r=info.getResolveInfo();
++                if(r!=null&&r.serviceInfo!=null&&getPackageName().equals(r.serviceInfo.packageName)&&
++                   AutoPlaceService.class.getName().equals(r.serviceInfo.name))return true;
++            }
++        }catch(RuntimeException ignored){}
++        return false;
++    }
++    private void openAccessibility(){
++        try{startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));}
++        catch(RuntimeException e){toast("Open Android Settings → Accessibility → Installed apps.");}
+     }
+     private void openGame(){
+         Intent launch=getPackageManager().getLaunchIntentForPackage(StoreExitRules.GAME);
+@@ -375,6 +403,7 @@
+             else if(type==1){p.setStyle(Paint.Style.STROKE);for(int x:new int[]{-1,1})for(int y:new int[]{-1,1}){c.drawLine(x*18,y*18,x*9,y*18,p);c.drawLine(x*18,y*18,x*18,y*9,p);}c.drawCircle(0,0,6,p);}
+             else if(type==2){Path path=new Path();path.moveTo(-10,-16);path.lineTo(17,0);path.lineTo(-10,16);path.close();c.drawPath(path,p);}
+             else if(type==3){p.setStyle(Paint.Style.STROKE);c.drawRoundRect(-15,-18,15,18,4,4,p);for(int y=-7;y<=9;y+=8)c.drawLine(-8,y,8,y,p);}
++            else if(type==5){c.drawCircle(0,-15,5,p);p.setStyle(Paint.Style.STROKE);c.drawLine(-17,-5,17,-5,p);c.drawLine(0,-5,0,6,p);c.drawLine(0,6,-9,19,p);c.drawLine(0,6,9,19,p);}
+             else{c.drawRoundRect(-17,1,-8,17,2,2,p);c.drawRoundRect(-4,-8,5,17,2,2,p);c.drawRoundRect(9,-18,18,17,2,2,p);}
+             c.restore();
+         }
+--- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
++++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+@@ -247,6 +247,7 @@
+     public static boolean requestScan(boolean adEscape) {
+         ScreenCaptureService service = active;
+         if (service == null || service.finished || service.busy) return false;
++        service.continuousBoard=false;
+         service.adEscape=adEscape;
+         service.scan();
+         return true;
+@@ -381,6 +382,7 @@
+ 
+         prepareOnly = intent.getBooleanExtra("prepareOnly", false);
+         adEscape=intent.getBooleanExtra("adEscape",false);
++        continuousBoard=!prepareOnly&&adEscape&&intent.getBooleanExtra("continuousBoard",false);
+         int result = intent.getIntExtra("resultCode", 0);
+         Intent data;
+ 
+--- a/app/src/main/java/com/meowdoku/helper/WebsiteAdRules.java
++++ b/app/src/main/java/com/meowdoku/helper/WebsiteAdRules.java
+@@ -35,7 +35,7 @@
+     }
+     private static boolean commercialCTA(String text) {
+         String s=AdExitRules.normalize(text);
+-        return visit(s)||s.equals("learn more")||s.equals("shop now")||s.equals("buy now")||
++        return visit(s)||s.equals("learn more")||s.equals("shop now")||s.equals("buy now")||s.equals("order now")||
+             s.equals("sign up")||s.equals("sign up now")||s.equals("register now")||
+             s.equals("subscribe now")||s.equals("book now")||s.equals("contact us")||
+             s.equals("get quote")||s.equals("get a quote")||s.equals("apply now")||
+@@ -120,7 +120,7 @@
+     private static boolean galleryTile(AdExitRules.Caption c,int w,int h,boolean left) {
+         return valid(c,w,h)&&c.accessible&&c.text!=null&&c.text.trim().length()>=4&&
+             c.right-c.left>=w*.34&&c.right-c.left<=w*.48&&
+-            c.bottom-c.top>=h*.15&&c.bottom-c.top<=h*.27&&
++            c.bottom-c.top>=h*.125&&c.bottom-c.top<=h*.27&&
+             c.top>=h*.18&&c.top<=h*.72&&(left?c.left<=w*.10&&c.right<=w*.51:
+                 c.left>=w*.49&&c.right>=w*.90);
+     }
+--- /dev/null
++++ b/tests/FactorGallery96Test.java
+@@ -0,0 +1,64 @@
++package com.meowdoku.helper;
++import java.util.ArrayList;
++import java.util.List;
++public final class FactorGallery96Test {
++    static final int W=1440,H=3120;
++    static void check(boolean yes,String why){if(!yes)throw new AssertionError(why);}
++    static AdExitRules.Caption c(String text,int l,int t,int r,int b,boolean ax,boolean click){
++        return new AdExitRules.Caption(text,l,t,r,b,ax,click);
++    }
++    // Geometry recovered from the Factor incident without embedding ad artwork.
++    static List<AdExitRules.Caption> report(){
++        return new ArrayList<>(List.of(
++            c("Factor Meals",329,217,813,319,true,false),c("www.factormeals.ca",329,319,884,393,true,false),
++            c("www.factormeals.ca",335,332,880,377,false,false),
++            c("Meals ready in minutes",85,461,1339,596,true,false),
++            c("Meal 1",60,716,704,1148,true,false),c("Meal 2",735,716,1380,1148,true,false),
++            c("Meal 3",60,1353,704,1781,true,false),c("Meal 4",735,1353,1380,1781,true,false),
++            c("Meal 5",60,1988,704,2419,true,false),c("Meal 6",735,1988,1380,2419,true,false),
++            c("Order Now",348,2824,1091,3008,true,true),
++            c("Order Now",580,2893,861,2937,false,false),
++            c("X",1305,205,1346,250,false,false)));
++    }
++    static AdExitRules.Evidence frame(long t){return new AdExitRules.Evidence(new AdExitRules.Scope(9,2,3),t,t);}
++    public static void main(String[] args){
++        var captions=report();var x=new AdExitRules.Target("x",1323,228,W,H,20);
++        String id=WebsiteAdRules.galleryEvidence(captions,W,H,true);
++        check("gallery:www.factormeals.ca".equals(id),"Short landscape product cards plus order CTA recognized");
++        check(WebsiteAdRules.galleryEvidence(captions,W,H,false)==null,"SDK wrapper required");
++        var exit=WebsiteAdRules.galleryChoose(captions,W,H,id,true,x);
++        check(exit!=null&&WebsiteAdRules.galleryTarget(exit),"Independent corner X required and accepted");
++        check(WebsiteAdRules.galleryChoose(captions,W,H,id,false,x)==null,"Ring still required");
++        var live=new ArrayList<>(captions);live.removeIf(c->!c.accessible);
++        check(WebsiteAdRules.safeLiveGallery(live,exit),"Live AX layout reverified before tap");
++        live.add(c("Order Now",1280,190,1390,280,true,true));
++        check(!WebsiteAdRules.safeLiveGallery(live,exit),"Never tap overlapping order destination");
++        captions.removeIf(c->!c.accessible&&c.text.equals("X"));
++        check(WebsiteAdRules.galleryChoose(captions,W,H,id,true,x)==null,"OCR confirmation required");
++        captions=report();captions.removeIf(c->c.text.equals("Order Now"));
++        check(WebsiteAdRules.galleryEvidence(captions,W,H,true)==null,"Footer still required");
++        captions=report();captions.removeIf(c->c.text.equals("www.factormeals.ca"));
++        check(WebsiteAdRules.galleryEvidence(captions,W,H,true)==null,"Domain corroboration required");
++        AdFocusRecovery f=new AdFocusRecovery();
++        check(!f.shouldTry(0,true,false,false,frame(0)),"Wait before refresh");
++        check(f.shouldTry(24000,true,false,false,frame(24000)),"Confirmed stalled ad");
++        f.attempted();
++        check(!f.shouldTry(25000,true,false,true,frame(25000)),"No parallel refresh");
++        f.finished(false,25000);
++        check(!f.shouldTry(29999,true,false,true,frame(29999)),"Bounded cooldown after failed minimize");
++        check(!f.shouldTry(30000,true,true,true,frame(30000)),"Countdown protected");
++        check(!f.shouldTry(30000,true,false,true,frame(24000)),"Stale frame cannot authorize retry");
++        check(!f.shouldTry(30000,false,false,true,frame(30000)),"Recognized ad required for retry");
++        check(f.shouldTry(30000,true,false,true,frame(30000)),"One fresh verified retry");
++        f.attempted();f.finished(false,31000);
++        check(!f.shouldTry(50000,true,false,true,frame(50000)),"Two-attempt hard cap");
++        f.reset();
++        check(f.shouldTry(50000,true,false,true,frame(50000)),"New episode");
++        f.attempted();f.finished(true,51000);
++        check(!f.stillAdAfterRestore(52000,frame(50000)),"Old evidence cannot prove restored ad");
++        check(f.stillAdAfterRestore(52000,frame(52000)),"Fresh ad recognized after restore");
++        check(!f.shouldTry(59999,true,false,true,frame(59999)),"Wait for restored ad to clear");
++        check(f.shouldTry(60000,true,false,true,frame(60000)),"Return but still ad: one guarded retry");
++        System.out.println("Factor gallery and bounded focus recovery tests passed");
++    }
++}
