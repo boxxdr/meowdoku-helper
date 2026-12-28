@@ -3426,7 +3426,7 @@ jobs:
           java -cp /tmp/meow-v103-metrics com.meowdoku.helper.StreakStatisticsTest
           java -cp /tmp/meow-v103-metrics com.meowdoku.helper.PerformanceHistoryTest
 
-      - name: Operation Adabra: scoped recovery, animated spells and sound bank (1.04)
+      - name: "Operation Adabra: scoped recovery, animated spells and sound bank (1.04)"
         run: |
           set -euo pipefail
           patch --batch --forward --fuzz=0 -p1 < patches/operation-adabra-104.patch
