@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper 0.99
+name: Build Meowdoku Helper 1.00
 
 on:
   workflow_dispatch:
@@ -3361,6 +3361,21 @@ jobs:
           java -cp /tmp/meow-v99-metrics com.meowdoku.helper.VerificationStatisticsTest
           java -cp /tmp/meow-v99-metrics com.meowdoku.helper.StreakStatisticsTest
 
+      - name: Persistent statistics, rotation recovery, scoped panel close and pending completion (1.00)
+        run: |
+          set -euo pipefail
+          patch --batch --forward --fuzz=0 -p1 < patches/persistent-stats-rotation-100.patch
+          mkdir -p /tmp/meow-v100-tests /tmp/meow-v100-metrics
+          root=app/src/main/java/com/meowdoku/helper
+          javac -d /tmp/meow-v100-tests "$root"/{AdExitRules,AdBackRecovery,PlacementRecovery,PlayableAdFlow,StoreExitRules,HomeScreenRules,SkipNextRules,FastPlayableRules,CaptureFrameRules,CompactAdRules,RapidNextRules,StallWatchdog,CircleSkipRules,ReportNoticeRules,HelpRecoveryRules,FooterCloseRules,PlayablePuzzleExitRules,BoardReadyRules,FirstCatRecovery,FrameRecoveryRules,ExploreNextRules,InMobiRules,KnownPlanRules,AccessibleSkipRules,PuzzleTiming,InfoBadgeRules,StalledAdReveal,PlayoutRevealRules,GoldenFishRules,PlacementSpeedRules,ScreenRecognitionRules,ScreenStateTiming,CatTrayRules,PerformanceDiagnostics,ShoppingCardRules,VideoPillRules,SponsoredCloseRules,WebsiteAdRules,NumericCountdownRules,AdFocusRecovery,LeaderboardRules,RetailCarouselRules,BrowserReturnRules,RecordingRules,PanelAdRules}.java tests/*.java
+          for test in tests/*Test.java; do
+            java -Djava.awt.headless=true -cp /tmp/meow-v100-tests com.meowdoku.helper."$(basename "$test" .java)"
+          done
+          javac -d /tmp/meow-v100-metrics tests/metrics/android/content/*.java "$root"/{VerificationStatistics,FirstCatSettings,StreakStatistics,PerformanceHistory,PerformanceDiagnostics,ScreenStateTiming,CatTrayRules,PlacementSpeedRules}.java tests/metrics/{VerificationStatisticsTest,StreakStatisticsTest,PerformanceHistoryTest}.java
+          java -cp /tmp/meow-v100-metrics com.meowdoku.helper.VerificationStatisticsTest
+          java -cp /tmp/meow-v100-metrics com.meowdoku.helper.StreakStatisticsTest
+          java -cp /tmp/meow-v100-metrics com.meowdoku.helper.PerformanceHistoryTest
+
       - name: Build APK
         run: |
           set -euo pipefail
@@ -3426,7 +3441,7 @@ jobs:
           assert any('DISCONNECTED' in label for label in labels),labels
           print("Fresh-install dashboard rendered; primary controls and restored record visible.")
           PY
-          "$adb" exec-out screencap -p > "$RUNNER_TEMP/dashboard-v99.png"
+          "$adb" exec-out screencap -p > "$RUNNER_TEMP/dashboard-v100.png"
           tap_label() {
             "$adb" shell uiautomator dump /sdcard/meow-smoke.xml >/dev/null
             "$adb" pull /sdcard/meow-smoke.xml "$RUNNER_TEMP/meow-smoke.xml" >/dev/null
@@ -3449,8 +3464,9 @@ jobs:
           }
           tap_label "Statistics"
           assert_label "Detective Statistics"
+          assert_label "All time"
           assert_label "48 / 100"
-          "$adb" exec-out screencap -p > "$RUNNER_TEMP/statistics-v99.png"
+          "$adb" exec-out screencap -p > "$RUNNER_TEMP/statistics-v100.png"
           tap_label "Puzzles"
           assert_label "Puzzle sizes"
           tap_label "Ads"
@@ -3461,13 +3477,14 @@ jobs:
           tap_label "Reports"
           assert_label "Detective's Case Files"
           assert_label "Share All Reports"
+          assert_label "Performance Report"
           assert_label "Recordings"
           tap_label "Recordings"
           assert_label "No gameplay videos saved"
           tap_label "Back"
           assert_label "Detective's Case Files"
           if grep -Fq "Generate diagnostic report" "$RUNNER_TEMP/meow-smoke.xml"; then exit 1; fi
-          "$adb" exec-out screencap -p > "$RUNNER_TEMP/case-files-v99.png"
+          "$adb" exec-out screencap -p > "$RUNNER_TEMP/case-files-v100.png"
           tap_label "Saved Reports"
           assert_label "No reports saved"
           tap_label "Back"
@@ -3518,9 +3535,9 @@ jobs:
         with:
           name: dashboard-launch-test
           path: |
-            ${{ runner.temp }}/dashboard-v99.png
-            ${{ runner.temp }}/statistics-v99.png
-            ${{ runner.temp }}/case-files-v99.png
+            ${{ runner.temp }}/dashboard-v100.png
+            ${{ runner.temp }}/statistics-v100.png
+            ${{ runner.temp }}/case-files-v100.png
 
       - name: Sign APK with permanent key
         env:
