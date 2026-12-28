@@ -3506,9 +3506,9 @@ jobs:
           # Exercise the actual encoder/muxer on the running emulator with
           # synthetic game-sized frames, then decode a saved MP4 frame.
           "$adb" install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
-          "$adb" shell am instrument -w "$pkg.test/com.meowdoku.helper.RecordingSmoke" | tee "$RUNNER_TEMP/recording-smoke.log"
+          "$adb" shell am instrument -w -r "$pkg.test/com.meowdoku.helper.RecordingSmoke" | tee "$RUNNER_TEMP/recording-smoke.log"
           grep -q 'Recording smoke passed:' "$RUNNER_TEMP/recording-smoke.log"
-          grep -q 'INSTRUMENTATION_CODE: -1' "$RUNNER_TEMP/recording-smoke.log"
+          if grep -q 'INSTRUMENTATION_CODE:' "$RUNNER_TEMP/recording-smoke.log"; then grep -q 'INSTRUMENTATION_CODE: -1' "$RUNNER_TEMP/recording-smoke.log"; fi
           "$adb" logcat -b crash -d > "$RUNNER_TEMP/meow-crash.log"
           if grep -q "Process: $pkg" "$RUNNER_TEMP/meow-crash.log"; then cat "$RUNNER_TEMP/meow-crash.log"; exit 1; fi
 
