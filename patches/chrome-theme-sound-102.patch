@@ -1,0 +1,735 @@
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 101
+-        versionName '1.01'
++        versionCode 102
++        versionName '1.02'
+         testInstrumentationRunner 'com.meowdoku.helper.RecordingSmoke'
+     }
+ }
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -7,7 +7,7 @@
+     <queries><package android:name="com.oakever.meowdoku"/><intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.HOME"/></intent></queries>
+ 
+     <application android:icon="@mipmap/ic_launcher"
+-        android:theme="@android:style/Theme.Material.Light.NoActionBar"
++        android:theme="@style/DetectiveTheme"
+         android:label="Meowdoku Helper">
+ 
+         <activity
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/AdChromeRules.java
+@@ -0,0 +1,121 @@
++package com.meowdoku.helper;
++import java.util.List;
++
++/** Two independent SDK chrome families. Never select the retail creative,
++ * wheel, banner or navigation controls. All targets must also be freshly
++ * confirmed in the same game window by the scoped exit gate. */
++final class AdChromeRules {
++    static final String FADING="sdk-circular-header-close",BROWSER="sdk-internal-browser-close";
++    interface Pixel {int at(int x,int y);}
++    static boolean target(AdExitRules.Target t){return t!=null&&t.identity!=null&&(FADING.equals(t.label)||BROWSER.equals(t.label));}
++    private static int lum(int rgb){return ((rgb>>16&255)*77+(rgb>>8&255)*150+(rgb&255)*29)>>8;}
++    private static int at(Pixel p,double x,double y){return lum(p.at((int)Math.round(x),(int)Math.round(y)));}
++    private static boolean neutral(int a){int r=a>>16&255,g=a>>8&255,b=a&255;return Math.max(r,Math.max(g,b))-Math.min(r,Math.min(g,b))<=25;}
++    static boolean fadingEvidence(int w,int h,boolean choices,boolean info,Pixel p){
++        if(w<300||h<=w||!choices||!info)return false;
++        // Bright, full-width strip above the dark/light creative, marked by
++        // an independent AdChoices glyph and lower blue info capsule.
++        int white=0;
++        for(double x:new double[]{.18,.30,.45,.60,.75,.83})
++            for(double y:new double[]{.048,.055,.062})
++                if(at(p,w*x,h*y)>=225)white++;
++        return white>=15;
++    }
++    static AdExitRules.Target fadingClose(int w,int h,boolean choices,boolean info,Pixel p){
++        if(!fadingEvidence(w,h,choices,info,p))return null;
++        int step=Math.max(1,w/520);
++        double best=0;AdExitRules.Target result=null;
++        for(int y=(int)(h*.049);y<=h*.077;y+=step)
++        for(int x=(int)(w*.04);x<=w*.092;x+=step){
++            if(at(p,x,y)>120)continue;
++            for(int r=(int)(w*.027);r<=w*.039;r+=step){
++                if(x-r*1.10<1||y-r*1.10<1||x+r*1.10>=w-1||y+r*1.10>=h-1)continue;
++                // An isolated diagonal X inside a dark circular rim. Its
++                // lower part may overlap a changing creative, so do not
++                // require the whole square of background to have one color.
++                int diagonal=0,axes=0,ring=0;
++                for(int sx:new int[]{-1,1})for(int sy:new int[]{-1,1})
++                    for(double f:new double[]{.22,.34,.42})
++                        if(at(p,x+sx*r*f,y+sy*r*f)<128)diagonal++;
++                if(diagonal<10)continue;
++                for(int sign:new int[]{-1,1}){
++                    if(at(p,x+sign*r*.43,y)>155)axes++;
++                    if(at(p,x,y+sign*r*.43)>155)axes++;
++                }
++                if(axes<3)continue;
++                for(int i=0;i<16;i++){
++                    double a=i*Math.PI/8;
++                    int min=255;
++                    for(double f:new double[]{.91,.97,1.03,1.09})
++                        min=Math.min(min,at(p,x+r*f*Math.cos(a),y+r*f*Math.sin(a)));
++                    if(min<159)ring++;
++                }
++                if(ring<12)continue;
++                double score=diagonal*2+axes*3+ring;
++                if(score>best){best=score;result=new AdExitRules.Target(FADING,x,y,w,h,132,"circular-sdk-header");}
++            }
++        }
++        return result;
++    }
++    static boolean browserEvidence(List<AdExitRules.Caption> captions,int w,int h){
++        if(w<=0||h<=w)return false;
++        for(AdExitRules.Caption c:captions)
++            if(c.accessible&&AdExitRules.normalize(c.text).equals("iainternalbrowserview")&&
++                c.left>=0&&c.left<=w*.06&&c.right>=w*.94&&c.right<=w&&
++                c.top>=0&&c.top<=h*.16&&c.bottom>=h*.90&&c.bottom<=h&&
++                c.right-c.left>=w*.88&&c.bottom-c.top>=h*.76)return true;
++        return false;
++    }
++    private static boolean white(Pixel p,double x,double y,int bg){return at(p,x,y)>=230&&at(p,x,y)-bg>=22;}
++    private static boolean toolbarGray(int rgb){int l=lum(rgb);return neutral(rgb)&&l>=155&&l<=232;}
++    static AdExitRules.Target browserClose(int w,int h,Pixel p){
++        if(w<300||h<=w)return null;
++        int step=Math.max(1,w/520),r=Math.max(5,(int)(w*.012));
++        for(int y=(int)(h*.951);y<=h*.982;y+=step){
++            if(y-2*r<0||y+2*r>=h)continue;
++            // The actual SDK footer is an opaque neutral-gray bar, spanning
++            // the screen, with Back / Forward / Reload / Close at quarter intervals.
++            int gray=0;double sum=0;int count=0;
++            for(double f:new double[]{.025,.24,.49,.74,.975})
++                for(int sign:new int[]{-1,1}){
++                    int rgb=p.at((int)(w*f),y+sign*r*2);
++                    if(toolbarGray(rgb)){gray++;sum+=lum(rgb);count++;}
++                }
++            if(gray<10)continue;
++            int bg=(int)(sum/count);
++            boolean other=true;
++            for(double f:new double[]{.125,.375,.625}){
++                int hits=0;int cx=(int)(w*f);
++                for(int yy=y-r;yy<=y+r;yy+=Math.max(1,step))
++                    for(int xx=cx-r;xx<=cx+r;xx+=Math.max(1,step))
++                        if(white(p,xx,yy,bg))hits++;
++                if(hits<4){other=false;break;}
++            }
++            if(!other)continue;
++            for(int x=(int)(w*.855);x<=w*.895;x+=step){
++                if(!white(p,x,y,bg))continue;
++                int diagonal=0,axes=0;
++                for(int sx:new int[]{-1,1})for(int sy:new int[]{-1,1})
++                    for(double f:new double[]{.38,.68,.86})
++                        if(white(p,x+sx*r*f,y+sy*r*f,bg))diagonal++;
++                if(diagonal<10)continue;
++                for(int sign:new int[]{-1,1}){
++                    if(!white(p,x+sign*r*.8,y,bg))axes++;
++                    if(!white(p,x,y+sign*r*.8,bg))axes++;
++                }
++                if(axes<3)continue;
++                return new AdExitRules.Target(BROWSER,x,y,w,h,135,"ia-browser-toolbar");
++            }
++        }
++        return null;
++    }
++    static AdExitRules.Target chooseBrowser(List<AdExitRules.Caption> captions,int w,int h,AdExitRules.Target close){
++        if(!browserEvidence(captions,w,h)||close==null||!BROWSER.equals(close.label)||
++            close.width!=w||close.height!=h||AdExitRules.hasHeaderCountdown(captions,w,h)||
++            WebsiteAdRules.destinationAt(captions,w,h,close))return null;
++        for(AdExitRules.Caption c:captions)
++            if(c.accessible&&c.clickable&&close.x>=c.left&&close.x<c.right&&close.y>=c.top&&close.y<c.bottom&&
++                !WebsiteAdRules.exitLabel(c.text))return null;
++        return close;
++    }
++}
+--- a/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+@@ -20,7 +20,8 @@
+         final int width,height;
+         final List<AdExitRules.Caption> captions=new ArrayList<>();
+         AdExitRules.Target retailCarousel, cross,redditCloseBadge,playableFinalCross,shoppingCross,next,fastBadge,labeledNext,rapidBadge,circleSkip,quietReveal,playoutNext,playoutBlank;
+-        boolean playoutCard,panelEvidence;
++        boolean playoutCard,panelEvidence,fadingAd;
++        AdExitRules.Target fadingClose,browserClose;
+         AdExitRules.Target panelClose;
+         VideoPillRules.Reading videoPill;
+         boolean rapidWrapper,rapidReveal,rapidCountdown,crownHud;
+@@ -333,6 +334,9 @@
+             scan.adChoices=SkipNextRules.adChoices(pixels,w,h);
+             scan.footerCloseMark=FooterCloseRules.mark(pixels,w,h);
+             scan.infoBadge=InfoBadgeRules.mark(pixels,w,h);
++            scan.fadingAd=AdChromeRules.fadingEvidence(scan.width,scan.height,scan.adChoices,scan.infoBadge,bitmap::getPixel);
++            if(scan.fadingAd)scan.fadingClose=AdChromeRules.fadingClose(scan.width,scan.height,scan.adChoices,scan.infoBadge,bitmap::getPixel);
++            scan.browserClose=AdChromeRules.browserClose(scan.width,scan.height,bitmap::getPixel);
+             scan.footerReadyTick=FooterCloseRules.readyTick(pixels,w,h);
+             scan.busPlayable=FastPlayableRules.busBoard(pixels,w,h);
+             scan.videoHeader=SkipNextRules.videoHeader(pixels,w,h);
+--- a/app/src/main/java/com/meowdoku/helper/AdExitRules.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+@@ -371,7 +371,7 @@
+     }
+ 
+     static boolean scopedExit(Target t) {
+-        return t!=null && (PanelAdRules.target(t)||BrowserReturnRules.cornerSkip(t)||SkipNextRules.NEXT.equals(t.label) || (ExploreNextRules.NEXT.equals(t.label) && t.identity!=null) || ShoppingCardRules.scoped(t) || VideoPillRules.target(t) || SponsoredCloseRules.target(t) || WebsiteAdRules.target(t) || RetailCarouselRules.target(t));
++        return t!=null && (AdChromeRules.target(t)||PanelAdRules.target(t)||BrowserReturnRules.cornerSkip(t)||SkipNextRules.NEXT.equals(t.label) || (ExploreNextRules.NEXT.equals(t.label) && t.identity!=null) || ShoppingCardRules.scoped(t) || VideoPillRules.target(t) || SponsoredCloseRules.target(t) || WebsiteAdRules.target(t) || RetailCarouselRules.target(t));
+     }
+ 
+     /** Two independent captures of the same label/location before each tap.
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -755,7 +755,8 @@
+         // exit action. Only independently recognized ads qualify, so game
+         // numbers alone never stop ordinary puzzle/home navigation.
+         int retailStage=RetailCarouselRules.stage(scan.captions,scan.width,scan.height);
+-        boolean recognizedAd=scan.panelEvidence||retailStage!=0||website||scan.adChoices||scan.rapidWrapper||scan.footerCloseMark||
++        boolean embeddedBrowser=AdChromeRules.browserEvidence(scan.captions,scan.width,scan.height);
++        boolean recognizedAd=embeddedBrowser||scan.fadingAd||scan.panelEvidence||retailStage!=0||website||scan.adChoices||scan.rapidWrapper||scan.footerCloseMark||
+             scan.infoBadge||scan.fastBadge!=null||scan.rapidBadge!=null||scan.busPlayable||
+             scan.playoutCard||scan.videoPill!=null||scan.circleSkip!=null||
+             AdExitRules.hasEvidence(scan.captions,scan.width,scan.height)||
+@@ -776,6 +777,19 @@
+                 "Verified ad countdown (including numeric corner control); all exit actions withheld");
+             return new AdExitRules.Detection(true,null,true,false);
+         }
++        if(embeddedBrowser){
++            AdExitRules.Target close=AdChromeRules.chooseBrowser(scan.captions,scan.width,scan.height,scan.browserClose);
++            DiagnosticReport.recognition("Game ad",scan,close,close==null?
++                "Verified IA embedded browser; toolbar exit not yet verified":"Verified IA browser wrapper and independent bottom toolbar X");
++            return new AdExitRules.Detection(true,close,false,false);
++        }
++        if(scan.fadingAd&&scan.fadingClose!=null){
++            AdExitRules.Target close=scan.fadingClose;
++            if(close!=null&&WebsiteAdRules.destinationAt(scan.captions,scan.width,scan.height,close))close=null;
++            DiagnosticReport.recognition("Game ad",scan,close,close==null?
++                "Verified AdChoices and info badge header; waiting for circular X":"Verified circular header X independent of changing creative");
++            return new AdExitRules.Detection(true,close,false,false);
++        }
+         if(scan.panelEvidence){
+             DiagnosticReport.recognition("Game ad",scan,scan.panelClose,
+                 scan.panelClose==null?"Verified embedded ad; no safe Close yet":"Verified embedded panel Close, separate from destination");
+@@ -918,7 +932,7 @@
+             return new AdExitRules.Detection(true,null,true,false);
+         }
+         if(sideClose!=null)footerClose=sideClose;
+-        boolean adEvidence=footerClose!=null || AdExitRules.hasEvidence(scan.captions,scan.width,scan.height) || compactEvidence ||
++        boolean adEvidence=scan.fadingAd || footerClose!=null || AdExitRules.hasEvidence(scan.captions,scan.width,scan.height) || compactEvidence ||
+             cornerCross!=null || scan.labeledNext!=null || scan.rapidWrapper;
+         boolean nextEvidence=SkipNextRules.evidence(scan.captions,scan.width,scan.height,scan.adChoices,
+             scan.videoHeader,scan.videoCTA,scan.next);
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -1019,7 +1019,7 @@
+             sent=AutoPlaceService.tapConfirmedAdExit(ad,()->active.getAsBoolean()&&continuousRunning&&persistentRunning&&!userPaused,
+                 ()->{browserRedirectedTarget=redirectTarget;redirectRepeatLogged=false;
+                     AutoPlaceService.beginContinuousAdRecovery();forgetFrameEvidence();ScreenCaptureService.resetScreenRecognition();},afterTap);
+-        }else sent=home || reveal || WebsiteAdRules.target(ad) || PanelAdRules.target(ad) ? AutoPlaceService.tapOnce(ad.x,ad.y,afterTap):
++        }else sent=home || reveal || WebsiteAdRules.target(ad) || PanelAdRules.target(ad) || AdChromeRules.target(ad) ? AutoPlaceService.tapOnce(ad.x,ad.y,afterTap):
+             AutoPlaceService.tapGenericAdSkip(ad.x,ad.y,afterTap);
+         if(!sent) {if(!home)DiagnosticReport.adResult(actionLabel,false);scheduleAdProbe(active,recheck,stop,1500,true);}
+     }
+@@ -1587,11 +1587,35 @@
+             android.os.Vibrator vibrator=(android.os.Vibrator)getSystemService(VIBRATOR_SERVICE);
+             if(vibrator!=null && vibrator.hasVibrator())vibrator.vibrate(android.os.VibrationEffect.createOneShot(220,android.os.VibrationEffect.DEFAULT_AMPLITUDE));
+         }catch(RuntimeException ignored){}
++        playHelpSound();
+         handler.postDelayed(()->pollHelp(token),2500);
++    }
++    private android.media.MediaPlayer helpPlayer;
++    private boolean helpSoundEnabled(){return getSharedPreferences("detective",0).getBoolean("helpSound",true);}
++    private void playHelpSound(){
++        if(!helpSoundEnabled()||helpPlayer!=null||destroyed)return;
++        try{
++            android.media.AudioManager audio=(android.media.AudioManager)getSystemService(AUDIO_SERVICE);
++            if(audio==null||audio.getRingerMode()!=android.media.AudioManager.RINGER_MODE_NORMAL)return;
++            android.media.AudioAttributes attrs=new android.media.AudioAttributes.Builder()
++                .setUsage(android.media.AudioAttributes.USAGE_NOTIFICATION)
++                .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION).build();
++            helpPlayer=android.media.MediaPlayer.create(this,R.raw.kitty_stuck_alert,attrs,0);
++            if(helpPlayer==null)return;
++            helpPlayer.setLooping(false);
++            helpPlayer.setOnCompletionListener(p->{if(helpPlayer==p)stopHelpSound();});
++            helpPlayer.setOnErrorListener((p,w,e)->{if(helpPlayer==p)stopHelpSound();return true;});
++            helpPlayer.start();
++            DiagnosticReport.event("Help alert: one three-screech sound started");
++        }catch(RuntimeException e){stopHelpSound();android.util.Log.w("MeowdokuHelper","Help sound unavailable",e);}
++    }
++    private void stopHelpSound(){
++        android.media.MediaPlayer player=helpPlayer;helpPlayer=null;
++        if(player!=null){try{player.release();}catch(RuntimeException ignored){}}
+     }
+     private void cancelHelp() {
+         if(!helpWaiting)return;
+-        helpWaiting=false; helpToken++; helpBoard=null; helpProbeInFlight=false;
++        stopHelpSound();helpWaiting=false; helpToken++; helpBoard=null; helpProbeInFlight=false;
+         if(bubble!=null)bubble.setVisibility(View.INVISIBLE);
+         setCatState(R.drawable.cat_ready);
+     }
+@@ -1903,7 +1927,10 @@
+         if (exitMenu != null && exitMenu.isShowing()) return;
+         android.widget.LinearLayout menu = new android.widget.LinearLayout(this);
+         menu.setOrientation(android.widget.LinearLayout.VERTICAL);
+-        menu.setPadding(16, 8, 16, 8);
++        menu.setPadding(dp(16),dp(14),dp(16),dp(14));
++        menu.setBackground(ThemedDialogs.tile(this,ThemedDialogs.INK,ThemedDialogs.GOLD,18));
++        TextView settingsTitle=ThemedDialogs.text(this,"Detective Settings",20,ThemedDialogs.PALE,true);
++        settingsTitle.setPadding(0,0,0,dp(8));menu.addView(settingsTitle);
+         android.widget.Switch auto = new android.widget.Switch(this);
+         auto.setText("Automatic cat placement");
+         auto.setChecked(autoPlace);
+@@ -1920,6 +1947,15 @@
+         firstCatVerification.setText("First-cat verification");
+         firstCatVerification.setChecked(FirstCatSettings.enabled(this));
+         menu.addView(firstCatVerification);
++        android.widget.Switch helpSound=new android.widget.Switch(this);
++        helpSound.setText("Distress sound");helpSound.setChecked(helpSoundEnabled());
++        menu.addView(helpSound);
++        for(android.widget.Switch toggle:new android.widget.Switch[]{auto,advance,persistent,firstCatVerification,helpSound})
++            ThemedDialogs.styleSwitch(toggle);
++        helpSound.setOnCheckedChangeListener((button,enabled)->{
++            getSharedPreferences("detective",0).edit().putBoolean("helpSound",enabled).apply();
++            if(!enabled)stopHelpSound();
++        });
+         firstCatVerification.setOnCheckedChangeListener((button,enabled)->{
+             FirstCatSettings.setEnabled(this,enabled);
+             DiagnosticReport.event("First-cat verification setting "+(enabled?"ON":"OFF")+" (next placement preflight)");
+@@ -1938,18 +1974,22 @@
+         });
+         android.widget.TextView speedLabel=new android.widget.TextView(this);
+         speedLabel.setText("Cat placement speed: "+PlacementSpeedSettings.get(this)+"×");
++        speedLabel.setTextColor(ThemedDialogs.GOLD);speedLabel.setPadding(0,dp(12),0,dp(4));
+         menu.addView(speedLabel);
+         android.widget.SeekBar speeds=new android.widget.SeekBar(this);
+         speeds.setMax(5);
+         speeds.setProgress(PlacementSpeedSettings.get(this)-1);
+         speeds.setContentDescription("Cat placement speed, 1 to 6 times");
+         speeds.setTickMark(getDrawable(R.drawable.speed_tick));
++        speeds.setProgressTintList(android.content.res.ColorStateList.valueOf(ThemedDialogs.GOLD));
++        speeds.setThumbTintList(android.content.res.ColorStateList.valueOf(ThemedDialogs.GOLD));
++        speeds.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(0xff6d5740));
+         menu.addView(speeds);
+         android.widget.LinearLayout marks=new android.widget.LinearLayout(this);
+         marks.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+         for(int i=1;i<=6;i++) {
+             android.widget.TextView mark=new android.widget.TextView(this);
+-            mark.setText(i+"×");mark.setGravity(Gravity.CENTER);mark.setTextSize(12);
++            mark.setText(i+"×");mark.setGravity(Gravity.CENTER);mark.setTextSize(12);mark.setTextColor(ThemedDialogs.MUTED);
+             marks.addView(mark,new android.widget.LinearLayout.LayoutParams(0,-2,1));
+         }
+         menu.addView(marks);
+@@ -1980,7 +2020,7 @@
+         });
+         if(AutoPlaceService.playStoreForeground()) {
+             android.widget.Button closePanel=new android.widget.Button(this);
+-            closePanel.setText("Close Play ad panel");
++            closePanel.setText("Close Play ad panel");ThemedDialogs.styleButton(closePanel);
+             menu.addView(closePanel);
+             closePanel.setOnClickListener(v->{
+                 exitMenu.dismiss();
+@@ -1988,7 +2028,9 @@
+             });
+         }
+         android.widget.Button cancel=new android.widget.Button(this);
+-        cancel.setText("Back to controls");menu.addView(cancel);
++        cancel.setText("Back to controls");ThemedDialogs.styleButton(cancel);
++        android.widget.LinearLayout.LayoutParams backLayout=new android.widget.LinearLayout.LayoutParams(-1,dp(48));backLayout.topMargin=dp(12);
++        menu.addView(cancel,backLayout);
+         exitMenu=scrollingPopup(menu);
+         cancel.setOnClickListener(v -> {exitMenu.dismiss();showControlMenu();});
+         showMenuPopup();
+@@ -2004,7 +2046,8 @@
+             android.view.View.MeasureSpec.makeMeasureSpec(0,android.view.View.MeasureSpec.UNSPECIFIED));
+         int height=Math.min(maxHeight,content.getMeasuredHeight());
+         android.widget.PopupWindow popup=new android.widget.PopupWindow(scroll,width,height,true);
+-        popup.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0xFFF5F5F5));
++        popup.setBackgroundDrawable(ThemedDialogs.tile(this,ThemedDialogs.INK,ThemedDialogs.GOLD,18));
++        popup.setElevation(dp(12));
+         popup.setOutsideTouchable(true);
+         return popup;
+     }
+@@ -2294,7 +2337,7 @@
+     @Override
+     public void onDestroy() {
+         destroyed=true; if(current==this)current=null; menuHeldRun=false; watchdogClock.shutdownNow();
+-        cancelHelp();
++        stopHelpSound();cancelHelp();
+         DiagnosticReport.endSession(this,levelsCompleted,lastStatus);
+         DiagnosticReport.streakEnd();
+         AutoPlaceService.cancelStoreRecovery();
+--- a/app/src/main/java/com/meowdoku/helper/DetectiveDetails.java
++++ b/app/src/main/java/com/meowdoku/helper/DetectiveDetails.java
+@@ -103,11 +103,10 @@
+             String date=df.format(new java.util.Date(f.lastModified()));
+             String size=String.format(Locale.US,"%.1f MB",f.length()/1048576.0);
+             append(body,action("file",date,size+" • Tap to share or delete",GOLD,()->{
+-                new AlertDialog.Builder(a).setTitle("Gameplay video").setMessage(date+" • "+size)
+-                    .setNeutralButton("Cancel",null)
+-                    .setNegativeButton("Delete",(d,w)->new AlertDialog.Builder(a).setTitle("Delete this recording?")
+-                        .setNegativeButton("Cancel",null).setPositiveButton("Delete",(x,y)->{if(f.delete())toast("Video deleted");else toast("Unable to delete video");recordingList();}).show())
+-                    .setPositiveButton("Share",(d,w)->{if(!GameplayRecorder.share(a,f))toast("Unable to share video");}).show();
++                ThemedDialogs.show(a,"Gameplay video",date+" • "+size,
++                    ThemedDialogs.action("Share","Export this recording",3,GREEN,()->{if(!GameplayRecorder.share(a,f))toast("Unable to share video");}),
++                    ThemedDialogs.action("Delete","Permanently remove this recording",2,RED,()->ThemedDialogs.show(a,"Delete this recording?",null,
++                        ThemedDialogs.action("Delete",null,2,RED,()->{if(f.delete())toast("Video deleted");else toast("Unable to delete video");recordingList();}))));
+             }));
+         }
+     }
+@@ -130,11 +129,11 @@
+         LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,dp(42),1);p.setMargins(dp(2),0,dp(2),0);parent.addView(v,p);
+     }
+     private void deleteFiles(File[] files){
+-        new AlertDialog.Builder(a).setTitle(files.length==1?"Delete this report?":"Delete "+files.length+" reports?")
+-            .setMessage("The selected diagnostic ZIP files will be permanently removed.")
+-            .setNegativeButton("Cancel",null).setPositiveButton("Delete",(d,w)->{
++        ThemedDialogs.show(a,files.length==1?"Delete this report?":"Delete "+files.length+" reports?",
++            "The selected diagnostic ZIP files will be permanently removed.",
++            ThemedDialogs.action("Delete",null,2,RED,()->{
+                 int n=0;for(File f:files)if(DiagnosticReport.delete(a,f.getName()))n++;toast(n+" report(s) deleted");fileList();
+-            }).show();
++            }));
+     }
+     private void shareOne(File f){
+         if(!f.isFile()||!DiagnosticReport.validName(f.getName())){toast("Report is no longer available");return;}
+--- a/app/src/main/java/com/meowdoku/helper/MainActivity.java
++++ b/app/src/main/java/com/meowdoku/helper/MainActivity.java
+@@ -68,10 +68,27 @@
+     };
+     @Override protected void onResume(){
+         super.onResume();
++        applyBarAppearance();
+         try {CatOverlayService.setDashboardVisible(true);}
+         catch(RuntimeException|LinkageError e){if(!safeMode)recover("Revealing dashboard",e);}
+         captureUi.removeCallbacks(refreshCapture);
+         if(!safeMode&&!recoveryScheduled)captureUi.post(refreshCapture);
++    }
++    @Override public void onWindowFocusChanged(boolean focused){
++        super.onWindowFocusChanged(focused);if(focused)applyBarAppearance();
++    }
++    private void applyBarAppearance(){
++        View decor=getWindow().getDecorView();
++        decor.post(()->{
++            if(isFinishing()||isDestroyed())return;
++            try{
++                if(android.os.Build.VERSION.SDK_INT>=30){
++                    WindowInsetsController controller=decor.getWindowInsetsController();
++                    if(controller!=null)controller.setSystemBarsAppearance(0,
++                        WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS|WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
++                }else decor.setSystemUiVisibility(decor.getSystemUiVisibility()&~(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR));
++            }catch(RuntimeException e){android.util.Log.w("MeowdokuStartup","System bar appearance unavailable",e);}
++        });
+     }
+     @Override protected void onPause(){
+         captureUi.removeCallbacks(refreshCapture);captureUi.removeCallbacks(markReady);
+@@ -99,6 +116,7 @@
+     }
+     private void buildDashboard(){
+         Window window=getWindow();
++        window.setBackgroundDrawable(new ColorDrawable(INK));
+         window.setStatusBarColor(Color.TRANSPARENT);window.setNavigationBarColor(Color.TRANSPARENT);
+         if(android.os.Build.VERSION.SDK_INT>=29)window.setNavigationBarContrastEnforced(false);
+         // Ensure PhoneWindow has created its DecorView before touching any
+@@ -158,9 +176,13 @@
+         put(dashboard,action(5,accessLabel,accessStatus,()->openAccessibility()),.92f);
+ 
+         LinearLayout game=row();game.setGravity(Gravity.CENTER);game.setBackground(ripple(0xffddba7c,0xff9d773d,18));
+-        game.addView(new DashboardIcon(this,2,INK),new LinearLayout.LayoutParams(dp(28),dp(28)));
++        game.setPadding(dp(12),dp(4),dp(12),dp(4));
++        Bitmap gameCat=BitmapFactory.decodeResource(getResources(),R.drawable.game_cat_source);
++        game.addView(new GameCatHead(this,gameCat,false),new LinearLayout.LayoutParams(dp(52),-1));
+         TextView open=label("Open Meowdoku",20,INK,true,Gravity.CENTER);
+-        game.addView(open,new LinearLayout.LayoutParams(-2,-1));game.setContentDescription("Open Meowdoku");
++        open.setSingleLine(true);open.setAutoSizeTextTypeUniformWithConfiguration(12,20,1,android.util.TypedValue.COMPLEX_UNIT_SP);
++        game.addView(open,new LinearLayout.LayoutParams(0,-1,1));
++        game.addView(new GameCatHead(this,gameCat,true),new LinearLayout.LayoutParams(dp(52),-1));game.setContentDescription("Open Meowdoku");
+         game.setOnClickListener(v->openGame());put(dashboard,game,.96f);
+ 
+         LinearLayout lower=row();reportCount=label("0 saved",12,MUTED,false,Gravity.CENTER);
+@@ -168,15 +190,7 @@
+         quick(lower,4,"Statistics",label("Performance & record",11,MUTED,false,Gravity.CENTER),()->showStatistics(),1);
+         put(dashboard,lower,1.18f);
+         setContentView(frame);frame.requestApplyInsets();
+-        // Wait for attachment; the controller belongs to the attached view,
+-        // not the as-yet-uninitialized PhoneWindow.
+-        if(android.os.Build.VERSION.SDK_INT>=30)frame.post(()->{
+-            try{
+-                WindowInsetsController controller=frame.getWindowInsetsController();
+-                if(controller!=null)controller.setSystemBarsAppearance(0,
+-                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS|WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+-            }catch(RuntimeException e){android.util.Log.w("MeowdokuStartup","System bar appearance unavailable",e);}
+-        });
++        applyBarAppearance();
+     }
+     private static void updateText(TextView view,String text){if(!android.text.TextUtils.equals(view.getText(),text))view.setText(text);}
+     private void recover(String stage,Throwable error){
+@@ -286,10 +300,12 @@
+     }
+     private void manageCat(){
+         if(CatOverlayService.overlayActive()){
+-            new AlertDialog.Builder(this).setTitle("Floating detective").setItems(new String[]{"Hide solution overlay","Stop floating cat"},(d,i)->{
+-                if(i==0){Intent cmd=new Intent("com.meowdoku.helper.HIDE_SOLUTION");cmd.setPackage(getPackageName());sendBroadcast(cmd);}
+-                else stopService(new Intent(this,CatOverlayService.class));
+-            }).setNegativeButton("Cancel",null).show();return;
++            ThemedDialogs.show(this,"Floating detective",null,
++                ThemedDialogs.action("Hide solution overlay","Keep the floating detective active",0,GOLD,()->{
++                    Intent cmd=new Intent("com.meowdoku.helper.HIDE_SOLUTION");cmd.setPackage(getPackageName());sendBroadcast(cmd);
++                }),
++                ThemedDialogs.action("Stop floating cat","End the current overlay session",1,ThemedDialogs.RED,()->stopService(new Intent(this,CatOverlayService.class))));
++            return;
+         }
+         if(!Settings.canDrawOverlays(this)){startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,Uri.parse("package:"+getPackageName())));return;}
+         startService(new Intent(this,CatOverlayService.class));toast("Cat enabled. Open Meowdoku and tap Start.");
+@@ -323,12 +339,11 @@
+     private void showStatistics(){new DetectiveDetails(this).statistics(this::resetStats);}
+     private void resetStats(){
+         if(CatOverlayService.runActive()){toast("Stop or exit the current run before resetting statistics.");return;}
+-        new AlertDialog.Builder(this).setTitle("Reset performance statistics?")
+-            .setMessage("The lifetime puzzle count, unassisted record and saved reports will be kept.")
+-            .setNegativeButton("Cancel",null).setPositiveButton("Reset",(d,w)->{
++        ThemedDialogs.show(this,"Reset performance statistics?","The lifetime puzzle count, unassisted record and saved reports will be kept.",
++            ThemedDialogs.action("Reset",null,4,ThemedDialogs.RED,()->{
+                 if(!CatOverlayService.runActive()){VerificationStatistics.get(this).reset();DiagnosticReport.resetPerformance(this);toast("Performance statistics reset.");}
+                 else toast("Stop the current run first.");
+-            }).show();
++            }));
+     }
+     private void toast(String message){Toast.makeText(this,message,Toast.LENGTH_SHORT).show();}
+     private static void paw(Canvas c,Paint p,float x,float y,float scale){
+@@ -337,17 +352,47 @@
+         c.drawOval(1,-20,11,-5,p);c.drawOval(12,-13,23,-1,p);c.restore();
+     }
+     private final class PawBackground extends Drawable{
+-        final Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);
++        private final Paint base=new Paint(Paint.ANTI_ALIAS_FLAG), prints=new Paint(Paint.ANTI_ALIAS_FLAG);
+         @Override public void draw(Canvas c){
+-            Rect b=getBounds();if(b.width()<=0||b.height()<=0)return;p.setShader(new LinearGradient(0,0,b.width(),b.height(),new int[]{0xff271c16,0xff15100e,0xff35241b},null,Shader.TileMode.CLAMP));
+-            c.drawRect(b,p);p.setShader(null);p.setColor(0x17d8ac73);float step=dp(90),sc=dp(1)*.52f;
++            Rect b=getBounds();if(b.width()<=0||b.height()<=0)return;
++            // Reset gradient paint alpha on every redraw. Paw alpha never
++            // touches it, including after activity resume or an inset change.
++            base.setAlpha(255);base.setColorFilter(null);
++            base.setShader(new LinearGradient(b.left,b.top,b.right,b.bottom,new int[]{0xff271c16,0xff15100e,0xff35241b},null,Shader.TileMode.CLAMP));
++            c.drawRect(b,base);prints.setColor(0x17d8ac73);float step=dp(90),sc=dp(1)*.52f;
+             for(int i=0;i*step<b.height()+step;i++)for(int j=0;j*step<b.width()+step;j++){
+-                c.save();float x=j*step+(i%2)*step*.5f,y=i*step+step*.2f;c.rotate((i+j)%2==0?-22:22,x,y);paw(c,p,x,y,sc);c.restore();
++                c.save();float x=b.left+j*step+(i%2)*step*.5f,y=b.top+i*step+step*.2f;
++                c.rotate((i+j)%2==0?-22:22,x,y);paw(c,prints,x,y,sc);c.restore();
+             }
+         }
+-        @Override public void setAlpha(int a){p.setAlpha(a);}
+-        @Override public void setColorFilter(ColorFilter f){p.setColorFilter(f);}
++        @Override public void setAlpha(int a){/* Opaque, fixed dashboard background. */}
++        @Override public void setColorFilter(ColorFilter f){/* Keep fixed theme colors. */}
+         @Override public int getOpacity(){return PixelFormat.OPAQUE;}
++    }
++    /** Show the exact head in Greg's supplied photo, clipped to its silhouette.
++     * The right-hand decoration is a mirror of the same pixels, not a second
++     * floating or interactive overlay. */
++    private static final class GameCatHead extends View{
++        final Bitmap source;final boolean mirror;final Paint p=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.FILTER_BITMAP_FLAG);
++        final Path silhouette=new Path();
++        GameCatHead(android.content.Context c,Bitmap source,boolean mirror){
++            super(c);this.source=source;this.mirror=mirror;setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
++            // Source coordinates, following the actual contour of the user's upload.
++            silhouette.moveTo(310,805);silhouette.cubicTo(280,730,245,515,262,414);
++            silhouette.cubicTo(275,330,340,374,410,421);silhouette.cubicTo(475,465,530,515,582,542);
++            silhouette.cubicTo(655,510,724,503,803,500);silhouette.cubicTo(845,421,928,289,980,257);
++            silhouette.cubicTo(1027,222,1073,272,1100,347);silhouette.cubicTo(1139,445,1152,547,1155,641);
++            silhouette.cubicTo(1219,713,1267,808,1276,902);silhouette.cubicTo(1286,1015,1235,1103,1152,1164);
++            silhouette.cubicTo(1029,1244,853,1274,694,1254);silhouette.cubicTo(541,1242,409,1199,330,1114);
++            silhouette.cubicTo(265,1042,253,966,274,883);silhouette.cubicTo(286,845,298,827,310,805);silhouette.close();
++        }
++        @Override protected void onDraw(Canvas c){
++            if(source==null)return;
++            float z=Math.min(getWidth(),getHeight())/1070f;
++            c.save();c.translate(getWidth()/2f,getHeight()/2f);if(mirror)c.scale(-1,1);
++            c.scale(z,z);c.translate(-770,-753);c.clipPath(silhouette);
++            c.drawBitmap(source,null,new RectF(0,0,1536,1435),p);c.restore();
++        }
+     }
+     private static class DashboardIcon extends View{
+         final int type,color;final Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);
+--- /dev/null
++++ b/app/src/main/java/com/meowdoku/helper/ThemedDialogs.java
+@@ -0,0 +1,82 @@
++package com.meowdoku.helper;
++
++import android.app.Activity;
++import android.app.Dialog;
++import android.content.Context;
++import android.content.res.ColorStateList;
++import android.graphics.*;
++import android.graphics.drawable.*;
++import android.view.*;
++import android.widget.*;
++
++/** Only helper-owned UI is themed; system permission and sharing UI remains Android-owned. */
++final class ThemedDialogs {
++    static final int INK=0xff201813,PANEL=0xff34271f,GOLD=0xffe8c483,PALE=0xffffedcf,MUTED=0xffd3bea3,RED=0xffffa99b,EDGE=0xff876842;
++    static int dp(Context c,float v){return Math.round(v*c.getResources().getDisplayMetrics().density);}
++    static GradientDrawable tile(Context c,int fill,int edge,int radius){
++        GradientDrawable d=new GradientDrawable();d.setColor(fill);d.setStroke(dp(c,1),edge);d.setCornerRadius(dp(c,radius));return d;
++    }
++    static Drawable touch(Context c,int fill,int edge,int radius){return new RippleDrawable(ColorStateList.valueOf(0x33ffffff),tile(c,fill,edge,radius),null);}
++    static TextView text(Context c,String s,int sp,int color,boolean bold){
++        TextView t=new TextView(c);t.setText(s);t.setTextSize(sp);t.setTextColor(color);
++        if(bold)t.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));return t;
++    }
++    static final class Action {
++        final String title,subtitle;final int icon,color;final Runnable run;
++        Action(String title,String subtitle,int icon,int color,Runnable run){this.title=title;this.subtitle=subtitle;this.icon=icon;this.color=color;this.run=run;}
++    }
++    static Action action(String title,String subtitle,int icon,int color,Runnable run){return new Action(title,subtitle,icon,color,run);}
++    static void show(Activity a,String title,String subtitle,Action... actions){
++        if(a.isFinishing()||a.isDestroyed())return;
++        Dialog dialog=new Dialog(a);
++        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
++        LinearLayout root=new LinearLayout(a);root.setOrientation(LinearLayout.VERTICAL);
++        root.setPadding(dp(a,18),dp(a,18),dp(a,18),dp(a,12));root.setBackground(tile(a,INK,GOLD,22));
++        TextView heading=text(a,title,22,PALE,true);root.addView(heading,new LinearLayout.LayoutParams(-1,-2));
++        if(subtitle!=null&&!subtitle.isEmpty()){
++            TextView note=text(a,subtitle,13,MUTED,false);note.setPadding(0,dp(a,5),0,dp(a,5));root.addView(note,new LinearLayout.LayoutParams(-1,-2));
++        }
++        for(Action item:actions){
++            LinearLayout row=new LinearLayout(a);row.setGravity(Gravity.CENTER_VERTICAL);row.setPadding(dp(a,12),dp(a,11),dp(a,12),dp(a,11));row.setBackground(touch(a,PANEL,EDGE,14));
++            row.addView(new Glyph(a,item.icon,item.color),new LinearLayout.LayoutParams(dp(a,30),dp(a,30)));
++            LinearLayout words=new LinearLayout(a);words.setOrientation(LinearLayout.VERTICAL);words.setPadding(dp(a,12),0,0,0);
++            words.addView(text(a,item.title,17,item.color,true));
++            if(item.subtitle!=null&&!item.subtitle.isEmpty())words.addView(text(a,item.subtitle,12,MUTED,false));
++            row.addView(words,new LinearLayout.LayoutParams(0,-2,1));
++            row.setFocusable(true);row.setContentDescription(item.title);row.setMinimumHeight(dp(a,52));
++            row.setOnClickListener(v->{dialog.dismiss();if(item.run!=null)item.run.run();});
++            LinearLayout.LayoutParams cell=new LinearLayout.LayoutParams(-1,-2);cell.topMargin=dp(a,10);root.addView(row,cell);
++        }
++        TextView cancel=text(a,"Cancel",16,GOLD,true);cancel.setGravity(Gravity.CENTER);cancel.setBackground(touch(a,INK,0xff5d4934,12));
++        LinearLayout.LayoutParams cp=new LinearLayout.LayoutParams(-1,dp(a,46));cp.topMargin=dp(a,12);root.addView(cancel,cp);
++        cancel.setFocusable(true);cancel.setOnClickListener(v->dialog.dismiss());
++        dialog.setContentView(root);dialog.setCanceledOnTouchOutside(true);
++        Window window=dialog.getWindow();
++        if(window!=null){window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);window.setDimAmount(.62f);}
++        dialog.show();
++        if(window!=null){int width=Math.min(dp(a,380),a.getResources().getDisplayMetrics().widthPixels-dp(a,36));window.setLayout(width,-2);window.setGravity(Gravity.CENTER);}
++    }
++    static void styleSwitch(Switch s){
++        s.setTextColor(PALE);s.setMinimumHeight(dp(s.getContext(),48));s.setButtonTintList(ColorStateList.valueOf(GOLD));
++        int[][] states={{android.R.attr.state_checked},{}};
++        s.setThumbTintList(new ColorStateList(states,new int[]{GOLD,0xffb29b80}));
++        s.setTrackTintList(new ColorStateList(states,new int[]{0xff947342,0xff5d4b3a}));
++    }
++    static void styleButton(Button b){
++        b.setAllCaps(false);b.setTextColor(GOLD);b.setBackground(touch(b.getContext(),PANEL,EDGE,12));b.setMinimumHeight(dp(b.getContext(),48));
++    }
++    private static final class Glyph extends View {
++        final int kind,color;final Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);
++        Glyph(Context c,int kind,int color){super(c);this.kind=kind;this.color=color;setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);}
++        @Override protected void onDraw(Canvas c){
++            c.save();c.translate(getWidth()/2f,getHeight()/2f);float z=Math.min(getWidth(),getHeight())/48f;c.scale(z,z);
++            p.setColor(color);p.setStyle(Paint.Style.STROKE);p.setStrokeCap(Paint.Cap.ROUND);p.setStrokeJoin(Paint.Join.ROUND);p.setStrokeWidth(3.5f);
++            if(kind==0){Path q=new Path();q.moveTo(-20,0);q.quadTo(0,-23,20,0);q.quadTo(0,23,-20,0);c.drawPath(q,p);c.drawCircle(0,0,6,p);c.drawLine(-19,-19,19,19,p);}
++            else if(kind==1){c.drawArc(-17,-17,17,17,-48,276,false,p);c.drawLine(0,-21,0,-2,p);}
++            else if(kind==2){c.drawRoundRect(-11,-12,11,18,2,2,p);c.drawLine(-17,-13,17,-13,p);c.drawLine(-6,-19,6,-19,p);c.drawLine(-4,-6,-4,10,p);c.drawLine(4,-6,4,10,p);}
++            else if(kind==3){c.drawLine(-12,0,10,-13,p);c.drawLine(-12,0,10,13,p);c.drawCircle(-14,0,5,p);c.drawCircle(13,-15,5,p);c.drawCircle(13,15,5,p);}
++            else{c.drawArc(-17,-17,17,17,-40,300,false,p);c.drawLine(17,-16,17,-4,p);c.drawLine(17,-4,5,-4,p);}
++            c.restore();
++        }
++    }
++}
+--- /dev/null
++++ b/app/src/main/res/values/styles.xml
+@@ -0,0 +1,14 @@
++<resources>
++    <style name="DetectiveTheme" parent="@android:style/Theme.Material.NoActionBar">
++        <item name="android:windowBackground">#201813</item>
++        <item name="android:colorAccent">#E8C483</item>
++        <item name="android:colorControlActivated">#E8C483</item>
++        <item name="android:textColorPrimary">#FFEDCF</item>
++        <item name="android:textColorSecondary">#D3BEA3</item>
++        <item name="android:statusBarColor">#201813</item>
++        <item name="android:navigationBarColor">#201813</item>
++        <item name="android:windowLightStatusBar">false</item>
++        <item name="android:windowLightNavigationBar">false</item>
++        <item name="android:forceDarkAllowed">false</item>
++    </style>
++</resources>
+--- /dev/null
++++ b/tests/AdChrome102Test.java
+@@ -0,0 +1,57 @@
++package com.meowdoku.helper;
++
++import java.awt.*;
++import java.awt.image.BufferedImage;
++import java.util.List;
++
++public final class AdChrome102Test {
++    static final int W=1440,H=3120;
++    static void check(boolean v,String msg){if(!v)throw new AssertionError(msg);}
++    static BufferedImage fade(boolean dark,boolean glyph) {
++        BufferedImage b=new BufferedImage(W,H,BufferedImage.TYPE_INT_RGB);
++        Graphics2D g=b.createGraphics();g.setColor(dark?new Color(45,32,25):new Color(238,238,238));g.fillRect(0,0,W,H);
++        g.setColor(Color.WHITE);g.fillRect(0,120,W,93);
++        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING,RenderingHints.VALUE_ANTIALIAS_ON);
++        g.setColor(new Color(244,244,244));g.fillOval(46,150,92,92);
++        g.setColor(new Color(45,45,45));g.setStroke(new BasicStroke(6));g.drawOval(46,150,92,92);
++        if(glyph){g.setStroke(new BasicStroke(9,BasicStroke.CAP_ROUND,BasicStroke.JOIN_ROUND));g.drawLine(73,177,111,215);g.drawLine(73,215,111,177);}
++        g.dispose();return b;
++    }
++    static BufferedImage browser(boolean glyph,boolean neighbors){
++        BufferedImage b=new BufferedImage(W,H,BufferedImage.TYPE_INT_RGB);
++        Graphics2D g=b.createGraphics();g.setColor(new Color(218,64,35));g.fillRect(0,0,W,H);
++        g.setColor(new Color(190,190,190));g.fillRect(0,2940,W,H-2940);
++        g.setColor(Color.WHITE);g.setStroke(new BasicStroke(7,BasicStroke.CAP_ROUND,BasicStroke.JOIN_ROUND));
++        if(neighbors){g.drawLine(193,3015,179,3029);g.drawLine(179,3029,193,3043);
++            g.drawLine(527,3015,541,3029);g.drawLine(541,3029,527,3043);g.drawOval(887,3015,27,27);}
++        if(glyph){g.drawLine(1245,3014,1275,3044);g.drawLine(1245,3044,1275,3014);}
++        g.dispose();return b;
++    }
++    static AdExitRules.Caption c(String text,int l,int t,int r,int b,boolean click){return new AdExitRules.Caption(text,l,t,r,b,true,click);}
++    public static void main(String[] args){
++        var a=fade(true,true);var b=fade(false,true);
++        var x=AdChromeRules.fadingClose(W,H,true,true,a::getRGB);
++        var y=AdChromeRules.fadingClose(W,H,true,true,b::getRGB);
++        check(x!=null&&y!=null&&x.same(y)&&Math.abs(x.x-92)<12&&Math.abs(x.y-196)<12,"Circular X survives the changing creative");
++        check(AdChromeRules.fadingClose(W,H,false,true,a::getRGB)==null,"No AdChoices, no specialized close");
++        check(AdChromeRules.fadingClose(W,H,true,false,a::getRGB)==null,"No lower info badge, no specialized close");
++        check(AdChromeRules.fadingClose(W,H,true,true,fade(false,false)::getRGB)==null,"Empty ring is not an exit");
++        var p=browser(true,true);var exit=AdChromeRules.browserClose(W,H,p::getRGB);
++        check(exit!=null&&Math.abs(exit.x-1260)<15&&Math.abs(exit.y-3029)<15,"Only the isolated far-right footer X is selected");
++        check(AdChromeRules.browserClose(W,H,browser(false,true)::getRGB)==null,"Missing X");
++        check(AdChromeRules.browserClose(W,H,browser(true,false)::getRGB)==null,"Missing toolbar neighbors");
++        var root=c("IAInternalBrowserView",0,128,1440,3120,false);
++        var wheel=c("Spinning wheel",145,859,1293,2009,true);
++        var terms=c("T&Cs apply.",1083,2913,1293,2940,true);
++        check(AdChromeRules.chooseBrowser(List.of(root,wheel,terms),W,H,exit)==exit,"Reported IA browser AX geometry + footer X");
++        check(AdChromeRules.chooseBrowser(List.of(wheel,terms),W,H,exit)==null,"Never tap an unrecognized browser");
++        check(AdChromeRules.chooseBrowser(List.of(root,c("Open app",1200,2990,1400,3110,true)),W,H,exit)==null,"Reject competing destination");
++        check(AdChromeRules.chooseBrowser(List.of(root,c("Skip in 5",20,120,170,180,false)),W,H,exit)==null,"Wait for countdown");
++        check(AdExitRules.scopedExit(x)&&AdExitRules.scopedExit(exit),"Both exits require fresh scoped gating");
++        var gate=new AdExitRules.Gate();var scope=new AdExitRules.Scope(7,4,17);
++        check(gate.observeExplore(x,new AdExitRules.Evidence(scope,1,1000),1030)==AdExitRules.Gate.WAIT,"First screen cannot tap");
++        check(gate.observeExplore(x,new AdExitRules.Evidence(scope,1,1000),1040)==AdExitRules.Gate.WAIT,"Repeated cached screen cannot tap");
++        check(gate.observeExplore(y,new AdExitRules.Evidence(scope,2,1100),1140)==AdExitRules.Gate.TAP,"Changing creative with stable fixed close can be confirmed");
++        System.out.println("AdChrome102Test passed: fading ad, bounded close detection, browser controls and scoped confirmation");
++    }
++}
+--- /dev/null
++++ b/tests/DashboardPixels102.java
+@@ -0,0 +1,17 @@
++package com.meowdoku.helper;
++import javax.imageio.ImageIO;
++import java.io.File;
++public final class DashboardPixels102 {
++    public static void main(String[] a)throws Exception{
++        var first=ImageIO.read(new File(a[0]));var next=ImageIO.read(new File(a[1]));
++        if(first==null||next==null||first.getWidth()!=next.getWidth()||first.getHeight()!=next.getHeight())throw new AssertionError("Dashboard screenshot size");
++        for(double x:new double[]{.012,.988})for(double y:new double[]{.18,.36,.57,.79,.90}){
++            int ix=(int)(x*first.getWidth()),iy=(int)(y*first.getHeight());
++            for(var image:new java.awt.image.BufferedImage[]{first,next}){
++                int p=image.getRGB(ix,iy),r=p>>16&255,g=p>>8&255,b=p&255;
++                if(r>105||g>90||b>90)throw new AssertionError("Paw background light after draw/resume at "+ix+","+iy+": "+Integer.toHexString(p));
++            }
++        }
++        System.out.println("Dashboard remains dark after background/resume cycling.");
++    }
++}
