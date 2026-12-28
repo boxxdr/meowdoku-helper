@@ -1,0 +1,681 @@
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 102
+-        versionName '1.02'
++        versionCode 103
++        versionName '1.03'
+         testInstrumentationRunner 'com.meowdoku.helper.RecordingSmoke'
+     }
+ }
+--- a/app/src/main/java/com/meowdoku/helper/AdChromeRules.java
++++ b/app/src/main/java/com/meowdoku/helper/AdChromeRules.java
+@@ -12,14 +12,62 @@
+     private static int at(Pixel p,double x,double y){return lum(p.at((int)Math.round(x),(int)Math.round(y)));}
+     private static boolean neutral(int a){int r=a>>16&255,g=a>>8&255,b=a&255;return Math.max(r,Math.max(g,b))-Math.min(r,Math.min(g,b))<=25;}
+     static boolean fadingEvidence(int w,int h,boolean choices,boolean info,Pixel p){
+-        if(w<300||h<=w||!choices||!info)return false;
+-        // Bright, full-width strip above the dark/light creative, marked by
+-        // an independent AdChoices glyph and lower blue info capsule.
++        if(w<300||h<=w||!choices)return false;
++        // Require the independent AdChoices glyph and the pale SDK strip
++        // before considering the narrow, full-resolution badge fallback.
+         int white=0;
+         for(double x:new double[]{.18,.30,.45,.60,.75,.83})
+             for(double y:new double[]{.048,.055,.062})
+                 if(at(p,w*x,h*y)>=225)white++;
+-        return white>=15;
++        return white>=15 && (info || headerInfo(w,h,p));
++    }
++    private static boolean infoBlue(int p){
++        int r=p>>16&255,g=p>>8&255,b=p&255;
++        return b>125&&b-r>35&&b-g>10;
++    }
++    private static boolean infoPale(int p){
++        int r=p>>16&255,g=p>>8&255,b=p&255;
++        int lo=Math.min(r,Math.min(g,b)),hi=Math.max(r,Math.max(g,b));
++        return lo>150&&hi-lo<85;
++    }
++    private static double badgeFraction(Pixel p,int x,int y,int rx,int ry,
++        double l,double t,double r,double b,boolean blue){
++        int total=0,hit=0,step=Math.max(1,rx/12);
++        for(int yy=y+(int)Math.round(t*ry);yy<=y+(int)Math.round(b*ry);yy+=step)
++            for(int xx=x+(int)Math.round(l*rx);xx<=x+(int)Math.round(r*rx);xx+=step){
++                total++;int rgb=p.at(xx,yy);
++                if(blue?infoBlue(rgb):infoPale(rgb))hit++;
++            }
++        return total==0?0:hit/(double)total;
++    }
++    // v1.02 report: the blue capsule is still visible, but scaling the
++    // pink-backed badge to 480px erases the narrow i. Check original
++    // pixels ONLY in the fixed SDK footer location. Preserve all four
++    // outline sides, pale margins, empty interior and a central blue stem.
++    // Never turn this into the general-purpose info badge / X fallback.
++    static boolean headerInfo(int w,int h,Pixel p){
++        if(w<300||h<=w)return false;
++        int step=Math.max(1,w/720);
++        for(int rx=Math.max(6,(int)Math.round(w*.018));rx<=Math.round(w*.026);rx+=step){
++            int ry=Math.max(4,(int)Math.round(rx*.65));
++            for(int y=(int)(h*.925);y<=h*.950;y+=step)
++                for(int x=(int)(w*.045);x<=w*.083;x+=step){
++                    if(x-1.4*rx<1||x+1.4*rx>=w-1||y-1.9*ry<1||y+1.9*ry>=h-1)continue;
++                    if(!infoPale(p.at(x,y-(int)Math.round(1.6*ry)))||
++                        !infoPale(p.at(x,y+(int)Math.round(1.6*ry))))continue;
++                    if(badgeFraction(p,x,y,rx,ry,-.55,-1.15,.55,-.7,true)<.48||
++                        badgeFraction(p,x,y,rx,ry,-.55,.7,.55,1.15,true)<.48||
++                        badgeFraction(p,x,y,rx,ry,-1.03,-.45,-.72,.45,true)<.50||
++                        badgeFraction(p,x,y,rx,ry,.72,-.45,1.03,.45,true)<.50||
++                        badgeFraction(p,x,y,rx,ry,-.13,-.30,.13,.48,true)<.32||
++                        badgeFraction(p,x,y,rx,ry,-.59,-.32,-.32,.34,false)<.75||
++                        badgeFraction(p,x,y,rx,ry,.32,-.32,.59,.34,false)<.75||
++                        badgeFraction(p,x,y,rx,ry,-.65,-1.9,.65,-1.45,false)<.75||
++                        badgeFraction(p,x,y,rx,ry,-.65,1.45,.65,1.9,false)<.75)continue;
++                    return true;
++                }
++        }
++        return false;
+     }
+     static AdExitRules.Target fadingClose(int w,int h,boolean choices,boolean info,Pixel p){
+         if(!fadingEvidence(w,h,choices,info,p))return null;
+--- a/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+@@ -335,7 +335,9 @@
+             scan.footerCloseMark=FooterCloseRules.mark(pixels,w,h);
+             scan.infoBadge=InfoBadgeRules.mark(pixels,w,h);
+             scan.fadingAd=AdChromeRules.fadingEvidence(scan.width,scan.height,scan.adChoices,scan.infoBadge,bitmap::getPixel);
+-            if(scan.fadingAd)scan.fadingClose=AdChromeRules.fadingClose(scan.width,scan.height,scan.adChoices,scan.infoBadge,bitmap::getPixel);
++            // The independent footer badge was already established on
++            // this bitmap (either the standard or original-pixel check).
++            if(scan.fadingAd)scan.fadingClose=AdChromeRules.fadingClose(scan.width,scan.height,scan.adChoices,true,bitmap::getPixel);
+             scan.browserClose=AdChromeRules.browserClose(scan.width,scan.height,bitmap::getPixel);
+             scan.footerReadyTick=FooterCloseRules.readyTick(pixels,w,h);
+             scan.busPlayable=FastPlayableRules.busBoard(pixels,w,h);
+--- a/app/src/main/java/com/meowdoku/helper/AdFocusRecovery.java
++++ b/app/src/main/java/com/meowdoku/helper/AdFocusRecovery.java
+@@ -5,9 +5,11 @@
+ final class AdFocusRecovery {
+     static final long WAIT_MS=24000, MAX_FRAME_AGE_MS=3500, RETRY_MS=5000, POST_RESTORE_WAIT_MS=8000;
+     private long first=-1,retryAfter=Long.MAX_VALUE,restoredAt=-1;
++    static final long UNKNOWN_FIRST_MS=25000L, UNKNOWN_SECOND_MS=45000L, UNKNOWN_OBSERVATION_MS=3000L;
++    private AdExitRules.Evidence unknownFirst;
+     private int attempts;
+     private boolean inFlight,awaitingAdAfterRestore;
+-    void reset(){first=-1;retryAfter=Long.MAX_VALUE;restoredAt=-1;attempts=0;inFlight=false;awaitingAdAfterRestore=false;}
++    void reset(){unknownFirst=null;first=-1;retryAfter=Long.MAX_VALUE;restoredAt=-1;attempts=0;inFlight=false;awaitingAdAfterRestore=false;}
+     boolean shouldTry(long now,boolean confirmedAd,boolean countdown,boolean retryExhausted,AdExitRules.Evidence evidence){
+         if(inFlight||attempts>=2||!confirmedAd||evidence==null||evidence.scope==null||evidence.scope.window<0||
+             now<evidence.at||now-evidence.at>MAX_FRAME_AGE_MS)return false;
+@@ -16,7 +18,20 @@
+         if(attempts!=0)return now>=retryAfter;
+         return retryExhausted||now-first>=WAIT_MS;
+     }
+-    void attempted(){attempts++;inFlight=true;retryAfter=Long.MAX_VALUE;awaitingAdAfterRestore=false;}
++    void interruptUnknown(){unknownFirst=null;}
++    boolean shouldTryUnknown(long now,long progressAge,boolean quiet,AdExitRules.Evidence evidence){
++        if(!quiet){interruptUnknown();return false;}
++        if(inFlight||attempts>=2||progressAge<0||progressAge>=StallWatchdog.STALL_MS||
++            evidence==null||evidence.scope==null||evidence.scope.window<0||
++            now<evidence.at||now-evidence.at>MAX_FRAME_AGE_MS)return false;
++        if(unknownFirst==null||!unknownFirst.scope.same(evidence.scope)||evidence.at<unknownFirst.at){
++            unknownFirst=evidence;return false;
++        }
++        if(unknownFirst.timestamp==evidence.timestamp||evidence.at-unknownFirst.at<UNKNOWN_OBSERVATION_MS)return false;
++        if(progressAge<(attempts==0?UNKNOWN_FIRST_MS:UNKNOWN_SECOND_MS))return false;
++        return attempts==0||now>=retryAfter;
++    }
++    void attempted(){unknownFirst=null;attempts++;inFlight=true;retryAfter=Long.MAX_VALUE;awaitingAdAfterRestore=false;}
+     void finished(boolean restored,long now){
+         if(!inFlight)return;
+         inFlight=false;
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -43,6 +43,11 @@
+     private final Handler h = new Handler(Looper.getMainLooper());
+     private final NumericCountdownRules.Gate numericCountdown=new NumericCountdownRules.Gate();
+     private int generation;
++    private long lastFocusInteraction=-1,focusInteractionSerial;
++    static boolean focusInteractionQuiet(){
++        AutoPlaceService a=active;
++        return a!=null&&(a.lastFocusInteraction<0||now()-a.lastFocusInteraction>=5000L);
++    }
+     private final StoreExitRules.Session storeSession=new StoreExitRules.Session();
+     private final StoreExitRules.GameOrigin gameOrigin=new StoreExitRules.GameOrigin();
+     private boolean running;
+@@ -140,6 +145,7 @@
+         int type=e.getEventType();
+         if(type==AccessibilityEvent.TYPE_TOUCH_INTERACTION_START||
+                 type==AccessibilityEvent.TYPE_VIEW_CLICKED||type==AccessibilityEvent.TYPE_VIEW_SCROLLED){
++            lastFocusInteraction=now();focusInteractionSerial++;
+             CharSequence pkg=e.getPackageName();
+             if(type==AccessibilityEvent.TYPE_TOUCH_INTERACTION_START||
+                 (pkg!=null&&BrowserReturnRules.external(pkg.toString())))browserReturn.interaction();
+@@ -678,6 +684,8 @@
+         if("android".equals(resolved.activityInfo.packageName))return focusRejected("ambiguous launcher");
+         String launcher=resolved.activityInfo.packageName;
+         int generation=a.generation;
++        long interaction=a.focusInteractionSerial;
++        java.util.function.BooleanSupplier safeActive=()->stillActive.getAsBoolean()&&a.focusInteractionSerial==interaction;
+         try{
+             if(!a.performGlobalAction(GLOBAL_ACTION_HOME))return focusRejected("Android declined HOME action");
+         }catch(RuntimeException e){return focusRejected("HOME action threw "+e.getClass().getSimpleName());}
+@@ -685,7 +693,7 @@
+         // A HOME gesture being accepted does not prove the app minimized.
+         // Wait briefly for the actual default launcher. Never launch over a
+         // different foreground app; do not interact with launcher contents.
+-        a.h.postDelayed(()->awaitLauncher(a,generation,launcher,launch,stillActive,finished,now()+2100),450);
++        a.h.postDelayed(()->awaitLauncher(a,generation,launcher,launch,safeActive,finished,now()+2100),450);
+         return true;
+     }
+     private static String foregroundPackage(AutoPlaceService a){
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -153,6 +153,7 @@
+                 " Re-enable Meowdoku capture if needed.",false);return;
+         }
+         if(CatTrayRules.LOADING_STATUS.equals(captureMessage)) {
++            focusRecovery.interruptUnknown();
+             scanInProgress=false;
+             adGate.forgetPending();homeGate.forgetPending();
+             if(!CatTrayRules.LOADING_STATUS.equals(lastStatus)) {
+@@ -232,6 +233,7 @@
+                 }
+                 if(bubble!=null)bubble.setVisibility(View.INVISIBLE);
+                 int token=continuousToken;
++                if(tryUnknownFocusRecovery(()->continuousRunning&&token==continuousToken,()->scanNext(token)))return;
+                 handler.postDelayed(()->scanNext(token),ScreenRecognitionRules.POLL_MS);
+                 return;
+             }
+@@ -677,6 +679,7 @@
+             ScreenCaptureService.ScreenCheck result=(screen,board,ad)->{
+                 if(!active.getAsBoolean()) return;
+                 if(screen==CatTrayRules.LOADING_SCREEN) {
++                    focusRecovery.interruptUnknown();
+                     adGate.forgetPending();
+                     recheck.run();return;
+                 }
+@@ -783,16 +786,30 @@
+         if(!persistentRunning||!continuousRunning||userPaused||!active.getAsBoolean()||
+             !focusRecovery.shouldTry(android.os.SystemClock.elapsedRealtime(),detection.visible,
+                 detection.countdown||detection.pillWaiting,exhausted,ScreenCaptureService.freshAdEvidence()))return false;
++        return dispatchFocusRecovery(false,active,recheck,stop);
++    }
++    private boolean tryUnknownFocusRecovery(java.util.function.BooleanSupplier active,Runnable recheck){
++        if(!persistentRunning||!continuousRunning||userPaused||verifyingPlacement||AutoPlaceService.busy()||
++            !active.getAsBoolean()||ScreenCaptureService.captureState()!=2||AutoPlaceService.storeRecoveryPending())return false;
++        long now=android.os.SystemClock.elapsedRealtime();
++        AdExitRules.Evidence fresh=ScreenCaptureService.freshUnknownFocusEvidence();
++        if(fresh!=null&&focusRecovery.stillAdAfterRestore(now,fresh))
++            DiagnosticReport.event("Focus refresh: returned to game but a fresh scan still shows an unfamiliar screen");
++        if(!focusRecovery.shouldTryUnknown(now,stallWatchdog.progressAge(levelsCompleted,now),AutoPlaceService.focusInteractionQuiet(),fresh))return false;
++        return dispatchFocusRecovery(true,active,recheck,()->askForHelp("Unfamiliar screen recovery failed",false));
++    }
++    private boolean dispatchFocusRecovery(boolean unknown,java.util.function.BooleanSupplier active,Runnable recheck,Runnable stop){
+         focusRecovery.attempted();
+         adGate.forgetPending();homeGate.forgetPending();stalledReveal.interrupt();adBack.interrupt();
+-        DiagnosticReport.event("Stalled verified ad: guarded game minimize / restore attempt "+focusRecovery.attempts()+" of 2");
++        DiagnosticReport.event((unknown?"Stalled unfamiliar screen":"Stalled verified ad")+": guarded game minimize / restore attempt "+focusRecovery.attempts()+" of 2");
+         DiagnosticReport.adAttempt("Game focus refresh");
+         boolean sent=AutoPlaceService.refreshGameFocus(active,ok->{
+             DiagnosticReport.adResult("Game focus refresh",ok);
+             if(!active.getAsBoolean())return;
+             focusRecovery.finished(ok,android.os.SystemClock.elapsedRealtime());
+             if(ok){AutoPlaceService.beginContinuousAdRecovery();forgetFrameEvidence();ScreenCaptureService.resetScreenRecognition();
+-                scheduleAdProbe(active,recheck,stop,250,true);}
++                if(unknown)handler.postDelayed(()->{if(active.getAsBoolean())recheck.run();},350);
++                else scheduleAdProbe(active,recheck,stop,250,true);}
+             else {DiagnosticReport.streakEnd();recheck.run();}
+         });
+         if(!sent){DiagnosticReport.adResult("Game focus refresh",false);focusRecovery.finished(false,android.os.SystemClock.elapsedRealtime());return false;}
+@@ -802,6 +819,7 @@
+             Runnable recheck,Runnable stop) {
+         if(!active.getAsBoolean()) return;
+         if(detection.visible){
++            focusRecovery.interruptUnknown();
+             long now=android.os.SystemClock.elapsedRealtime();
+             AdExitRules.Evidence fresh=ScreenCaptureService.freshAdEvidence();
+             if(focusRecovery.stillAdAfterRestore(now,fresh))
+@@ -1587,16 +1605,46 @@
+             android.os.Vibrator vibrator=(android.os.Vibrator)getSystemService(VIBRATOR_SERVICE);
+             if(vibrator!=null && vibrator.hasVibrator())vibrator.vibrate(android.os.VibrationEffect.createOneShot(220,android.os.VibrationEffect.DEFAULT_AMPLITUDE));
+         }catch(RuntimeException ignored){}
+-        playHelpSound();
++        startDistressReminders(token);
+         handler.postDelayed(()->pollHelp(token),2500);
++    }
++    private final HelpRecoveryRules.DistressReminders distressReminders=new HelpRecoveryRules.DistressReminders();
++    private Runnable distressReminder;
++    private void startDistressReminders(int token){
++        cancelDistressReminders();
++        distressReminders.start(token,android.os.SystemClock.uptimeMillis());
++        dispatchDistressReminder(token);
++    }
++    private void dispatchDistressReminder(int token){
++        if(!helpWaiting||token!=helpToken||destroyed||userPaused)return;
++        distressReminder=null;
++        long now=android.os.SystemClock.uptimeMillis();
++        int call=distressReminders.take(token,now);
++        if(call>0){
++            DiagnosticReport.event("Distress reminder "+call+" of "+HelpRecoveryRules.DistressReminders.MAX_CALLS);
++            playHelpSound(false);
++        }
++        long delay=distressReminders.delay(token,now);
++        if(delay>=0){
++            distressReminder=()->dispatchDistressReminder(token);
++            handler.postDelayed(distressReminder,delay);
++        }
++    }
++    private void cancelDistressReminders(){
++        if(distressReminder!=null){handler.removeCallbacks(distressReminder);distressReminder=null;}
++        distressReminders.cancel();
+     }
+     private android.media.MediaPlayer helpPlayer;
+     private boolean helpSoundEnabled(){return getSharedPreferences("detective",0).getBoolean("helpSound",true);}
+-    private void playHelpSound(){
++    private void playHelpSound(boolean preview){
+         if(!helpSoundEnabled()||helpPlayer!=null||destroyed)return;
+         try{
+             android.media.AudioManager audio=(android.media.AudioManager)getSystemService(AUDIO_SERVICE);
+-            if(audio==null||audio.getRingerMode()!=android.media.AudioManager.RINGER_MODE_NORMAL)return;
++            if(audio==null||audio.getRingerMode()!=android.media.AudioManager.RINGER_MODE_NORMAL||
++                audio.getStreamVolume(android.media.AudioManager.STREAM_NOTIFICATION)==0){
++                if(preview)android.widget.Toast.makeText(this,"Notification sound is muted. Enable it to hear Kitty.",android.widget.Toast.LENGTH_SHORT).show();
++                return;
++            }
+             android.media.AudioAttributes attrs=new android.media.AudioAttributes.Builder()
+                 .setUsage(android.media.AudioAttributes.USAGE_NOTIFICATION)
+                 .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION).build();
+@@ -1606,7 +1654,7 @@
+             helpPlayer.setOnCompletionListener(p->{if(helpPlayer==p)stopHelpSound();});
+             helpPlayer.setOnErrorListener((p,w,e)->{if(helpPlayer==p)stopHelpSound();return true;});
+             helpPlayer.start();
+-            DiagnosticReport.event("Help alert: one three-screech sound started");
++            DiagnosticReport.event(preview?"Distress sound preview started":"Help alert: one three-screech sound started");
+         }catch(RuntimeException e){stopHelpSound();android.util.Log.w("MeowdokuHelper","Help sound unavailable",e);}
+     }
+     private void stopHelpSound(){
+@@ -1615,7 +1663,7 @@
+     }
+     private void cancelHelp() {
+         if(!helpWaiting)return;
+-        stopHelpSound();helpWaiting=false; helpToken++; helpBoard=null; helpProbeInFlight=false;
++        cancelDistressReminders();stopHelpSound();helpWaiting=false; helpToken++; helpBoard=null; helpProbeInFlight=false;
+         if(bubble!=null)bubble.setVisibility(View.INVISIBLE);
+         setCatState(R.drawable.cat_ready);
+     }
+@@ -1682,6 +1730,7 @@
+         beginScreenRecovery();
+     }
+     private void forgetFrameEvidence() {
++        focusRecovery.interruptUnknown();
+         boolean pendingScoped=adGate.scopedPending();
+         boolean retained=adGate.retainOnFrameLoss(ScreenCaptureService.adScope(),android.os.SystemClock.elapsedRealtime());
+         if(pendingScoped)DiagnosticReport.event(retained?
+@@ -1729,6 +1778,7 @@
+         if(!ScreenCaptureService.requestAdProbe((screen,board,ad)->{
+             if(!continuousRunning || token!=continuousToken) return;
+             if(screen==CatTrayRules.LOADING_SCREEN) {
++                focusRecovery.interruptUnknown();
+                 adGate.forgetPending();phase=0;handler.postDelayed(()->scanNext(token),CatTrayRules.POLL_MS);return;
+             }
+             if(screen==FrameRecoveryRules.FRAME_UNAVAILABLE) {
+@@ -1747,6 +1797,7 @@
+             }
+             adGate.forgetPending(); adBack.interrupt();
+             if(board!=null || screen!=CompletionDetector.NONE) resetAdState();
++            else if(tryUnknownFocusRecovery(()->continuousRunning&&token==continuousToken,()->scanNext(token)))return;
+             if(screen!=CompletionDetector.NONE) {
+                 navigationTaps=0;
+                 navigateInterstitial(token,screen);
+@@ -1834,6 +1885,7 @@
+         if(!ScreenCaptureService.requestCompletionMonitor((screen,board,ad)->{
+             if(!continuousRunning || token!=continuousToken) return;
+             if(screen==CatTrayRules.LOADING_SCREEN) {
++                focusRecovery.interruptUnknown();
+                 adGate.forgetPending();phase=0;handler.postDelayed(()->scanNext(token),CatTrayRules.POLL_MS);return;
+             }
+             if(screen==FrameRecoveryRules.FRAME_UNAVAILABLE) {
+@@ -1849,6 +1901,7 @@
+             }
+             adGate.forgetPending(); adBack.interrupt();
+             if(board!=null || screen!=CompletionDetector.NONE) resetAdState();
++            else if(tryUnknownFocusRecovery(()->continuousRunning&&token==continuousToken,()->checkCompletion(token)))return;
+             if(board!=null && !java.util.Arrays.equals(board.regions,completedRegions)) {
+                 for(int col:board.solution) if(col>=0) {
+                     watchdogBoard(board);
+@@ -1948,13 +2001,14 @@
+         firstCatVerification.setChecked(FirstCatSettings.enabled(this));
+         menu.addView(firstCatVerification);
+         android.widget.Switch helpSound=new android.widget.Switch(this);
+-        helpSound.setText("Distress sound");helpSound.setChecked(helpSoundEnabled());
++        helpSound.setText("Distress sound (test on enable)");helpSound.setChecked(helpSoundEnabled());
+         menu.addView(helpSound);
+         for(android.widget.Switch toggle:new android.widget.Switch[]{auto,advance,persistent,firstCatVerification,helpSound})
+             ThemedDialogs.styleSwitch(toggle);
+         helpSound.setOnCheckedChangeListener((button,enabled)->{
+             getSharedPreferences("detective",0).edit().putBoolean("helpSound",enabled).apply();
+-            if(!enabled)stopHelpSound();
++            stopHelpSound();
++            if(enabled)playHelpSound(true);
+         });
+         firstCatVerification.setOnCheckedChangeListener((button,enabled)->{
+             FirstCatSettings.setEnabled(this,enabled);
+--- a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
++++ b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+@@ -254,6 +254,8 @@
+          .append("; adChoices: ").append(scan.adChoices)
+          .append("; footer ad mark: ").append(scan.footerCloseMark)
+          .append("; rounded info badge: ").append(scan.infoBadge)
++         .append("; SDK header evidence: ").append(scan.fadingAd)
++         .append("; SDK header X: ").append(scan.fadingClose==null?"none":scan.fadingClose.x+","+scan.fadingClose.y)
+          .append("; footer ready tick: ").append(scan.footerReadyTick).append('\n');
+         b.append("Recognized captions (OCR or accessibility):\n");
+         int n=0;
+--- a/app/src/main/java/com/meowdoku/helper/HelpRecoveryRules.java
++++ b/app/src/main/java/com/meowdoku/helper/HelpRecoveryRules.java
+@@ -5,6 +5,23 @@
+ 
+ /** Conservative warning and board checks, independent of Android. */
+ final class HelpRecoveryRules {
++    /** Bounded distress reminders, independent of help polling and reporting.
++     * A late timer still emits just one call; it never catches up in bursts. */
++    static final class DistressReminders {
++        static final int MAX_CALLS=4;
++        static final long INTERVAL_MS=60000L;
++        private int episode=-1,calls;
++        private long nextAt=Long.MAX_VALUE;
++        void start(int token,long now){episode=token;calls=0;nextAt=now;}
++        int take(int token,long now){
++            if(episode!=token||calls>=MAX_CALLS||now<nextAt)return 0;
++            calls++;nextAt=calls==MAX_CALLS?Long.MAX_VALUE:now+INTERVAL_MS;return calls;
++        }
++        long delay(int token,long now){
++            return episode!=token||calls>=MAX_CALLS||nextAt==Long.MAX_VALUE?-1:Math.max(0,nextAt-now);
++        }
++        void cancel(){episode=-1;calls=0;nextAt=Long.MAX_VALUE;}
++    }
+     static boolean lastChance(List<AdExitRules.Caption> captions,int w,int h) {
+         if(w<=0 || h<=w)return false;
+         for(AdExitRules.Caption c:captions) {
+--- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
++++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+@@ -87,7 +87,21 @@
+     private long geometryEpoch=0;
+     private static long nextAdCaptureEpoch;
+     private long adCaptureEpoch=++nextAdCaptureEpoch;
+-    private AdExitRules.Evidence adFrameEvidence;
++    private AdExitRules.Evidence adFrameEvidence,unknownFocusFrame;
++    // Only a fresh analyzed, positively scoped failed-board scan may
++    // authorize this non-clicking rescue. Never use a cached/failed scan.
++    static AdExitRules.Evidence freshUnknownFocusEvidence(){
++        ScreenCaptureService a=active;
++        AdExitRules.Evidence fresh=freshAdEvidence();
++        return a!=null&&fresh!=null&&fresh==a.unknownFocusFrame?fresh:null;
++    }
++    private void noteUnknownFocus(boolean eligible,AdExitDetector.Scan ad,AdExitRules.Detection d){
++        unknownFocusFrame=null;
++        if(eligible&&ad!=null&&ad.visualInspected&&ad.width<ad.height&&
++            !d.visible&&d.target==null&&!d.countdown&&!d.pillWaiting&&!d.lastChance&&
++            !AdExitRules.hasHeaderCountdown(ad.captions,ad.width,ad.height))
++            unknownFocusFrame=freshAdEvidence();
++    }
+     static AdExitRules.Scope adScope() {
+         ScreenCaptureService a=active;
+         if(a==null || a.finished || !a.captureVisible || a.projection==null)return null;
+@@ -231,9 +245,13 @@
+         return true;
+     }
+     private void deliverTransition(int screen,BoardAnalyzer.Result board,AdExitDetector.Scan ad) {
++        deliverTransition(screen,board,ad,false);
++    }
++    private void deliverTransition(int screen,BoardAnalyzer.Result board,AdExitDetector.Scan ad,boolean unknownEligible) {
+         ScreenCheck cb=transitionCallback;
+         transitionCallback=null; lightweightAdProbe=false; fastBadgeProbe=false; playoutProbe=false; completionMonitor=false; scopedAdConfirmation=false; awaitingFrame=false; busy=false;
+         AdExitRules.Detection detection=AutoPlaceService.adDetection(ad);
++        noteUnknownFocus(unknownEligible&&screen==CompletionDetector.NONE&&board==null,ad,detection);
+         DiagnosticReport.leaderboardFrame(screen,board!=null||screen>CompletionDetector.NONE||
+             screen==CatTrayRules.LOADING_SCREEN||detection.visible||detection.target!=null);
+         if(detection.lastChance)DiagnosticReport.screenState(ScreenStateTiming.State.WARNING);
+@@ -341,7 +359,7 @@
+     }
+     private void invalidateGeometry(){
+         geometryEpoch++;mappingReady=false;mappedBounds=null;clearFirstCatReserve();
+-        adCaptureEpoch=++nextAdCaptureEpoch;adFrameEvidence=null;recordingGate.reset();
++        adCaptureEpoch=++nextAdCaptureEpoch;adFrameEvidence=null;unknownFocusFrame=null;recordingGate.reset();
+         unknownFrames.reset();clearPreparedTray();lastLoadingAt=-1;
+     }
+     // Resize the existing MediaProjection virtual display, not the projection
+@@ -506,7 +524,7 @@
+                 }
+                 @Override public void onCapturedContentVisibilityChanged(boolean visible) {
+                     if(captureVisible!=visible) {
+-                        adCaptureEpoch=++nextAdCaptureEpoch;adFrameEvidence=null;
++                        adCaptureEpoch=++nextAdCaptureEpoch;adFrameEvidence=null;unknownFocusFrame=null;
+                     }
+                     captureVisible=visible;
+                     if(!visible) { mappingReady=false;clearFirstCatReserve();recordingGate.reset(); }
+@@ -692,6 +710,7 @@
+             // Record provenance for this newly acquired, normalized image only.
+             // Replacing an ImageReader surface must not change the projection epoch.
+             AdExitRules.Scope scope=storeCallback==null?adScope():null;
++            unknownFocusFrame=null;
+             adFrameEvidence=screenshot!=null && scope!=null?
+                 new AdExitRules.Evidence(scope,image.getTimestamp(),lastFreshImageAt):null;
+             // Cache permitted capture on the reader handler, BEFORE any OCR
+@@ -791,7 +810,7 @@
+                                     unknownFrames.unknown(result.fingerprint,now());
+                                 else unknownFrames.reset();
+                             }
+-                            deliverTransition(result.screen,result.board,result.ad);
++                            deliverTransition(result.screen,result.board,result.ad,result.unknownEligible&&!result.unchanged);
+                         });
+                     } catch(Throwable e) {
+                         android.util.Log.w("MeowdokuHelper","Transition scan failed",e);
+@@ -845,6 +864,7 @@
+                             if(detection.target!=null)reportAd(detection.target);else reportAdWaiting(detection);
+                             return;
+                         }
++                        noteUnknownFocus(continuous&&result.unknownEligible&&!result.unchanged,result.ad,detection);
+                         if(continuous && !result.unchanged)unknownFrames.unknown(result.fingerprint,now());
+                         DiagnosticReport.screenState(ScreenStateTiming.State.UNKNOWN);
+                         report(continuous?"Puzzle not detected. Monitoring screen.":"Puzzle not detected. Please try again.");
+@@ -866,7 +886,7 @@
+         BoardAnalyzer.Result board;
+         AdExitDetector.Scan ad;
+         int[] fingerprint;
+-        boolean unchanged;
++        boolean unchanged,unknownEligible;
+     }
+     private AdExitDetector.Scan inspectAd(Bitmap screenshot) {
+         long started=now();
+@@ -972,6 +992,9 @@
+             if(out.board!=null){out.ad=null;return out;}
+         }
+         if(lookForAd && out.ad==null)out.ad=inspectAd(frame);
++        // A failed hint/ready-tray board scan is NOT an unfamiliar screen.
++        // Leave such puzzles to the ordinary verification/watchdog path.
++        out.unknownEligible=lookForAd&&!hint&&!ready&&out.ad!=null;
+         return out;
+     }
+ 
+--- a/app/src/main/java/com/meowdoku/helper/SkipNextRules.java
++++ b/app/src/main/java/com/meowdoku/helper/SkipNextRules.java
+@@ -245,11 +245,31 @@
+         }
+         return false;
+     }
++    // Letterboxed retail video: independently recognize a centered offer
++    // and a separate sale/refund claim. Claim Offer is evidence, never a tap.
++    static boolean retailOffer(List<AdExitRules.Caption> captions,int w,int h,boolean videoHeader,AdExitRules.Target next){
++        if(!videoHeader||w<=0||h<=w||next==null||!NEXT.equals(next.label)||
++            next.width!=w||next.height!=h||next.y<h*.035||next.y>h*.135||
++            next.x<=0||next.x>=w||(next.x>w*.16&&next.x<w*.84))return false;
++        boolean offer=false,detail=false;
++        for(AdExitRules.Caption c:captions){
++            if(c.left<0||c.right>w||c.top<0||c.bottom>h||c.right<=c.left||c.bottom<=c.top)continue;
++            String v=AdExitRules.normalize(c.text);
++            float x=(c.left+c.right)*.5f,y=(c.top+c.bottom)*.5f;
++            if(x>=w*.25&&x<=w*.75&&y>=h*.70&&y<=h*.87&&c.right-c.left>=w*.10&&
++                c.right-c.left<=w*.85&&c.bottom-c.top>=h*.009&&c.bottom-c.top<=h*.08&&
++                v.equals("claim offer"))offer=true;
++            if(x>=w*.18&&x<=w*.82&&y>=h*.20&&y<=h*.73&&c.right-c.left>=w*.15&&
++                (v.matches("buy +[0-9]+ +get *[0-9]+ +free")||
++                 (v.contains("days")&&v.contains("refund"))))detail=true;
++        }
++        return offer&&detail;
++    }
+     static boolean evidence(List<AdExitRules.Caption> captions,int w,int h,boolean adChoices,
+             boolean videoHeader,boolean videoCTA,AdExitRules.Target next) {
+         return evidence(captions,w,h,adChoices) ||
+             (next!=null && NEXT.equals(next.label) && videoHeader &&
+-             (videoCTA || videoTextCTA(captions,w,h)));
++             (videoCTA || videoTextCTA(captions,w,h) || retailOffer(captions,w,h,videoHeader,next)));
+     }
+     // A standalone centered domain above a footer button is a strong
+     // commercial-ad cue when accompanied by the actual AdChoices mark.
+@@ -299,6 +319,13 @@
+     static AdExitRules.Target choose(List<AdExitRules.Caption> captions,int w,int h,boolean adChoices,
+             AdExitRules.Target visual,boolean videoHeader,boolean videoCTA) {
+         if(!evidence(captions,w,h,adChoices,videoHeader,videoCTA,visual) || AdExitRules.hasCountdown(captions,h)) return null;
++        if(retailOffer(captions,w,h,videoHeader,visual)){
++            if(AdExitRules.hasHeaderCountdown(captions,w,h)||WebsiteAdRules.destinationAt(captions,w,h,visual))return null;
++            for(AdExitRules.Caption c:captions)
++                if(c.accessible&&c.clickable&&visual.x>=c.left&&visual.x<c.right&&visual.y>=c.top&&visual.y<c.bottom&&
++                    !WebsiteAdRules.exitLabel(c.text))return null;
++            return new AdExitRules.Target(NEXT,visual.x,visual.y,w,h,36,"letterboxed-retail-offer");
++        }
+         for(AdExitRules.Caption c:captions) {
+             String s=AdExitRules.normalize(c.text);
+             float x=(c.left+c.right)*.5f,y=(c.top+c.bottom)*.5f;
+--- a/app/src/main/java/com/meowdoku/helper/StallWatchdog.java
++++ b/app/src/main/java/com/meowdoku/helper/StallWatchdog.java
+@@ -60,6 +60,9 @@
+     synchronized void restart(int levels,long now) {
+         resetCase(levels,now);
+     }
++    synchronized long progressAge(int levels,long now){
++        return running&&!reported&&levels==completed&&now>=since?now-since:-1;
++    }
+     synchronized boolean expired(int levels) {return running && reported && completed==levels;}
+     synchronized void progress(int levels,long now) {
+         if(!running)return;
+--- /dev/null
++++ b/tests/DistressReminders103Test.java
+@@ -0,0 +1,26 @@
++package com.meowdoku.helper;
++public final class DistressReminders103Test {
++    static void check(boolean condition,String msg){if(!condition)throw new AssertionError(msg);}
++    public static void main(String[] args){
++        var reminders=new HelpRecoveryRules.DistressReminders();
++        long start=1000;int token=12;
++        reminders.start(token,start);
++        for(int i=0;i<4;i++){
++            long time=start+i*60000L;
++            if(i>0)check(reminders.take(token,time-1)==0,"No premature alert");
++            check(reminders.take(token,time)==i+1,"One call at each minute");
++            check(reminders.take(token,time)==0,"No duplicate call");
++            check(reminders.delay(token,time)==(i<3?60000:-1),"Bounded schedule");
++        }
++        check(reminders.take(token,start+240000)==0,"No fifth call");
++        reminders.start(13,start);
++        check(reminders.take(13,start)==1,"Fresh episode starts immediately");
++        reminders.cancel();
++        check(reminders.take(13,start+60000)==0&&reminders.delay(13,start+60000)==-1,"Recovery or stop cancels reminders");
++        reminders.start(14,start);
++        check(reminders.take(13,start+60000)==0,"Old episode cannot cry after new help request");
++        check(reminders.take(14,start+190000)==1,"Late callback emits just one call");
++        check(reminders.take(14,start+190000)==0&&reminders.delay(14,start+190000)==60000,"No catch-up burst after delay");
++        System.out.println("DistressReminders103Test passed: four calls, minute spacing, cancellation, stale episode and delayed callbacks.");
++    }
++}
+--- /dev/null
++++ b/tests/Jewelry103Test.java
+@@ -0,0 +1,32 @@
++package com.meowdoku.helper;
++import java.awt.*;
++import java.awt.image.BufferedImage;
++public final class Jewelry103Test {
++    static void check(boolean b,String msg){if(!b)throw new AssertionError(msg);}
++    static BufferedImage frame(boolean blueBorder,boolean stem,boolean whiteHeader,boolean close,boolean lower) {
++        BufferedImage b=AdChrome102Test.fade(true,close);
++        Graphics2D g=b.createGraphics();
++        g.setColor(new Color(172,38,42));g.fillRect(0,250,1440,2870);
++        if(!whiteHeader){g.setColor(new Color(172,38,42));g.fillRect(220,120,1100,110);}
++        int y=lower?2926:2480;
++        g.setColor(new Color(223,191,192));g.fillRoundRect(50,y-44,80,88,22,22);
++        g.setColor(new Color(9,122,241));g.setStroke(new BasicStroke(7));
++        if(blueBorder)g.drawRoundRect(60,y-19,60,38,22,22);
++        if(stem){g.setStroke(new BasicStroke(6));g.drawLine(90,y-2,90,y+10);g.fillOval(87,y-12,6,6);}
++        g.dispose();return b;
++    }
++    public static void main(String[] args){
++        var b=frame(true,true,true,true,true);
++        check(AdChromeRules.headerInfo(1440,3120,b::getRGB),"Full-size pink-backed compact badge has independent narrow information stem");
++        var close=AdChromeRules.fadingClose(1440,3120,true,false,b::getRGB);
++        check(close!=null&&Math.abs(close.x-92)<12&&Math.abs(close.y-196)<12,"Header-specific fallback recovers the genuine X");
++        check(AdChromeRules.fadingClose(1440,3120,false,false,b::getRGB)==null,"No independent AdChoices");
++        check(AdChromeRules.fadingClose(1440,3120,true,false,frame(true,false,true,true,true)::getRGB)==null,"Missing center i");
++        check(AdChromeRules.fadingClose(1440,3120,true,false,frame(false,true,true,true,true)::getRGB)==null,"Missing blue outline");
++        check(AdChromeRules.fadingClose(1440,3120,true,false,frame(true,true,false,true,true)::getRGB)==null,"Wrong header");
++        check(AdChromeRules.fadingClose(1440,3120,true,false,frame(true,true,true,false,true)::getRGB)==null,"No close X");
++        check(AdChromeRules.fadingClose(1440,3120,true,false,frame(true,true,true,true,false)::getRGB)==null,"Wrong badge location");
++        check(AdExitRules.scopedExit(close),"Fresh-frame scoped gate still required");
++        System.out.println("Jewelry103Test passed: narrow full-resolution badge fallback; missing badge, X, AdChoices and header rejected.");
++    }
++}
+--- /dev/null
++++ b/tests/Recovery103Test.java
+@@ -0,0 +1,51 @@
++package com.meowdoku.helper;
++import java.util.*;
++public final class Recovery103Test {
++    static void check(boolean ok,String why){if(!ok)throw new AssertionError(why);}
++    static AdExitRules.Caption c(String s,int l,int t,int r,int b){return new AdExitRules.Caption(s,l,t,r,b,false,false);}
++    static AdExitRules.Evidence e(AdExitRules.Scope scope,long frame,long time){return new AdExitRules.Evidence(scope,frame,time);}
++    public static void main(String[] args){
++        int w=1440,h=3120;
++        var next=new AdExitRules.Target(SkipNextRules.NEXT,100.2f,210,w,h,30);
++        var offer=c("Claim Offer",397,2408,1048,2502);
++        var sale=c("BUY 3 GET2 FREE",177,810,1340,999);
++        var refund=c("30 days no reason refund",469,2158,1103,2212);
++        for(var detail:List.of(sale,refund)){
++            var target=SkipNextRules.choose(List.of(offer,detail),w,h,false,next,true,false);
++            check(target!=null&&target.x==next.x&&target.y==next.y&&AdExitRules.scopedExit(target),"Real retail report geometry: corroborated corner skip only");
++        }
++        check(SkipNextRules.choose(List.of(offer),w,h,false,next,true,false)==null,"Offer alone insufficient");
++        check(SkipNextRules.choose(List.of(sale),w,h,false,next,true,false)==null,"Sale alone insufficient");
++        check(SkipNextRules.choose(List.of(offer,sale),w,h,false,next,false,false)==null,"Letterbox required");
++        check(SkipNextRules.choose(List.of(offer,sale),w,h,false,null,true,false)==null,"Never tap CTA");
++        check(SkipNextRules.choose(List.of(offer,sale,c("Skip in 5",20,100,180,220)),w,h,false,next,true,false)==null,"Countdown blocks");
++        check(SkipNextRules.choose(List.of(offer,sale,new AdExitRules.Caption("Buy now",20,100,180,260,true,true)),w,h,false,next,true,false)==null,"Clickable commercial content blocks");
++        var s=new AdExitRules.Scope(8,1,1);var restored=new AdExitRules.Scope(8,2,2);
++        var f=new AdFocusRecovery();
++        check(!f.shouldTryUnknown(20000,20000,true,e(s,1,20000)),"First observation alone");
++        check(!f.shouldTryUnknown(24000,24000,true,e(s,2,24000)),"No early refresh");
++        check(f.shouldTryUnknown(25000,25000,true,e(s,3,25000)),"First rescue at 25 seconds");
++        f.attempted();f.finished(true,26000);
++        check(f.stillAdAfterRestore(27000,e(restored,4,27000)),"Fresh post-restore evidence");
++        check(!f.shouldTryUnknown(27000,27000,true,e(restored,4,27000)),"Post-restore initial observation");
++        check(!f.shouldTryUnknown(44000,44000,true,e(restored,5,44000)),"No early retry");
++        check(f.shouldTryUnknown(45000,45000,true,e(restored,6,45000)),"Second rescue at 45 seconds");
++        f.attempted();f.finished(false,46000);
++        check(!f.shouldTryUnknown(60000,60000,true,e(restored,7,60000)),"Cap two");
++        f.reset();
++        check(!f.shouldTryUnknown(40000,40000,true,e(s,1,35000)),"Stale rejected");
++        check(!f.shouldTryUnknown(41000,41000,true,e(s,2,41000)),"First fresh frame");
++        check(!f.shouldTryUnknown(45000,45000,true,e(s,2,45000)),"Repeated frame not confirmation");
++        check(!f.shouldTryUnknown(46000,46000,true,e(restored,3,46000)),"Changed scope requires reconfirmation");
++        check(!f.shouldTryUnknown(49000,49000,false,e(restored,4,49000)),"Recent interaction blocks and resets");
++        check(!f.shouldTryUnknown(52000,52000,true,e(restored,5,52000)),"Fresh observations after manual interaction");
++        check(!f.shouldTryUnknown(75000,75000,true,e(restored,6,75000)),"Never displace watchdog");
++        var clock=new StallWatchdog();
++        check(clock.progressAge(0,10000)==-1,"Idle clock");
++        clock.restart(0,1000);
++        check(clock.progressAge(0,26000)==25000,"Age from original progress");
++        clock.progress(1,27000);
++        check(clock.progressAge(1,28000)==1000&&clock.progressAge(0,28000)==-1,"Verified progress resets age");
++        System.out.println("Recovery103Test passed: actual retail geometry, destination/countdown guards, 25/45-second bounded rescue, freshness, scope and interaction gates.");
++    }
++}
