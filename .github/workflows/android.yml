@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper 1.05
+name: Build Meowdoku Helper 1.06
 
 on:
   workflow_dispatch:
@@ -3463,6 +3463,18 @@ jobs:
           java -cp /tmp/meow-v105-metrics com.meowdoku.helper.VerificationStatisticsTest
           java -cp /tmp/meow-v105-metrics com.meowdoku.helper.StreakStatisticsTest
           java -cp /tmp/meow-v105-metrics com.meowdoku.helper.PerformanceHistoryTest
+
+      - name: "Directional paw spells, extended tears and transition tracing (1.06)"
+        run: |
+          set -euo pipefail
+          patch --batch --forward --fuzz=0 -p1 < patches/directional-magic-106.patch
+          mkdir -p app/src/main/assets/detective /tmp/meow-v106-tests
+          sha256sum -c assets/v106/sha256.txt
+          cp assets/v106/*.webp app/src/main/assets/detective/
+          javac -d /tmp/meow-v106-tests "$root"/{AdExitRules,AdBackRecovery,PlacementRecovery,PlayableAdFlow,StoreExitRules,HomeScreenRules,SkipNextRules,FastPlayableRules,CaptureFrameRules,CompactAdRules,RapidNextRules,StallWatchdog,CircleSkipRules,ReportNoticeRules,HelpRecoveryRules,FooterCloseRules,PlayablePuzzleExitRules,BoardReadyRules,FirstCatRecovery,FrameRecoveryRules,ExploreNextRules,InMobiRules,KnownPlanRules,AccessibleSkipRules,PuzzleTiming,InfoBadgeRules,StalledAdReveal,PlayoutRevealRules,GoldenFishRules,PlacementSpeedRules,ScreenRecognitionRules,ScreenStateTiming,CatTrayRules,PerformanceDiagnostics,ShoppingCardRules,VideoPillRules,SponsoredCloseRules,WebsiteAdRules,NumericCountdownRules,AdFocusRecovery,LeaderboardRules,RetailCarouselRules,BrowserReturnRules,RecordingRules,PanelAdRules,AdChromeRules,HeaderControls104,PopSelector104,Leaderboard105,TransitionTiming106}.java tests/*.java
+          for test in tests/*Test.java; do
+            java -Djava.awt.headless=true -cp /tmp/meow-v106-tests com.meowdoku.helper."$(basename "$test" .java)"
+          done
 
       - name: Build APK
         run: |
