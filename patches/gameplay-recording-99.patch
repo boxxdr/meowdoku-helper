@@ -448,10 +448,10 @@ index a266020..ac9652a 100644
      static synchronized boolean streakComplete(){
 diff --git a/app/src/main/java/com/meowdoku/helper/GameplayRecorder.java b/app/src/main/java/com/meowdoku/helper/GameplayRecorder.java
 new file mode 100644
-index 0000000..abe94f8
+index 0000000..a4360c1
 --- /dev/null
 +++ b/app/src/main/java/com/meowdoku/helper/GameplayRecorder.java
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,205 @@
 +package com.meowdoku.helper;
 +
 +import android.content.Context;
@@ -519,7 +519,8 @@ index 0000000..abe94f8
 +        if(f==null||!validName(f.getName())||!new File(directory(c),f.getName()).isFile())return false;
 +        android.net.Uri uri=android.net.Uri.parse("content://com.meowdoku.helper.diagnostics/"+f.getName());
 +        Intent i=new Intent(Intent.ACTION_SEND).setType("video/mp4").putExtra(Intent.EXTRA_STREAM,uri)
-+            .setClipData(android.content.ClipData.newRawUri(f.getName(),uri)).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
++            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
++        i.setClipData(android.content.ClipData.newRawUri(f.getName(),uri));
 +        try{c.startActivity(Intent.createChooser(i,"Share gameplay video").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));return true;}
 +        catch(RuntimeException ex){return false;}
 +    }
