@@ -1,0 +1,724 @@
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -10,8 +10,8 @@
+         applicationId 'com.meowdoku.helper'
+         minSdk 26
+         targetSdk 35
+-        versionCode 103
+-        versionName '1.03'
++        versionCode 104
++        versionName '1.04'
+         testInstrumentationRunner 'com.meowdoku.helper.RecordingSmoke'
+     }
+ }
+--- a/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+@@ -28,6 +28,7 @@
+         AdExitRules.Target crownBlank;
+         boolean compactEndCard,infoBadge,galleryBadge;
+         int[] compactButton;
++        AdExitRules.Target header104;
+         boolean adChoices,footerCloseMark,footerReadyTick,homeAllowed,busPlayable,visualInspected,videoHeader,videoCTA;
+         Scan(int w,int h) { width=w; height=h; }
+     }
+@@ -372,6 +373,9 @@
+                 luminance[i]=((p>>16&255)*77+(p>>8&255)*150+(p&255)*29)>>8;
+             }
+             scan.next=SkipNextRules.findNext(luminance,w,h,scan.width,scan.height);
++            if(HeaderControls104.textAt(scan.captions,scan.next))scan.next=null;
++            scan.header104=HeaderControls104.find(luminance,w,h,scan.width,scan.height,
++                HeaderControls104.kind(scan.captions,scan.width,scan.height));
+             if(scan.labeledNext==null)
+                 scan.labeledNext=CompactAdRules.labeledNext(scan.captions,scan.width,scan.height,scan.next,playableFooter);
+             scan.cross=AdExitRules.findCross(luminance,w,h,scan.width,scan.height);
+--- a/app/src/main/java/com/meowdoku/helper/AdExitRules.java
++++ b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+@@ -371,7 +371,7 @@
+     }
+ 
+     static boolean scopedExit(Target t) {
+-        return t!=null && (AdChromeRules.target(t)||PanelAdRules.target(t)||BrowserReturnRules.cornerSkip(t)||SkipNextRules.NEXT.equals(t.label) || (ExploreNextRules.NEXT.equals(t.label) && t.identity!=null) || ShoppingCardRules.scoped(t) || VideoPillRules.target(t) || SponsoredCloseRules.target(t) || WebsiteAdRules.target(t) || RetailCarouselRules.target(t));
++        return t!=null && (HeaderControls104.scoped(t)||AdChromeRules.target(t)||PanelAdRules.target(t)||BrowserReturnRules.cornerSkip(t)||SkipNextRules.NEXT.equals(t.label) || (ExploreNextRules.NEXT.equals(t.label) && t.identity!=null) || ShoppingCardRules.scoped(t) || VideoPillRules.target(t) || SponsoredCloseRules.target(t) || WebsiteAdRules.target(t) || RetailCarouselRules.target(t));
+     }
+ 
+     /** Two independent captures of the same label/location before each tap.
+--- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
++++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+@@ -37,6 +37,7 @@
+         if(getPackageName().equals(pkg))return "Helper";
+         if(pkg.isEmpty())return "Unavailable";
+         if(BrowserReturnRules.browser(pkg))return "Browser";
++        if(BrowserReturnRules.tiktok(pkg))return "TikTok (not inspected)";
+         return "Other window (not inspected)";
+     }
+     static long adForegroundEpoch() { return adForegroundEpoch; }
+@@ -433,7 +434,7 @@
+         DiagnosticReport.event("Ad redirect: "+a.browserReturn.diagnostic()+"; no return sent");
+         a.browserReturn.cancel(id);callback.accept(true);
+     }
+-    private static String foregroundKindForReturn(String pkg){return StoreExitRules.STORE.equals(pkg)?"Google Play":"browser";}
++    private static String foregroundKindForReturn(String pkg){return StoreExitRules.STORE.equals(pkg)?"Google Play":BrowserReturnRules.tiktok(pkg)?"TikTok":"browser";}
+     private static void awaitBrowserReturn(AutoPlaceService a,int generation,String browser,int window,long deadline,
+             java.util.function.BooleanSupplier stillActive,Runnable restored,java.util.function.Consumer<Boolean> callback){
+         if(active!=a||generation!=a.generation||!stillActive.getAsBoolean()){
+@@ -764,7 +765,8 @@
+         // numbers alone never stop ordinary puzzle/home navigation.
+         int retailStage=RetailCarouselRules.stage(scan.captions,scan.width,scan.height);
+         boolean embeddedBrowser=AdChromeRules.browserEvidence(scan.captions,scan.width,scan.height);
+-        boolean recognizedAd=embeddedBrowser||scan.fadingAd||scan.panelEvidence||retailStage!=0||website||scan.adChoices||scan.rapidWrapper||scan.footerCloseMark||
++        int headerKind=HeaderControls104.kind(scan.captions,scan.width,scan.height);
++        boolean recognizedAd=headerKind!=HeaderControls104.NONE||embeddedBrowser||scan.fadingAd||scan.panelEvidence||retailStage!=0||website||scan.adChoices||scan.rapidWrapper||scan.footerCloseMark||
+             scan.infoBadge||scan.fastBadge!=null||scan.rapidBadge!=null||scan.busPlayable||
+             scan.playoutCard||scan.videoPill!=null||scan.circleSkip!=null||
+             AdExitRules.hasEvidence(scan.captions,scan.width,scan.height)||
+@@ -784,6 +786,13 @@
+             DiagnosticReport.recognition("Game ad",scan,null,
+                 "Verified ad countdown (including numeric corner control); all exit actions withheld");
+             return new AdExitRules.Detection(true,null,true,false);
++        }
++        if(headerKind!=HeaderControls104.NONE){
++            AdExitRules.Target control=HeaderControls104.choose(scan.captions,scan.width,scan.height,headerKind,scan.header104,scan.next);
++            DiagnosticReport.recognition("Game ad",scan,control,control==null?
++                "Known ad header; no independently verified ready exit (artwork and mute ignored)":
++                "Verified top-right header control; commercial text and mute ignored");
++            return new AdExitRules.Detection(true,control,false,false);
+         }
+         if(embeddedBrowser){
+             AdExitRules.Target close=AdChromeRules.chooseBrowser(scan.captions,scan.width,scan.height,scan.browserClose);
+@@ -1074,6 +1083,7 @@
+             @Override public void onCompleted(GestureDescription d) {
+                 if(token!=generation || !running) return;
+                 DiagnosticReport.gesture(speed,1);
++                CatOverlayService.placedSound104();
+                 if(placed!=null) placed.accept(i+1);
+                 if(i+1==xs.length) stopRun();
+                 else h.postDelayed(()->next(xs,ys,i+1,token,false),PlacementSpeedRules.betweenCats(speed));
+--- a/app/src/main/java/com/meowdoku/helper/BrowserReturnRules.java
++++ b/app/src/main/java/com/meowdoku/helper/BrowserReturnRules.java
+@@ -18,7 +18,8 @@
+             pkg.equals("com.opera.browser.beta")||pkg.equals("com.duckduckgo.mobile.android")||
+             pkg.equals("com.android.browser");
+     }
+-    static boolean external(String pkg){return browser(pkg)||StoreExitRules.STORE.equals(pkg);}
++    static boolean tiktok(String pkg){return "com.zhiliaoapp.musically".equals(pkg)||"com.ss.android.ugc.trill".equals(pkg);}
++    static boolean external(String pkg){return browser(pkg)||StoreExitRules.STORE.equals(pkg)||tiktok(pkg);}
+     static boolean cornerSkip(AdExitRules.Target t){
+         return t!=null&&"skip".equals(t.label)&&t.identity==null&&t.width>0&&t.height>0&&
+             t.x>0&&t.x<t.width&&(t.x<=t.width*.12f||t.x>=t.width*.88f)&&
+@@ -31,7 +32,7 @@
+             (ExploreNextRules.NEXT.equals(t.label)&&t.identity!=null));
+     }
+     static final class Gate {
+-        private long serial,armedAt=-1,arrivedAt=-1,windowAt=-1;
++        private long serial,armedAt=-1,arrivedAt=-1,windowAt=-1,unavailableAt=-1;
+         private int origin=-1,browserWindow=-1;
+         private String browserPkg="",reason="not armed";
+         private boolean used;
+@@ -47,16 +48,25 @@
+             if(arrivedAt>=0){
+                 if(!browserPkg.equals(newPkg))clear("landing package changed before return");
+                 else if(browserWindow!=newWindow){
+-                    if(StoreExitRules.STORE.equals(newPkg)&&newWindow>=0&&now>=arrivedAt&&now-arrivedAt<=CLAIM_AFTER_ARRIVAL_MS){
++                    if((StoreExitRules.STORE.equals(newPkg)||tiktok(newPkg))&&newWindow>=0&&now>=arrivedAt&&now-arrivedAt<=CLAIM_AFTER_ARRIVAL_MS){
+                         browserWindow=newWindow;windowAt=now;reason="immediate Play window changed; waiting for latest window";
+                     }else clear("landing window changed outside verified transition");
+                 }
+                 return;
+             }
+-            if(StoreExitRules.GAME.equals(oldPkg)&&oldWindow==origin&&external(newPkg)&&newWindow>=0&&
+-                now>=armedAt&&now-armedAt<=ARRIVAL_MS){
++            boolean fromGame=StoreExitRules.GAME.equals(oldPkg)&&oldWindow==origin;
++            // Android can briefly report a null active accessibility window
++            // while switching tasks. Bridge only this exact short gap to
++            // the known external app, never an intervening arbitrary app.
++            boolean within=now>=armedAt&&now-armedAt<=ARRIVAL_MS;
++            if(fromGame&&within&&newPkg.isEmpty()&&newWindow<0&&unavailableAt<0){
++                unavailableAt=now;reason="brief unavailable game window; awaiting verified landing";return;
++            }
++            boolean directAfterGap=unavailableAt>=0&&oldPkg.isEmpty()&&oldWindow<0&&
++                now>=unavailableAt&&within&&external(newPkg);
++            if((fromGame||directAfterGap)&&external(newPkg)&&newWindow>=0&&within){
+                 browserPkg=newPkg;browserWindow=newWindow;arrivedAt=windowAt=now;
+-                reason=StoreExitRules.STORE.equals(newPkg)?"direct Google Play redirect":"direct browser redirect";
++                reason=StoreExitRules.STORE.equals(newPkg)?"direct Google Play redirect":tiktok(newPkg)?"direct TikTok redirect":"direct browser redirect";
+             }else clear("unexpected or late foreground transition");
+         }
+         synchronized boolean pending(long id,long now){
+@@ -69,13 +79,14 @@
+         synchronized boolean claim(long id,String pkg,int window,long now,boolean gestureCompleted){
+             if(!pending(id,now)||!gestureCompleted||arrivedAt<0||!browserPkg.equals(pkg)||browserWindow!=window)return false;
+             if(StoreExitRules.STORE.equals(pkg)&&(now-arrivedAt<PLAY_MIN_SETTLE_MS||now-windowAt<PLAY_WINDOW_SETTLE_MS))return false;
++            if(tiktok(pkg)&&(now-arrivedAt<100||now-windowAt<75))return false;
+             used=true;clear("one guarded game return authorized");return true;
+         }
+         synchronized String diagnostic(){return reason;}
+-        synchronized void interaction(){if(arrivedAt>=0)clear("user or external interaction after redirect");}
++        synchronized void interaction(){if(arrivedAt>=0||unavailableAt>=0)clear("user or external interaction after redirect");}
+         synchronized void cancel(long id){if(id==serial)cancel();}
+         synchronized void cancel(){if(armedAt>=0)clear("automation cancelled");}
+-        private void clear(String why){armedAt=arrivedAt=windowAt=-1;origin=browserWindow=-1;browserPkg="";reason=why;}
++        private void clear(String why){armedAt=arrivedAt=windowAt=unavailableAt=-1;origin=browserWindow=-1;browserPkg="";reason=why;}
+         synchronized void verifiedPuzzle(){cancel();used=false;}
+     }
+ }
+--- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
++++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+@@ -29,6 +29,12 @@
+     private WindowManager.LayoutParams bubbleParams;
+     private Handler handler;
+     private Runnable hideBubble;
++    private UiEffects104 effects104;
++    private android.graphics.drawable.Drawable wandReady104,wandCast104,wandSwirl104;
++    private boolean wandShowing104,casting104;
++    private Runnable wandFinish104;
++    static void placedSound104(){CatOverlayService c=current;if(c!=null&&c.effects104!=null)c.effects104.play(UiEffects104.POP);}
++
+     private volatile boolean scanInProgress = false;
+     private final StallWatchdog stallWatchdog=new StallWatchdog();
+     private VerificationStatistics statistics;
+@@ -41,15 +47,17 @@
+     private BoardAnalyzer.Result helpBoard;
+     private volatile boolean destroyed;
+     private static volatile CatOverlayService current;
+-    private static boolean dashboardVisible;
++    private static boolean dashboardVisible,showCatOnDashboard;
+     static boolean overlayActive(){return current!=null&&!current.destroyed;}
+     static void setDashboardVisible(boolean visible){
+         dashboardVisible=visible;CatOverlayService c=current;
+         if(c!=null&&c.cat!=null){
+-            c.cat.setVisibility(visible?View.INVISIBLE:View.VISIBLE);
++            c.cat.setVisibility(visible&&!showCatOnDashboard?View.INVISIBLE:View.VISIBLE);
+             if(visible&&c.bubble!=null)c.bubble.setVisibility(View.INVISIBLE);
+         }
+     }
++
++    static void revealCatOnDashboard(){showCatOnDashboard=true;CatOverlayService c=current;if(c!=null&&c.cat!=null)c.cat.setVisibility(View.VISIBLE);}
+ 
+     private volatile boolean userPaused;
+     private boolean pausedContinuous,pausedPersistent;
+@@ -295,6 +303,7 @@
+         current=this;
+ 
+         manager = (WindowManager)getSystemService(WINDOW_SERVICE);
++        effects104=new UiEffects104(this);
+         handler = new Handler(Looper.getMainLooper());
+         handler.postDelayed(stallCheck,250);
+ 
+@@ -316,6 +325,7 @@
+         cat.setText("");
+         cat.setContentDescription("Meowdoku detective");
+         setCatState(R.drawable.cat_ready);
++        preloadWand104();
+         cat.setTextSize(38);
+         cat.setGravity(Gravity.CENTER);
+         cat.setPadding(8, 4, 8, 4);
+@@ -390,7 +400,7 @@
+         });
+ 
+         manager.addView(cat, catParams);
+-        if(dashboardVisible)cat.setVisibility(View.INVISIBLE);
++        if(dashboardVisible&&!showCatOnDashboard)cat.setVisibility(View.INVISIBLE);
+         watchdogClock.scheduleAtFixedRate(this::watchdogTick,0,250,java.util.concurrent.TimeUnit.MILLISECONDS);
+     }
+ 
+@@ -803,6 +813,7 @@
+         adGate.forgetPending();homeGate.forgetPending();stalledReveal.interrupt();adBack.interrupt();
+         DiagnosticReport.event((unknown?"Stalled unfamiliar screen":"Stalled verified ad")+": guarded game minimize / restore attempt "+focusRecovery.attempts()+" of 2");
+         DiagnosticReport.adAttempt("Game focus refresh");
++        castSpell104(true);
+         boolean sent=AutoPlaceService.refreshGameFocus(active,ok->{
+             DiagnosticReport.adResult("Game focus refresh",ok);
+             if(!active.getAsBoolean())return;
+@@ -819,6 +830,7 @@
+             Runnable recheck,Runnable stop) {
+         if(!active.getAsBoolean()) return;
+         if(detection.visible){
++            if(!HomeScreenRules.isHome(detection.target))showWand104();
+             focusRecovery.interruptUnknown();
+             long now=android.os.SystemClock.elapsedRealtime();
+             AdExitRules.Evidence fresh=ScreenCaptureService.freshAdEvidence();
+@@ -868,7 +880,7 @@
+                 stop.run(); return;
+             }
+             transitionTries=0; verificationChecks=0;
+-            setCatState(R.drawable.cat_scanning);
++            if(home)setCatState(R.drawable.cat_scanning);else showWand104();
+             if(adBack.observe(now,detection.backEligible,detection.countdown,false)) {
+                 stalledReveal.interrupt();
+                 showBubble("Attempting Back button...");
+@@ -906,7 +918,7 @@
+         }
+         adBack.interrupt(); stalledReveal.interrupt(); // Prefer a real exit over fallbacks.
+         if(bubble!=null) bubble.setVisibility(View.INVISIBLE);
+-        setCatState(R.drawable.cat_scanning);
++        if(home)setCatState(R.drawable.cat_scanning);else showWand104();
+         boolean scoped=AdExitRules.scopedExit(ad);
+         boolean retained=scoped && adGate.scopedPending();
+         boolean delayedClose=!home && AdExitRules.Gate.delayedClose(ad);
+@@ -949,6 +961,7 @@
+             stop.run(); return;
+         }
+         if(PlayableAdFlow.SKIP.equals(ad.label) || fast) {
++            castSpell104(false);
+             showBubble("Skipping recognized playable ad...");
+             final String method=ad.label;
+             DiagnosticReport.adAttempt(method);
+@@ -989,7 +1002,7 @@
+             DiagnosticReport.event(ad.label+" withheld: capture or foreground scope changed before dispatch");
+             scheduleAdProbe(active,recheck,stop,1500,true);return;
+         }
+-        if(!home)DiagnosticReport.adAttempt(actionLabel);
++        if(!home){DiagnosticReport.adAttempt(actionLabel);if(!reveal&&!crownReveal)castSpell104(false);}
+         if(RetailCarouselRules.target(ad)){
+             if(!AutoPlaceService.tapVerifiedRetailExit(ad,afterTap)){
+                 DiagnosticReport.event("Retail carousel exit withheld: live node or evidence changed");
+@@ -1087,6 +1100,7 @@
+                     if(bubble!=null)bubble.setVisibility(View.INVISIBLE);
+                     DiagnosticReport.event("Playout transient arrow confirmed at "+d.target.x+","+d.target.y+"; reveal attempts="+playoutGate.attempts());
+                     DiagnosticReport.adAttempt("Playout transient arrow");
++                    castSpell104(false);
+                     if(AutoPlaceService.tapGenericAdSkip(d.target.x,d.target.y,ok->{
+                         DiagnosticReport.adResult("Playout transient arrow",ok);
+                         if(!active.getAsBoolean())return;
+@@ -1482,6 +1496,7 @@
+     }
+ 
+     private void verifiedComplete() {
++        if(effects104!=null)effects104.play(UiEffects104.COMPLETE);
+         int size=recovery.size;
+         completedRegions=recovery.regions.clone();
+         String summary=placementSummary;
+@@ -2003,7 +2018,23 @@
+         android.widget.Switch helpSound=new android.widget.Switch(this);
+         helpSound.setText("Distress sound (test on enable)");helpSound.setChecked(helpSoundEnabled());
+         menu.addView(helpSound);
+-        for(android.widget.Switch toggle:new android.widget.Switch[]{auto,advance,persistent,firstCatVerification,helpSound})
++        android.widget.Switch puzzleSound104=new android.widget.Switch(this);
++        puzzleSound104.setText("Puzzle sounds");
++        puzzleSound104.setChecked(getSharedPreferences("detective",0).getBoolean(UiEffects104.PUZZLE,false));
++        menu.addView(puzzleSound104);
++        android.widget.Switch magicSound104=new android.widget.Switch(this);
++        magicSound104.setText("Magic spell sounds");
++        magicSound104.setChecked(getSharedPreferences("detective",0).getBoolean(UiEffects104.MAGIC,false));
++        menu.addView(magicSound104);
++        puzzleSound104.setOnCheckedChangeListener((button,enabled)->{
++            getSharedPreferences("detective",0).edit().putBoolean(UiEffects104.PUZZLE,enabled).apply();
++            if(enabled&&effects104!=null)effects104.play(UiEffects104.POP);
++        });
++        magicSound104.setOnCheckedChangeListener((button,enabled)->{
++            getSharedPreferences("detective",0).edit().putBoolean(UiEffects104.MAGIC,enabled).apply();
++            if(enabled&&effects104!=null)effects104.play(UiEffects104.ZAP);
++        });
++        for(android.widget.Switch toggle:new android.widget.Switch[]{auto,advance,persistent,firstCatVerification,helpSound,puzzleSound104,magicSound104})
+             ThemedDialogs.styleSwitch(toggle);
+         helpSound.setOnCheckedChangeListener((button,enabled)->{
+             getSharedPreferences("detective",0).edit().putBoolean("helpSound",enabled).apply();
+@@ -2124,7 +2155,55 @@
+     }
+     private Runnable sadReset;
+     private int currentCatResource;
++    private void preloadWand104(){
++        if(Build.VERSION.SDK_INT<28)return;
++        try{
++            wandReady104=android.graphics.ImageDecoder.decodeDrawable(android.graphics.ImageDecoder.createSource(getAssets(),"detective/cat_magic_ready.png"));
++            wandCast104=android.graphics.ImageDecoder.decodeDrawable(android.graphics.ImageDecoder.createSource(getAssets(),"detective/cat_magic_cast.gif"));
++            wandSwirl104=android.graphics.ImageDecoder.decodeDrawable(android.graphics.ImageDecoder.createSource(getAssets(),"detective/cat_magic_swirl.gif"));
++            android.graphics.drawable.Drawable original=getDrawable(R.drawable.cat_ready);
++            for(android.graphics.drawable.Drawable d:new android.graphics.drawable.Drawable[]{wandReady104,wandCast104,wandSwirl104})
++                d.setBounds(0,0,original.getIntrinsicWidth(),original.getIntrinsicHeight());
++            for(android.graphics.drawable.Drawable d:new android.graphics.drawable.Drawable[]{wandCast104,wandSwirl104})
++                if(d instanceof android.graphics.drawable.AnimatedImageDrawable)((android.graphics.drawable.AnimatedImageDrawable)d).setRepeatCount(0);
++        }catch(Exception e){wandReady104=null;wandCast104=null;wandSwirl104=null;}
++    }
++    private void stopWand104(){
++        if(wandFinish104!=null){handler.removeCallbacks(wandFinish104);wandFinish104=null;}
++        for(android.graphics.drawable.Drawable d:new android.graphics.drawable.Drawable[]{wandCast104,wandSwirl104})
++            if(d instanceof android.graphics.drawable.Animatable)((android.graphics.drawable.Animatable)d).stop();
++        if(wandShowing104)currentCatResource=0;
++        wandShowing104=false;casting104=false;
++        if(cat!=null)cat.clearSpell104();
++    }
++    private void showWand104(){
++        if(cat==null||wandReady104==null||wandShowing104)return;
++        if(sadReset!=null){handler.removeCallbacks(sadReset);sadReset=null;}
++        for(android.graphics.drawable.Drawable d:cat.getCompoundDrawables())
++            if(d instanceof android.graphics.drawable.Animatable)((android.graphics.drawable.Animatable)d).stop();
++        currentCatResource=0;wandShowing104=true;
++        cat.setCompoundDrawables(wandReady104,null,null,null);
++    }
++    private void castSpell104(boolean strong){
++        if(effects104!=null)effects104.play(strong?UiEffects104.WHOOSH:UiEffects104.ZAP);
++        showWand104();
++        android.graphics.drawable.Drawable spell=strong?wandSwirl104:wandCast104;
++        if(cat==null||spell==null||!wandShowing104)return;
++        if(wandFinish104!=null)handler.removeCallbacks(wandFinish104);
++        for(android.graphics.drawable.Drawable d:new android.graphics.drawable.Drawable[]{wandCast104,wandSwirl104})
++            if(d instanceof android.graphics.drawable.Animatable)((android.graphics.drawable.Animatable)d).stop();
++        casting104=true;
++        cat.setCompoundDrawables(spell,null,null,null);
++        if(spell instanceof android.graphics.drawable.Animatable)((android.graphics.drawable.Animatable)spell).start();
++        cat.cast104(strong);
++        wandFinish104=()->{
++            wandFinish104=null;casting104=false;
++            if(wandShowing104&&cat!=null)cat.setCompoundDrawables(wandReady104,null,null,null);
++        };
++        handler.postDelayed(wandFinish104,strong?3040:1080);
++    }
+     private void setCatState(int resource) {
++        stopWand104();
+         if (sadReset != null) { handler.removeCallbacks(sadReset); sadReset = null; }
+         if(cat==null)return;
+         if(currentCatResource==resource){DiagnosticReport.animation(false);return;}
+@@ -2164,6 +2243,56 @@
+         private int count,seconds=-1;
+         private boolean saving;
+         private float pulse;
++        private long spellAt104=-1;
++        private boolean spellStrong104;
++        void cast104(boolean strong){spellAt104=android.os.SystemClock.uptimeMillis();spellStrong104=strong;invalidate();}
++        void clearSpell104(){if(spellAt104>=0){spellAt104=-1;invalidate();}}
++        private void paintSpell104(Canvas canvas){
++            if(spellAt104<0)return;
++            float age=android.os.SystemClock.uptimeMillis()-spellAt104;
++            float duration=spellStrong104?3040f:380f;
++            if(age>=duration){spellAt104=-1;return;}
++            float phase=age/duration;
++            android.graphics.drawable.Drawable art=getCompoundDrawables()[0];
++            if(art==null)return;
++            float w=art.getBounds().width(),h=art.getBounds().height();
++            float left=getPaddingLeft(),top=getPaddingTop()+Math.max(0,(getHeight()-getPaddingTop()-getPaddingBottom()-h)*.5f);
++            float x=left+w*.81f,y=top+h*.69f;
++            canvas.save();canvas.clipRect(left,top,left+w,top+h);
++            // The stronger cast is a distinct spiraling trail, not a larger zap.
++            if(spellStrong104){
++                float theta=phase*9f*(float)Math.PI;
++                float centerX=left+w*.78f, centerY=top+h*.67f;
++                float alpha=(float)Math.sin(Math.PI*phase);
++                for(int i=0;i<22;i++){
++                    float q=i/21f,a=theta-q*2.8f;
++                    float r=w*(.035f+.12f*q);
++                    float px=centerX+(float)Math.cos(a)*r,py=centerY+(float)Math.sin(a)*r;
++                    paint.setStyle(Paint.Style.FILL);
++                    paint.setColor((((int)(235*alpha*(1-q*.8f)))<<24)|(i%3==0?0xC3F6FF:0xFFD36E));
++                    canvas.drawCircle(px,py,Math.max(1f,w*(.021f-.011f*q)),paint);
++                }
++                canvas.restore();postInvalidateOnAnimation();return;
++            }
++            // Short angular energy bolt is confined to the cat's art bounds.
++            float travel=w*(.05f+.13f*phase);
++            paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth(Math.max(1f,w*.018f));paint.setStrokeCap(Paint.Cap.ROUND);
++            paint.setColor(((int)(220*(1-phase))<<24)|0xB6F4FF);
++            android.graphics.Path bolt=new android.graphics.Path();
++            bolt.moveTo(x,y);bolt.lineTo(x+travel*.4f,y-travel*.42f);
++            bolt.lineTo(x+travel*.30f,y-travel*.61f);bolt.lineTo(x+travel,y-travel);
++            canvas.drawPath(bolt,paint);
++            int count=spellStrong104?11:5;
++            for(int i=0;i<count;i++){
++                double angle=(spellStrong104?Math.PI*2*i/count:-1.4+i*.24)+phase*.35;
++                float distance=w*(.035f+phase*(spellStrong104?.25f:.15f));
++                float px=x+(float)Math.cos(angle)*distance,py=y+(float)Math.sin(angle)*distance;
++                int alpha=(int)(230*(1-phase));
++                paint.setStyle(Paint.Style.FILL);paint.setColor((alpha<<24)|(i%2==0?0x7FE4FF:0xFFD368));
++                canvas.drawCircle(px,py,Math.max(1,w*(spellStrong104?.018f:.013f)*(1-phase)),paint);
++            }
++            canvas.restore();postInvalidateOnAnimation();
++        }
+         private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
+         private android.animation.ValueAnimator animation;
+         ReportCatView(Context context){super(context);setClipToOutline(false);}
+@@ -2198,6 +2327,7 @@
+         }
+         @Override protected void onDraw(Canvas canvas) {
+             super.onDraw(canvas);
++            paintSpell104(canvas);
+             if(ScreenCaptureService.recording()){
+                 paint.setStyle(Paint.Style.FILL);paint.setColor(0xff991e24);
+                 canvas.drawCircle(dp(10),dp(10),dp(8),paint);paint.setColor(0xffff625d);
+@@ -2390,7 +2520,8 @@
+ 
+     @Override
+     public void onDestroy() {
+-        destroyed=true; if(current==this)current=null; menuHeldRun=false; watchdogClock.shutdownNow();
++        destroyed=true; if(current==this){current=null;showCatOnDashboard=false;} menuHeldRun=false; watchdogClock.shutdownNow();
++        stopWand104();if(effects104!=null){effects104.release();effects104=null;}
+         stopHelpSound();cancelHelp();
+         DiagnosticReport.endSession(this,levelsCompleted,lastStatus);
+         DiagnosticReport.streakEnd();
+--- a/app/src/main/java/com/meowdoku/helper/HeaderControls104.java
++++ b/app/src/main/java/com/meowdoku/helper/HeaderControls104.java
+@@ -0,0 +1,104 @@
++package com.meowdoku.helper;
++
++import java.util.List;
++
++/** Recognize only independently corroborated top-right ad SDK controls.
++ * Known commercial text is corroboration, never a tap destination. */
++final class HeaderControls104 {
++    static final int NONE=0, IQ=1, MINTEGRAL=2, TIKTOK=3;
++    static final String ID="verified-header-104";
++    static int kind(List<AdExitRules.Caption> captions,int w,int h) {
++        if(w<=0||h<=w)return NONE;
++        boolean iq=false,trust=false,iqCta=false,bonus=false,mintegral=false,details=false,install=false,tiktok=false,download=false;
++        for(AdExitRules.Caption c:captions){
++            String s=AdExitRules.normalize(c.text);float y=(c.top+c.bottom)*.5f;
++            if(s.equals("myiq")||s.equals("my iq"))iq=true;
++            if(s.contains("trustpilot")&&y<h*.18)trust=true;
++            if(s.contains("start my iq test")&&y>h*.78)iqCta=true;
++            if(s.contains("join")&&s.contains("earn bonus rewards")&&y<h*.24)bonus=true;
++            if(s.contains("mintegral"))mintegral=true;
++            if(s.equals("click now for details"))details=true;
++            if(s.equals("install")||s.equals("install now"))install=true;
++            if(s.equals("tiktok")&&y<h*.22)tiktok=true;
++            if(s.contains("download tiktok")&&y<h*.30)download=true;
++        }
++        if(iq&&trust&&iqCta)return IQ;
++        if(bonus&&(mintegral||details&&install))return MINTEGRAL;
++        if(tiktok&&download&&install)return TIKTOK;
++        return NONE;
++    }
++    static boolean textAt(List<AdExitRules.Caption> captions,AdExitRules.Target t) {
++        if(t==null)return false;
++        for(AdExitRules.Caption c:captions){
++            String s=AdExitRules.normalize(c.text);
++            if(s.length()<4||WebsiteAdRules.exitLabel(s)||c.right-c.left<t.width*.075)continue;
++            if(t.x>=c.left-t.width*.007&&t.x<=c.right+t.width*.007&&
++               t.y>=c.top-t.height*.003&&t.y<=c.bottom+t.height*.003)return true;
++        }
++        return false;
++    }
++    private static int at(int[] a,int w,int x,int y,int r,double dx,double dy){
++        return a[(y+(int)Math.round(r*dy))*w+x+(int)Math.round(r*dx)];
++    }
++    private static int near(int[] a,int w,int x,int y,int r,double dx,double dy){
++        int xx=x+(int)Math.round(r*dx),yy=y+(int)Math.round(r*dy),best=0;
++        for(int j=-1;j<=1;j++)for(int i=-1;i<=1;i++)best=Math.max(best,a[(yy+j)*w+xx+i]);
++        return best;
++    }
++    static AdExitRules.Target find(int[] a,int w,int h,int fw,int fh,int kind){
++        if(w<240||h<=w||a.length!=w*h||(kind!=IQ&&kind!=MINTEGRAL))return null;
++        AdExitRules.Target best=null;int bestScore=-1;
++        int lo=Math.round(w*(kind==IQ?.031f:.020f)),hi=Math.round(w*(kind==IQ?.045f:.036f));
++        for(int r=lo;r<=hi;r++)for(int y=Math.max(r+3,(int)(h*(kind==IQ?.045:.018)));y<h*(kind==IQ?.085:.065);y++)
++            for(int x=(int)(w*.88);x<Math.min(w-r-3,w*.97);x++){
++                int margin=(int)Math.ceil(r*1.2)+2;
++                if(x+margin>=w||y+margin>=h||x-margin<0||y-margin<0)continue;
++                if(at(a,w,x,y,r,0,-.72)>210||at(a,w,x,y,r,0,.72)>210||
++                   at(a,w,x,y,r,-.72,0)>210||at(a,w,x,y,r,.72,0)>210)continue;
++                int score=0,ring=0;
++                for(int i=0;i<16;i++){
++                    double angle=i*Math.PI/8;
++                    if(near(a,w,x,y,r,Math.cos(angle)*.89,Math.sin(angle)*.89)>224)ring++;
++                }
++                if(kind==IQ){
++                    // Filled gray circle on pale header and a WHITE triangle
++                    // followed by a truly separated vertical bar.
++                    int outside=0;
++                    for(double[] p:new double[][]{{-1.15,0},{1.15,0},{0,-1.15},{0,1.15}})
++                        if(at(a,w,x,y,r,p[0],p[1])>225)outside++;
++                    if(outside<3)continue;
++                    int ink=0;
++                    for(double[] p:new double[][]{{-.30,-.21},{-.30,0},{-.30,.21},{-.10,0},{.27,-.20},{.27,0},{.27,.20}})
++                        if(near(a,w,x,y,r,p[0],p[1])>225)ink++;
++                    if(ink<7||at(a,w,x,y,r,.08,0)>213)continue;
++                    score=outside*10+ink*8;
++                }else{
++                    // Separate thin white circular border and four diagonal
++                    // X arms, with non-white internal quadrants.
++                    if(ring<13)continue;
++                    int ink=0,blank=0;
++                    for(double[] p:new double[][]{{-.34,-.34},{.34,-.34},{-.34,.34},{.34,.34},{0,0}})
++                        if(near(a,w,x,y,r,p[0],p[1])>225)ink++;
++                    for(double[] p:new double[][]{{-.55,0},{.55,0},{0,-.55},{0,.55}})
++                        if(at(a,w,x,y,r,p[0],p[1])<215)blank++;
++                    if(ink<5||blank<4)continue;
++                    score=ring*8+ink*5;
++                }
++                if(score>bestScore){bestScore=score;best=new AdExitRules.Target(kind==IQ?SkipNextRules.NEXT:"x",x*fw/(float)w,y*fh/(float)h,fw,fh,115,ID);}
++            }
++        return best;
++    }
++    static AdExitRules.Target choose(List<AdExitRules.Caption> captions,int w,int h,int kind,AdExitRules.Target header,AdExitRules.Target next){
++        if(kind==NONE||kind!=kind(captions,w,h)||AdExitRules.hasHeaderCountdown(captions,w,h))return null;
++        AdExitRules.Target t=kind==TIKTOK?next:header;
++        if(t==null||textAt(captions,t)||WebsiteAdRules.destinationAt(captions,w,h,t))return null;
++        if(kind==TIKTOK){
++            // In this player the mute button is on the left. Its X is
++            // NEVER an exit. A faded skip is not selected by the strong
++            // compact glyph detector. Stay waiting instead of using art.
++            if(!SkipNextRules.NEXT.equals(t.label)||t.x<w*.86||t.y<h*.035||t.y>h*.105)return null;
++        }else if(!ID.equals(t.identity)||(kind==IQ&&!SkipNextRules.NEXT.equals(t.label))||(kind==MINTEGRAL&&!"x".equals(t.label)))return null;
++        return new AdExitRules.Target(t.label,t.x,t.y,w,h,115,ID);
++    }
++    static boolean scoped(AdExitRules.Target t){return t!=null&&ID.equals(t.identity);}
++}
+--- a/app/src/main/java/com/meowdoku/helper/MainActivity.java
++++ b/app/src/main/java/com/meowdoku/helper/MainActivity.java
+@@ -308,7 +308,7 @@
+             return;
+         }
+         if(!Settings.canDrawOverlays(this)){startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,Uri.parse("package:"+getPackageName())));return;}
+-        startService(new Intent(this,CatOverlayService.class));toast("Cat enabled. Open Meowdoku and tap Start.");
++        CatOverlayService.revealCatOnDashboard();startService(new Intent(this,CatOverlayService.class));toast("Cat enabled. Open Meowdoku and tap Start.");
+     }
+     private void enableCapture(){
+         if(ScreenCaptureService.captureState()!=0){toast(ScreenCaptureService.captureState()==2?"Screen reading is ready.":"Screen reading is being tested.");return;}
+--- a/app/src/main/java/com/meowdoku/helper/PopSelector104.java
++++ b/app/src/main/java/com/meowdoku/helper/PopSelector104.java
+@@ -0,0 +1,17 @@
++package com.meowdoku.helper;
++
++import java.util.Random;
++import java.util.Set;
++
++/** Uniform among loaded samples, excluding the previous sound whenever possible. */
++final class PopSelector104 {
++    static int choose(int[] ids, Set<Integer> loaded, int previous, Random random) {
++        int count=0;
++        for(int id:ids) if(id>0 && id!=previous && loaded.contains(id)) count++;
++        if(count==0)return previous>0 && loaded.contains(previous)?previous:0;
++        int choice=random.nextInt(count);
++        for(int id:ids) if(id>0 && id!=previous && loaded.contains(id) && choice--==0)return id;
++        return 0;
++    }
++    private PopSelector104(){}
++}
+--- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
++++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+@@ -916,7 +916,7 @@
+         } finally {DiagnosticReport.screenWork(ScreenStateTiming.Work.BOARD_ANALYSIS,now()-started);}
+     }
+     private static boolean knownAd(AdExitDetector.Scan ad) {
+-        return ad!=null && (ad.panelEvidence || ad.fastBadge!=null || ad.rapidBadge!=null || ad.rapidCountdown || ad.rapidWrapper || ad.labeledNext!=null || ad.busPlayable ||
++        return ad!=null && (HeaderControls104.kind(ad.captions,ad.width,ad.height)!=HeaderControls104.NONE || ad.panelEvidence || ad.fastBadge!=null || ad.rapidBadge!=null || ad.rapidCountdown || ad.rapidWrapper || ad.labeledNext!=null || ad.busPlayable ||
+             ad.playoutCard || ad.circleSkip!=null || RetailCarouselRules.stage(ad.captions,ad.width,ad.height)!=0 ||
+             CompactAdRules.endCardEvidence(ad.captions,ad.width,ad.height,ad.cross,ad.compactEndCard) || AdExitRules.hasEvidence(ad.captions,ad.width,ad.height) ||
+             AdExitRules.cornerAdCross(ad.captions,ad.width,ad.height,ad.cross)!=null ||
+--- a/app/src/main/java/com/meowdoku/helper/UiEffects104.java
++++ b/app/src/main/java/com/meowdoku/helper/UiEffects104.java
+@@ -0,0 +1,62 @@
++package com.meowdoku.helper;
++
++import android.content.Context;
++import android.media.AudioAttributes;
++import android.media.AudioManager;
++import android.media.SoundPool;
++import java.util.HashSet;
++import java.util.Set;
++import java.util.Random;
++
++/** Short preloaded UI cues; no sleeps, media player waits or solver coupling. */
++final class UiEffects104 {
++    static final int POP=0, COMPLETE=1, ZAP=2, WHOOSH=3;
++    static final String PUZZLE="puzzleSound104", MAGIC="magicSound104";
++    private final Context context;
++    private SoundPool pool;
++    private final int[] ids=new int[4], popIds=new int[10];
++    private final Set<Integer> loaded=new HashSet<>();
++    private final Random random=new Random();
++    private int lastPop,magicStream,completionStream;
++    UiEffects104(Context context){
++        this.context=context;
++        try{
++            pool=new SoundPool.Builder().setMaxStreams(4).setAudioAttributes(
++                new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
++                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()).build();
++            pool.setOnLoadCompleteListener((p,id,status)->{synchronized(this){if(p==pool&&status==0)loaded.add(id);}});
++            int[] raw={R.raw.kitty_pop_01,R.raw.kitty_pop_02,R.raw.kitty_pop_03,R.raw.kitty_pop_04,
++                R.raw.kitty_pop_05,R.raw.kitty_pop_06,R.raw.kitty_pop_07,R.raw.kitty_pop_08,
++                R.raw.kitty_pop_09,R.raw.kitty_pop_10};
++            for(int i=0;i<raw.length;i++)popIds[i]=pool.load(context,raw[i],1);
++            ids[COMPLETE]=pool.load(context,R.raw.kitty_puzzle_complete,1);
++            ids[ZAP]=pool.load(context,R.raw.kitty_magic_zap,1);
++            ids[WHOOSH]=pool.load(context,R.raw.kitty_magic_whoosh,1);
++        }catch(RuntimeException e){release();}
++    }
++    synchronized void play(int cue){
++        if(pool==null||cue<0||cue>=ids.length)return;
++        String key=cue<=COMPLETE?PUZZLE:MAGIC;
++        if(!context.getSharedPreferences("detective",0).getBoolean(key,false))return;
++        try{
++            AudioManager audio=(AudioManager)context.getSystemService(Context.AUDIO_SERVICE);
++            if(audio==null||audio.getRingerMode()!=AudioManager.RINGER_MODE_NORMAL||
++                audio.getStreamVolume(AudioManager.STREAM_SYSTEM)==0)return;
++            int id=cue==POP?PopSelector104.choose(popIds,loaded,lastPop,random):ids[cue];
++            if(id==0||!loaded.contains(id))return;
++            // A new spell replaces the previous spell rather than stacking long reverbs.
++            if(cue>=ZAP&&magicStream!=0)pool.stop(magicStream);
++            if(cue==COMPLETE&&completionStream!=0)pool.stop(completionStream);
++            int stream=pool.play(id,1f,1f,cue==POP?1:2,0,1f);
++            if(stream!=0){
++                if(cue==POP)lastPop=id;
++                else if(cue==COMPLETE)completionStream=stream;
++                else magicStream=stream;
++            }
++        }catch(RuntimeException ignored){}
++    }
++    synchronized void release(){
++        SoundPool p=pool;pool=null;loaded.clear();
++        if(p!=null)try{p.release();}catch(RuntimeException ignored){}
++    }
++}
+--- a/tests/HeaderRecovery104Test.java
++++ b/tests/HeaderRecovery104Test.java
+@@ -0,0 +1,37 @@
++package com.meowdoku.helper;
++import java.util.List;
++public final class HeaderRecovery104Test{
++ static void check(boolean b,String msg){if(!b)throw new AssertionError(msg);}
++ static AdExitRules.Caption c(String s,int l,int t,int r,int b){return new AdExitRules.Caption(s,l,t,r,b,false,false);}
++ public static void main(String[] args){
++  int w=709,h=1536;
++  var iq=List.of(c("myIQ",70,80,140,115),c("4.1 on Trustpilot",321,81,600,119),c("Start My IQ Test",200,1406,520,1470));
++  var mint=List.of(c("Join & Earn Bonus Rewards",110,120,620,176),c("Mintegral",300,935,406,970));
++  check(HeaderControls104.kind(iq,w,h)==HeaderControls104.IQ,"Independent IQ card evidence");
++  check(HeaderControls104.kind(mint,w,h)==HeaderControls104.MINTEGRAL,"Independent Mintegral evidence");
++  check(HeaderControls104.kind(List.of(iq.get(0)),w,h)==0,"Brand alone not evidence");
++  var next=new AdExitRules.Target(SkipNextRules.NEXT,651,99,w,h,115,HeaderControls104.ID);
++  var x=new AdExitRules.Target("x",657,50,w,h,115,HeaderControls104.ID);
++  check(HeaderControls104.scoped(HeaderControls104.choose(iq,w,h,1,next,null)),"Scoped IQ next");
++  check(HeaderControls104.scoped(HeaderControls104.choose(mint,w,h,2,x,null)),"Scoped Mintegral X");
++  var video=List.of(c("TikTok",153,320,375,412),c("Download TikTok, follow the NFL, and",194,472,1231,539),c("Install",1095,2819,1231,2861));
++  var falseNext=new AdExitRules.Target(SkipNextRules.NEXT,1203,513,1440,3120,32);
++  check(HeaderControls104.textAt(video,falseNext),"Actual false skip in copy");
++  check(HeaderControls104.choose(video,1440,3120,3,null,falseNext)==null,"Actual incorrect tap rejected");
++  check(HeaderControls104.choose(video,1440,3120,3,null,null)==null,"Mute and dim/unverified header never tapped");
++  var good=new AdExitRules.Target(SkipNextRules.NEXT,1332,206,1440,3120,35);
++  check(HeaderControls104.choose(video,1440,3120,3,null,good)!=null,"Ready isolated skip may be used");
++  String game=StoreExitRules.GAME,tik="com.zhiliaoapp.musically";
++  var g=new BrowserReturnRules.Gate();long id=g.arm(22095,1000,true,true);
++  g.changed(game,22095,"",-1,1208);
++  g.changed("",-1,tik,22097,1828);
++  check(!g.claim(id,tik,22097,1840,true),"Wait for landing to settle");
++  check(g.claim(id,tik,22097,1950,true),"One guarded game return after exact short gap");
++  check(!g.claim(id,tik,22097,1960,true),"Cannot repeat");
++  g=new BrowserReturnRules.Gate();id=g.arm(22095,1000,true,true);g.changed(game,22095,"",-1,1208);g.changed("",-1,"unrelated.app",1,1600);g.changed("unrelated.app",1,tik,22097,1828);
++  check(!g.claim(id,tik,22097,1950,true),"Intervening app rejected");
++  g=new BrowserReturnRules.Gate();id=g.arm(22095,1000,true,true);g.changed(game,22095,"",-1,1208);g.interaction();g.changed("",-1,tik,22097,1828);
++  check(!g.claim(id,tik,22097,1950,true),"User interaction cancels lease");
++  System.out.println("HeaderRecovery104Test passed: independent headers, artwork/mute guards, exact TikTok gap, one-use return and interaction safety.");
++ }
++}
+--- a/tests/PopSelector104Test.java
++++ b/tests/PopSelector104Test.java
+@@ -0,0 +1,21 @@
++package com.meowdoku.helper;
++import java.util.*;
++public final class PopSelector104Test {
++    public static void main(String[] args) {
++        int[] ids={1,2,3,4,5,6,7,8,9,10};
++        Set<Integer> loaded=new HashSet<>(),seen=new HashSet<>();
++        Random r=new Random(104);
++        if(PopSelector104.choose(ids,loaded,0,r)!=0)throw new AssertionError("Empty sample bank");
++        loaded.add(4);
++        if(PopSelector104.choose(ids,loaded,4,r)!=4)throw new AssertionError("Single loaded clip");
++        for(int id:ids)loaded.add(id);
++        int last=0;
++        for(int i=0;i<400;i++){
++            int id=PopSelector104.choose(ids,loaded,last,r);
++            if(id==last||!loaded.contains(id))throw new AssertionError("Repeat or unloaded sample");
++            seen.add(id);last=id;
++        }
++        if(seen.size()!=10)throw new AssertionError("Unused sample");
++        System.out.println("PopSelector104Test passed: all ten samples, no immediate repeats, loading fallback.");
++    }
++}
