@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper 2.2
+name: Build Meowdoku Helper 2.3
 
 on:
   workflow_dispatch:
@@ -4941,6 +4941,527 @@ jobs:
           javac -d /tmp/meow-v220-tests "$root"/{AdExitRules,AdBackRecovery,PlacementRecovery,PlayableAdFlow,StoreExitRules,HomeScreenRules,SkipNextRules,FastPlayableRules,CaptureFrameRules,CompactAdRules,RapidNextRules,StallWatchdog,CircleSkipRules,ReportNoticeRules,HelpRecoveryRules,FooterCloseRules,PlayablePuzzleExitRules,BoardReadyRules,FirstCatRecovery,FrameRecoveryRules,ExploreNextRules,InMobiRules,KnownPlanRules,AccessibleSkipRules,PuzzleTiming,InfoBadgeRules,StalledAdReveal,PlayoutRevealRules,GoldenFishRules,PlacementSpeedRules,ScreenRecognitionRules,ScreenStateTiming,CatTrayRules,PerformanceDiagnostics,ShoppingCardRules,VideoPillRules,SponsoredCloseRules,WebsiteAdRules,NumericCountdownRules,AdFocusRecovery,LeaderboardRules,RetailCarouselRules,BrowserReturnRules,RecordingRules,PanelAdRules,AdChromeRules,HeaderControls104,PopSelector104,Leaderboard105,TransitionTiming106,SpellAction200,PerfectReward210,CaptureRescue210,RecognitionRequest210,Timing210,RecognitionLiveness220,InputFeedback220}.java tests/*.java
           for test in tests/*Test.java; do
             java -Djava.awt.headless=true -cp /tmp/meow-v220-tests com.meowdoku.helper."$(basename "$test" .java)"
+          done
+
+      - name: "2.3 fresh exit authorization, larger paw and new victory sound"
+        run: |
+          set -euo pipefail
+          patch --batch --forward --fuzz=0 -p1 <<'V230PATCH'
+          --- a/app/build.gradle
+          +++ b/app/build.gradle
+          @@ -10,8 +10,8 @@
+                   applicationId 'com.meowdoku.helper'
+                   minSdk 26
+                   targetSdk 35
+          -        versionCode 220
+          -        versionName '2.2'
+          +        versionCode 230
+          +        versionName '2.3'
+                   testInstrumentationRunner 'com.meowdoku.helper.RecordingSmoke'
+               }
+           }
+          --- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+          +++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+          @@ -341,17 +341,24 @@
+                   AutoPlaceService a=active;
+                   if(a==null||!BrowserReturnRules.eligible(target))return false;
+                   AdExitRules.Evidence frame=ScreenCaptureService.freshAdEvidence();
+          -        long t=now();
+                   int window=gameWindowId();
+          -        if(frame==null||frame.scope.window!=window||t<frame.at||t-frame.at>1500||
+          -            !stillActive.getAsBoolean()||a.running){
+          -            DiagnosticReport.event("Verified skip withheld: stale frame, changed window or inactive run");
+          -            return false;
+          -        }
+          -        // Either upper corner is eligible, but an exact, live, enabled
+          -        // game accessibility Skip must independently confirm the fresh target.
+          -        if(BrowserReturnRules.cornerSkip(target)&&!a.liveCornerSkip(target,window)){
+          -            DiagnosticReport.event("Corner Skip: exact live accessibility control not verified; ordinary confirmed skip only, redirect not armed");
+          +        boolean scoped=frame!=null&&frame.scope.same(ScreenCaptureService.adScope())&&frame.scope.window==window;
+          +        boolean running=stillActive.getAsBoolean();
+          +        int ax=scoped&&running&&!a.running?liveExitStatus230(target,window):0;
+          +        long t=now(),age=frame==null?-1:t-frame.at;
+          +        boolean freshPatch=ScreenCaptureService.exitProofFresh230(target,frame,t);
+          +        boolean changed=ScreenCaptureService.exitProofChanged230(target,frame);
+          +        String authorization=ExitProof230.authorization(age,scoped&&ax!=-2&&
+          +                frame==ScreenCaptureService.freshAdEvidence()&&gameWindowId()==window,
+          +                running&&stillActive.getAsBoolean(),a.running,ax==-1,ax==1,freshPatch,changed);
+          +        DiagnosticReport.event("Verified ad exit "+target.label+" age="+age+" ms; AX="+ax+
+          +            "; fresh pixels="+freshPatch+"; changed="+changed+"; "+authorization);
+          +        if(!ExitProof230.allowed(authorization))return false;
+          +        // Preserve the existing redirect guard: an ordinary corner skip can
+          +        // use a fresh visual observation, but only exact live AX Skip can arm
+          +        // the one-use browser-return lease.
+          +        if(BrowserReturnRules.cornerSkip(target)&&ax!=1){
+          +            DiagnosticReport.event("Corner Skip: verified visual exit only; redirect not armed");
+                       return tapGenericAdSkip(target.x,target.y,callback);
+                   }
+                   long id=a.browserReturn.arm(window,t,true,true);
+          @@ -367,11 +374,21 @@
+                   if(!sent){a.browserReturn.cancel(id);DiagnosticReport.event("Ad redirect: skip dispatch rejected");}
+                   return sent;
+               }
+          -    private boolean liveCornerSkip(AdExitRules.Target target,int window){
+          -        AccessibilityNodeInfo root=getRootInActiveWindow();
+          -        if(root==null)return false;
+          -        try{return StoreExitRules.GAME.equals(packageOf(root))&&root.getWindowId()==window&&
+          -            findCornerSkip(root,target,window,new int[]{0});}
+          +    // A fresh exact enabled node in the same game window can renew a stale
+          +    // recognition observation without rerunning OCR; a live countdown wins.
+          +    // -2: window unavailable; -1: countdown; 0: no exact AX exit; 1: exact Skip.
+          +    static int liveExitStatus230(AdExitRules.Target target,int window){
+          +        AutoPlaceService a=active;
+          +        if(a==null||window<0||!ScreenCaptureService.uiActionsAllowed())return -2;
+          +        AccessibilityNodeInfo root=a.getRootInActiveWindow();
+          +        if(root==null)return -2;
+          +        try{
+          +            if(!StoreExitRules.GAME.equals(packageOf(root))||root.getWindowId()!=window)return -2;
+          +            AdExitDetector.Scan live=new AdExitDetector.Scan(target.width,target.height);
+          +            collectAdCaptions(root,live,new int[]{0},0);
+          +            if(AdExitRules.hasHeaderCountdown(live.captions,target.width,target.height))return -1;
+          +            return BrowserReturnRules.cornerSkip(target)&&a.findCornerSkip(root,target,window,new int[]{0})?1:0;
+          +        }catch(RuntimeException e){return -2;}
+                   finally{root.recycle();}
+               }
+               private boolean findCornerSkip(AccessibilityNodeInfo node,AdExitRules.Target target,int window,int[] count){
+          --- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+          +++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+          @@ -695,7 +695,7 @@
+                   adGate.reset(); homeGate.reset();
+                   AutoPlaceService.cancelStoreRecovery();
+                   adBack.reset(); stalledReveal.reset(); playoutGate.reset(); playoutWindow=-1; adProbeCount=0; tastyPlayable=false;
+          -        adWaitStarted=0;focusRecovery.reset();captureRescue210.reset();dispatchFirst200=false;navigationDirect200=false;browserRedirectedTarget=null;redirectRepeatLogged=false;
+          +        adWaitStarted=0;focusRecovery.reset();captureRescue210.reset();dispatchFirst200=false;navigationDirect200=false;directRetry230=null;browserRedirectedTarget=null;redirectRepeatLogged=false;
+               }
+               private volatile boolean singleAdRecovery;
+               private int singleAdToken;
+          @@ -1058,7 +1058,13 @@
+                       scheduleAdProbe(active,recheck,stop,100,true);
+                   };
+                   if(home)navigationPaw200(confirmed.x,confirmed.y,active,dispatch,invalid);
+          -        else castTarget106(confirmed,active,SpellAction200.dispatchFirst210(dispatchFirst200,fast,rapid,FastPlayableRules.reveal(confirmed)||RapidNextRules.crownReveal(confirmed)),dispatch,invalid);
+          +        else {
+          +            if(directRetry230!=null&&!directRetry230.same(confirmed))directRetry230=null;
+          +            boolean retryDirect=directRetry230!=null;
+          +            castTarget106(confirmed,active,retryDirect||SpellAction200.dispatchFirst210(dispatchFirst200,fast,rapid,
+          +                FastPlayableRules.reveal(confirmed)||RapidNextRules.crownReveal(confirmed)),dispatch,invalid,
+          +                ()->selectedGate.restoreUndispatched200(previousGate),retryDirect);
+          +        }
+               }
+               private void dispatchAuthorizedAd106(AdExitRules.Target ad,boolean home,boolean fast,boolean rapid,boolean scoped,boolean delayedClose,
+                       java.util.function.BooleanSupplier active,Runnable recheck,Runnable stop,java.util.function.Consumer<Boolean> visualFinished){
+          @@ -2307,6 +2313,7 @@
+               private View directedBolt106;
+               private long visualUntil200;
+               private boolean dispatchFirst200,navigationDirect200;
+          +    private AdExitRules.Target directRetry230;
+               private android.graphics.drawable.AnimationDrawable idleWand200;
+               private interface VisualDispatch200 {void run(java.util.function.Consumer<Boolean> finished);}
+               private final class SpellGeometry200 {
+          @@ -2365,7 +2372,7 @@
+                   directedBolt106=null;return true;
+               }
+               private void clearDirected106(){
+          -        directedSerial106++;directedCasting106=false;removeEffectWindow200();
+          +        directedSerial106++;directedCasting106=false;ScreenCaptureService.clearExitProof230();removeEffectWindow200();
+               }
+               private long visualRemaining200(){return Math.max(0,visualUntil200-android.os.SystemClock.uptimeMillis());}
+               private boolean showEffect200(View view,WindowManager.LayoutParams p,int duration){
+          @@ -2463,6 +2470,10 @@
+               }
+               private void castTarget106(AdExitRules.Target target,java.util.function.BooleanSupplier active,
+                       boolean immediate,VisualDispatch200 action,Runnable invalid){
+          +        castTarget106(target,active,immediate,action,invalid,()->{},false);
+          +    }
+          +    private void castTarget106(AdExitRules.Target target,java.util.function.BooleanSupplier active,
+          +            boolean immediate,VisualDispatch200 action,Runnable invalid,Runnable undispatched,boolean retryDirect){
+                   if(!active.getAsBoolean()||destroyed||userPaused)return;
+                   clearDirected106();
+                   if(!removeEffectWindow200()){DiagnosticReport.event("Spell withheld: previous effect window still attached");invalid.run();return;}
+          @@ -2477,14 +2488,17 @@
+                   final SpellGeometry200 g=spellGeometry200(target);
+                   final AdExitRules.Scope scope=ScreenCaptureService.adScope();
+                   final int serial=directedSerial106;
+          -        final boolean[] callback={false}, inputCompleted={false};
+          +        final boolean[] callback={false}, inputCompleted={false}, inputSubmitted={false}, flightShown={false};
+                   final long flightStart=android.os.SystemClock.elapsedRealtime();
+          +        final ExitProof230.Proof proof=ScreenCaptureService.beginExitProof230(target,scope);
+                   // Actual gesture completion (or successful accessibility click), not
+                   // the later ad/redirect/foreground verification callback.
+                   InputFeedback220 feedback=new InputFeedback220(new InputFeedback220.Listener(){
+                       @Override public void submitted(long at){
+          +                inputSubmitted[0]=true;
+          +                if(directRetry230!=null&&directRetry230.same(target))directRetry230=null;
+                           DiagnosticReport.spellInput220(target.label,at);
+          -                if(!immediate&&g!=null&&scope!=null)DiagnosticReport.spellFlight210(flightStart,at);
+          +                if(flightShown[0])DiagnosticReport.spellFlight210(flightStart,at);
+                       }
+                       @Override public void completed(long submitted,long completed){
+                           inputCompleted[0]=true;
+          @@ -2514,13 +2528,49 @@
+                       if(callback[0])return;callback[0]=true;
+                       DiagnosticReport.event("Spell action callback "+target.label+": "+(ok?"completed/submitted":"rejected/cancelled")+"; not proof of ad exit");
+                       if(serial!=directedSerial106||destroyed||userPaused||!active.getAsBoolean())return;
+          -            if(!ok&&!inputCompleted[0]){clearDirected106();resumeIdleWand200();}
+          +            if(!ok&&!inputCompleted[0]){
+          +                // If no Android input was even submitted, do not repeatedly
+          +                // spend a theatrical flight or the first action allowance.
+          +                // The next matching attempt is direct, with the same safety gate.
+          +                if(!inputSubmitted[0]&&!immediate){
+          +                    directRetry230=target;undispatched.run();
+          +                    DiagnosticReport.event("Spell input never submitted; next confirmed target uses direct recovery");
+          +                }
+          +                clearDirected106();resumeIdleWand200();
+          +            }
+                   };
+                   Runnable dispatch=()->InputFeedback220.with(feedback,()->action.run(finish));
+                   if(immediate||g==null||scope==null){
+                       // Ephemeral exits keep the proven v1.05 route:
+                       // no application overlay window is created before real dispatch.
+                       DiagnosticReport.event("Overlay-free immediate dispatch "+target.label+" @ "+target.x+","+target.y);
+          +            // Direct recovery of a previously withheld stable header can
+          +            // wait briefly for a fresh local match BEFORE any sound/tap.
+          +            // Rapid controls on their first pass remain immediate.
+          +            if(retryDirect&&proof!=null&&scope!=null&&
+          +                    android.os.SystemClock.elapsedRealtime()-proof.origin.at>ExitProof230.FRAME_MS&&
+          +                    AutoPlaceService.liveExitStatus230(target,scope.window)==0){
+          +                long now=android.os.SystemClock.elapsedRealtime();
+          +                proof.limit(now,ExitProof230.DIRECT_WAIT_MS);
+          +                visualUntil200=android.os.SystemClock.uptimeMillis()+ExitProof230.DIRECT_WAIT_MS+50;
+          +                Runnable tryDirect=new Runnable(){
+          +                    @Override public void run(){
+          +                        if(!active.getAsBoolean()||destroyed||userPaused)return;
+          +                        if(serial!=directedSerial106||!scope.same(ScreenCaptureService.adScope())||!safeRevealPoint(target)){
+          +                            if(serial==directedSerial106)clearDirected106();
+          +                            invalid.run();return;
+          +                        }
+          +                        long at=android.os.SystemClock.elapsedRealtime();
+          +                        if(!proof.fresh(target,proof.origin,at)&&at<proof.until){
+          +                            handler.postDelayed(this,30);return;
+          +                        }
+          +                        if(g!=null)aimSpell200(g,serial);
+          +                        if(effects104!=null)effects104.play(UiEffects104.ZAP);
+          +                        dispatch.run();
+          +                    }
+          +                };
+          +                handler.postDelayed(tryDirect,30);return;
+          +            }
+                       if(g!=null&&immediate)aimSpell200(g,serial);
+                       if(effects104!=null)effects104.play(UiEffects104.ZAP);
+                       dispatch.run();return;
+          @@ -2532,6 +2582,8 @@
+                       if(effects104!=null)effects104.play(UiEffects104.ZAP);
+                       dispatch.run();return;
+                   }
+          +        flightShown[0]=true;
+          +        if(proof!=null)proof.limit(android.os.SystemClock.elapsedRealtime(),ExitProof230.FLIGHT_SAMPLE_MS);
+                   aimSpell200(g,serial);
+                   if(effects104!=null)effects104.play(UiEffects104.ZAP);
+                   // The approved 615ms crackle begins when the bolt leaves the wand.
+          --- /dev/null
+          +++ b/app/src/main/java/com/meowdoku/helper/ExitProof230.java
+          @@ -0,0 +1,104 @@
+          +package com.meowdoku.helper;
+          +
+          +/** A second, cheap observation of an already authorized header target.
+          + * Neither a matching patch nor a live node can introduce a new tap target.
+          + * Keep the existing 1.5s original-frame budget. A fresh scoped observation,
+          + * not a longer stale-frame timeout, is the alternative. */
+          +final class ExitProof230 {
+          +    static final long FRAME_MS=1500, MAX_ORIGINAL_MS=AdExitRules.Gate.RECOVERY_EVIDENCE_MS,
+          +        LIVE_PATCH_MS=400, FLIGHT_SAMPLE_MS=450, DIRECT_WAIT_MS=180;
+          +    interface Pixel { int get(int x,int y); }
+          +    static final class Header {
+          +        final int width,height,step,cols,rows;
+          +        final int[] rgb;
+          +        Header(int w,int h,Pixel source){
+          +            width=w;height=h;step=Math.max(1,w/360);
+          +            cols=(w+step-1)/step;rows=Math.min(h,(int)Math.ceil(h*.20/step));
+          +            rgb=new int[cols*rows];
+          +            for(int y=0;y<rows;y++)for(int x=0;x<cols;x++)
+          +                rgb[y*cols+x]=source.get(Math.min(w-1,x*step),Math.min(h-1,y*step));
+          +        }
+          +    }
+          +    static final class Proof {
+          +        final AdExitRules.Target target;
+          +        final AdExitRules.Evidence origin;
+          +        final Header header;
+          +        final long started;
+          +        long until,stamp=-1,seen=-1;
+          +        boolean matched,changed;
+          +        Proof(AdExitRules.Target t,AdExitRules.Evidence o,Header h,long now){
+          +            target=t;origin=o;header=h;started=now;until=now+FLIGHT_SAMPLE_MS;
+          +        }
+          +        void limit(long now,long duration){until=now+duration;}
+          +        boolean sampling(long now){return now>=started&&now<=until;}
+          +        void observe(AdExitRules.Scope scope,long timestamp,long now,Pixel pixels){
+          +            if(!sampling(now)||!origin.scope.same(scope)||timestamp<=origin.timestamp||timestamp<=stamp)return;
+          +            stamp=timestamp;seen=now;
+          +            matched=matches(header,target,pixels);
+          +            // A later good sample can renew the proof while the spell is
+          +            // preparing. Once the sampling window ends, no stale match is used.
+          +            changed=!matched;
+          +        }
+          +        boolean fresh(AdExitRules.Target t,AdExitRules.Evidence frame,long now){
+          +            return target==t&&frame==origin&&matched&&seen>=started&&now>=seen&&now-seen<=LIVE_PATCH_MS;
+          +        }
+          +        boolean mismatch(AdExitRules.Target t,AdExitRules.Evidence frame){
+          +            return target==t&&frame==origin&&changed;
+          +        }
+          +    }
+          +    static boolean eligible(AdExitRules.Target t){
+          +        return BrowserReturnRules.eligible(t)&&t.width>0&&t.height>t.width&&
+          +            t.y>=t.height*.02&&t.y<=t.height*.14&&
+          +            (t.x<=t.width*.17||t.x>=t.width*.83);
+          +    }
+          +    static boolean matches(Header h,AdExitRules.Target t,Pixel pixel){
+          +        if(h==null||!eligible(t)||h.width!=t.width||h.height!=t.height)return false;
+          +        // Compare only the recognized button's immediate region. Require
+          +        // contrast in the old image, preventing matches on a blank patch.
+          +        int x0=Math.max(0,(int)((t.x-t.width*.036)/h.step));
+          +        int x1=Math.min(h.cols-1,(int)((t.x+t.width*.036)/h.step));
+          +        int y0=Math.max(0,(int)((t.y-t.height*.019)/h.step));
+          +        int y1=Math.min(h.rows-1,(int)((t.y+t.height*.019)/h.step));
+          +        if(x1-x0<5||y1-y0<5)return false;
+          +        int min=255,max=0,n=0,bad=0;long sum=0;
+          +        for(int y=y0;y<=y1;y++)for(int x=x0;x<=x1;x++){
+          +            int old=h.rgb[y*h.cols+x],fresh=pixel.get(Math.min(h.width-1,x*h.step),Math.min(h.height-1,y*h.step));
+          +            int lum=((old>>16&255)*77+(old>>8&255)*150+(old&255)*29)>>8;
+          +            min=Math.min(min,lum);max=Math.max(max,lum);
+          +            int diff=Math.max(Math.abs((old>>16&255)-(fresh>>16&255)),
+          +                Math.max(Math.abs((old>>8&255)-(fresh>>8&255)),Math.abs((old&255)-(fresh&255))));
+          +            n++;sum+=diff;if(diff>28)bad++;
+          +        }
+          +        if(max-min<55||sum>n*10L||bad>n*.10)return false;
+          +        // A new unrelated corner timer should not reuse a visual-only proof.
+          +        // This check is intentionally conservative when the opposite corner
+          +        // has moving artwork; AX can still independently verify a labeled exit.
+          +        int other0=t.x<t.width*.5?(int)(h.cols*.85):0;
+          +        int other1=t.x<t.width*.5?h.cols-1:Math.min(h.cols-1,(int)(h.cols*.15));
+          +        int top=Math.max(0,(int)(h.height*.025/h.step)),bottom=Math.min(h.rows-1,(int)(h.height*.125/h.step));
+          +        int total=0,changed=0;
+          +        for(int y=top;y<=bottom;y+=2)for(int x=other0;x<=other1;x+=2){
+          +            int old=h.rgb[y*h.cols+x],fresh=pixel.get(Math.min(h.width-1,x*h.step),Math.min(h.height-1,y*h.step));
+          +            int diff=Math.max(Math.abs((old>>16&255)-(fresh>>16&255)),
+          +                Math.max(Math.abs((old>>8&255)-(fresh>>8&255)),Math.abs((old&255)-(fresh&255))));
+          +            total++;if(diff>32)changed++;
+          +        }
+          +        return total>0&&changed<=total*.08;
+          +    }
+          +    static String authorization(long age,boolean sameScope,boolean active,boolean busy,
+          +            boolean countdown,boolean liveAx,boolean freshPatch,boolean patchChanged){
+          +        if(!active)return "inactive run";
+          +        if(busy)return "input already active";
+          +        if(!sameScope)return "window/capture scope changed";
+          +        if(age<0||age>MAX_ORIGINAL_MS)return "original confirmation expired";
+          +        if(countdown)return "live countdown";
+          +        if(liveAx)return "live AX";
+          +        if(patchChanged)return "target/header changed";
+          +        if(freshPatch)return "fresh local pixels";
+          +        if(age<=FRAME_MS)return "original fresh frame";
+          +        return "stale original frame, no fresh target match";
+          +    }
+          +    static boolean allowed(String authorization){
+          +        return "live AX".equals(authorization)||"fresh local pixels".equals(authorization)||"original fresh frame".equals(authorization);
+          +    }
+          +}
+          --- a/app/src/main/java/com/meowdoku/helper/NavigationPaw200.java
+          +++ b/app/src/main/java/com/meowdoku/helper/NavigationPaw200.java
+          @@ -17,7 +17,7 @@
+               }
+               @Override protected void onDraw(Canvas c){
+                   float t=Math.min(1,Math.max(0,(SystemClock.uptimeMillis()-start)/(float)duration));
+          -        // Twelve distinct sizes in each half, no rotation. At peak the actual
+          +        // Sixteen distinct sizes in each half, no rotation. At peak the actual
+                   // window is removed by the caller before dispatching the touch.
+                   float progress=from+(to-from)*t;
+                   float fraction=progress<=180?progress/180f:(360-progress)/180f;
+          @@ -27,7 +27,7 @@
+                   int alpha=progress>=360?0:255;
+                   c.save();c.translate(x,y);
+                   RectF bounds=new RectF(-w/2,-h/2,w/2,h/2);
+          -        float outline=Math.max(1.5f,w*.040f);
+          +        float outline=Math.max(1.5f,w*SpellAction200.NAV_OUTLINE);
+                   paint.setAlpha(alpha);
+                   paint.setColorFilter(new PorterDuffColorFilter(Color.BLACK,PorterDuff.Mode.SRC_IN));
+                   for(int i=0;i<12;i++){
+          --- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+          +++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+          @@ -120,6 +120,51 @@
+               private static long nextAdCaptureEpoch;
+               private long adCaptureEpoch=++nextAdCaptureEpoch;
+               private AdExitRules.Evidence adFrameEvidence,unknownFocusFrame;
+          +    // The immutable, downsampled header belongs to the exact analyzed image,
+          +    // not to the diagnostic cache, and is never saved as a new report image.
+          +    private ExitProof230.Header header230;
+          +    private AdExitRules.Evidence headerEvidence230;
+          +    private ExitProof230.Proof exitProof230;
+          +    private static ExitProof230.Pixel imagePixels230(Image image){
+          +        Image.Plane plane=image.getPlanes()[0];
+          +        ByteBuffer b=plane.getBuffer().duplicate();b.position(0);
+          +        int base=0,stride=plane.getRowStride(),pixel=plane.getPixelStride();
+          +        if(pixel<4)throw new IllegalArgumentException("RGBA frame required");
+          +        return (x,y)->{
+          +            int at=base+y*stride+x*pixel;
+          +            return 0xff000000|((b.get(at)&255)<<16)|((b.get(at+1)&255)<<8)|(b.get(at+2)&255);
+          +        };
+          +    }
+          +    static ExitProof230.Proof beginExitProof230(AdExitRules.Target target,AdExitRules.Scope scope){
+          +        ScreenCaptureService a=active;
+          +        if(a==null)return null;
+          +        a.exitProof230=null;
+          +        AdExitRules.Evidence frame=freshAdEvidence();
+          +        if(!ExitProof230.eligible(target)||frame==null||!frame.scope.same(scope)||
+          +                frame!=a.headerEvidence230||a.header230==null||a.header230.width!=target.width||
+          +                a.header230.height!=target.height)return null;
+          +        return a.exitProof230=new ExitProof230.Proof(target,frame,a.header230,a.now());
+          +    }
+          +    static boolean exitProofFresh230(AdExitRules.Target target,AdExitRules.Evidence frame,long now){
+          +        ScreenCaptureService a=active;
+          +        return a!=null&&a.exitProof230!=null&&a.exitProof230.fresh(target,frame,now);
+          +    }
+          +    static boolean exitProofChanged230(AdExitRules.Target target,AdExitRules.Evidence frame){
+          +        ScreenCaptureService a=active;
+          +        return a!=null&&a.exitProof230!=null&&a.exitProof230.mismatch(target,frame);
+          +    }
+          +    static void clearExitProof230(){ScreenCaptureService a=active;if(a!=null)a.exitProof230=null;}
+          +    private void observeExitProof230(Image img){
+          +        ExitProof230.Proof proof=exitProof230;
+          +        if(proof==null||busy||awaitingFrame||!proof.sampling(now())||mappedBounds!=null||
+          +                img.getWidth()!=proof.target.width||img.getHeight()!=proof.target.height||
+          +                !uiActionsAllowed())return;
+          +        AdExitRules.Scope scope=adScope();
+          +        if(!proof.origin.scope.same(scope)||adFrameEvidence!=proof.origin)return;
+          +        try{proof.observe(scope,img.getTimestamp(),now(),imagePixels230(img));}
+          +        catch(RuntimeException e){/* No fresh evidence: never authorize from a failed read. */}
+          +    }
+          +
+               // Only a fresh analyzed, positively scoped failed-board scan may
+               // authorize this non-clicking rescue. Never use a cached/failed scan.
+               static AdExitRules.Evidence freshUnknownFocusEvidence(){
+          @@ -623,6 +668,7 @@
+                   try(Image img=reader.acquireLatestImage()) {
+                       if(img!=null)lastFreshImageAt=now();
+                       if(img==null)return;
+          +            observeExitProof230(img);
+                       int recordWindow=recordingWindow();
+                       long epoch=AutoPlaceService.adForegroundEpoch();
+                       boolean cache=captureVisible&&DiagnosticReport.wantsFrame()&&AutoPlaceService.diagnosticFrameAllowed();
+          @@ -762,6 +808,15 @@
+                       unknownFocusFrame=null;
+                       adFrameEvidence=screenshot!=null && scope!=null?
+                           new AdExitRules.Evidence(scope,image.getTimestamp(),lastFreshImageAt):null;
+          +            header230=null;headerEvidence230=null;exitProof230=null;
+          +            if(adFrameEvidence!=null&&raw==screenshot&&mappedBounds==null&&
+          +                screenshot.getWidth()>0&&screenshot.getHeight()>screenshot.getWidth()){
+          +                try{
+          +                    header230=new ExitProof230.Header(screenshot.getWidth(),screenshot.getHeight(),imagePixels230(image));
+          +                    headerEvidence230=adFrameEvidence;
+          +                }catch(RuntimeException|OutOfMemoryError ignored){header230=null;headerEvidence230=null;}
+          +            }
+          +
+                       // Cache permitted capture on the reader handler, BEFORE any OCR
+                       // or solver worker that might stall or finish out of order.
+                       if(diagnosticAllowed) DiagnosticReport.remember(screenshot==null?raw:screenshot,"Analysis frame");
+          --- a/app/src/main/java/com/meowdoku/helper/SpellAction200.java
+          +++ b/app/src/main/java/com/meowdoku/helper/SpellAction200.java
+          @@ -4,8 +4,9 @@
+            * Time-sensitive and scoped controls retain the pre-animation dispatch route. */
+           final class SpellAction200 {
+               static final long WINDOW_SETTLE_MS=32L;
+          -    static final int NAV_HALF_MS=360, NAV_FRAMES=12;
+          -    static final float NAV_MAX_SCALE=.84f;
+          +    static final int NAV_HALF_MS=480, NAV_FRAMES=16;
+          +    static final float NAV_MAX_SCALE=1.05f;
+          +    static final float NAV_OUTLINE=.06f;
+               static final long IMPACT_AFTER_TOUCH_MS=10L;
+               static boolean dispatchFirst(boolean priorInterference,boolean scoped,boolean close,boolean fast,boolean rapid){
+                   return priorInterference||scoped||close||fast||rapid;
+          --- a/tests/Version220Test.java
+          +++ b/tests/Version220Test.java
+          @@ -31,8 +31,8 @@
+                   check(InputFeedback220.current()==null,"scope removed");
+                   feedback.completed(99);feedback.completed(145);feedback.completed(146);
+                   check(events[0]==1&&events[1]==1,"exactly one input event and completion");
+          -        check(SpellAction200.NAV_FRAMES==12&&SpellAction200.NAV_HALF_MS==360,"12 frames each direction");
+          -        check(Math.abs(SpellAction200.NAV_MAX_SCALE/.56f-1.5f)<.0001,"50 percent larger");
+          +        check(SpellAction200.NAV_FRAMES==16&&SpellAction200.NAV_HALF_MS==480,"16 frames each direction");
+          +        check(Math.abs(SpellAction200.NAV_MAX_SCALE/.84f-1.25f)<.0001,"25 percent larger");
+                   check(SpellAction200.IMPACT_AFTER_TOUCH_MS==10,"near immediate impact");
+                   var timing=new Timing210();
+                   timing.silentAttempt();timing.silentResult();timing.silentResult();
+          --- /dev/null
+          +++ b/tests/Version230Test.java
+          @@ -0,0 +1,61 @@
+          +package com.meowdoku.helper;
+          +
+          +import java.awt.image.BufferedImage;
+          +import java.io.File;
+          +import javax.imageio.ImageIO;
+          +
+          +public final class Version230Test {
+          +    private static void check(boolean b,String msg){if(!b)throw new AssertionError(msg);}
+          +    private static int pattern(int x,int y,boolean white){
+          +        int bg=white?0xffffff:0x222222,fg=white?0x222222:0xffffff;
+          +        // A visible high-contrast upper-left skip icon.
+          +        if(x>=68&&x<=112&&y>=190&&y<=248&&((x>=97&&x<=106)||Math.abs(y-220)<(x-68)*.72f))return fg;
+          +        return bg;
+          +    }
+          +    private static void verify(boolean white){
+          +        var t=new AdExitRules.Target("skip",90,220,1440,3120,1);
+          +        var h=new ExitProof230.Header(t.width,t.height,(x,y)->pattern(x,y,white));
+          +        var original=new AdExitRules.Scope(9,31,22);
+          +        var frame=new AdExitRules.Evidence(original,45,1000);
+          +        var p=new ExitProof230.Proof(t,frame,h,2200);
+          +        check(!p.fresh(t,frame,2450),"no replay from analyzed image");
+          +        p.observe(original,45,2300,(x,y)->pattern(x,y,white));
+          +        check(!p.fresh(t,frame,2450),"duplicate image rejected");
+          +        p.observe(new AdExitRules.Scope(9,32,22),46,2350,(x,y)->pattern(x,y,white));
+          +        check(!p.fresh(t,frame,2450),"new foreground epoch rejected");
+          +        p.observe(original,47,2550,(x,y)->pattern(x,y,white));
+          +        check(p.fresh(t,frame,2850),"in-flight region match still fresh at arrival");
+          +        check(!p.fresh(t,frame,2951),"old patch cannot renew authorization");
+          +        check(!p.fresh(new AdExitRules.Target("skip",90,220,1440,3120,1),frame,2850),"no transferable proof");
+          +        p.observe(original,48,2600,(x,y)->white?0xffffff:0x222222);
+          +        check(p.mismatch(t,frame)&&!p.fresh(t,frame,2800),"disappeared button withholds touch");
+          +        p.observe(original,49,2700,(x,y)->pattern(x,y,white));
+          +        check(!p.fresh(t,frame,2800),"sample after flight guard ignored");
+          +        var p2=new ExitProof230.Proof(t,frame,h,3000);
+          +        p2.observe(original,50,3200,(x,y)->x>1250&&y>=80&&y<=350?0xff55ff:pattern(x,y,white));
+          +        check(p2.mismatch(t,frame),"changed opposite corner blocks visual proof");
+          +    }
+          +    public static void main(String[] args)throws Exception{
+          +        verify(true);verify(false);
+          +        // The v2.2 case: recognition took ~1s, then 677ms of animation.
+          +        // No gesture submitted because the old 1500ms budget was exceeded.
+          +        check(!ExitProof230.allowed(ExitProof230.authorization(1677,true,true,false,false,false,false,false)),"no blanket age extension");
+          +        check(ExitProof230.allowed(ExitProof230.authorization(1677,true,true,false,false,true,false,false)),"same-scope exact AX renews stale frame");
+          +        check(ExitProof230.allowed(ExitProof230.authorization(1677,true,true,false,false,false,true,false)),"fresh matched image renews stale frame");
+          +        check(!ExitProof230.allowed(ExitProof230.authorization(1677,false,true,false,false,true,true,false)),"never cross window");
+          +        check(!ExitProof230.allowed(ExitProof230.authorization(1677,true,false,false,false,true,true,false)),"pause wins");
+          +        check(!ExitProof230.allowed(ExitProof230.authorization(1677,true,true,true,false,true,true,false)),"gesture busy");
+          +        check(!ExitProof230.allowed(ExitProof230.authorization(1677,true,true,false,true,true,true,false)),"countdown wins even with AX");
+          +        check(!ExitProof230.allowed(ExitProof230.authorization(1200,true,true,false,false,false,true,true)),"changed patch wins over original age");
+          +        check(!ExitProof230.allowed(ExitProof230.authorization(15001,true,true,false,false,true,true,false)),"old original authorization expires");
+          +        check(SpellAction200.NAV_FRAMES==16&&SpellAction200.NAV_HALF_MS==480&&
+          +            Math.abs(SpellAction200.NAV_MAX_SCALE-1.05f)<.001&&Math.abs(SpellAction200.NAV_OUTLINE-.06f)<.001,"paw 2.3");
+          +        if(args.length>0){
+          +            BufferedImage b=ImageIO.read(new File(args[0]));
+          +            var t=new AdExitRules.Target("skip",89.5f,220.5f,b.getWidth(),b.getHeight(),1);
+          +            var h=new ExitProof230.Header(b.getWidth(),b.getHeight(),b::getRGB);
+          +            System.out.println("Reported frame local unchanged patch: "+ExitProof230.matches(h,t,b::getRGB));
+          +        }
+          +        System.out.println("v2.3: stale-frame regression, exact live AX / fresh pixels, replaced button, timer, scope, pause and paw checks passed");
+          +    }
+          +}
+          V230PATCH
+          git show 29fdf143428cbd279d39d5f51c1606eaee356ae9:build-assets/kitty-victory-230.wav.b64 | base64 --decode > app/src/main/res/raw/kitty_puzzle_complete.wav
+          echo "628eac0b5d234a79633607baf7882074dcd14ee4329d01fee61a943090cb56a9  app/src/main/res/raw/kitty_puzzle_complete.wav" | sha256sum -c -
+          mkdir -p /tmp/meow-v230-tests
+          root=app/src/main/java/com/meowdoku/helper
+          javac -d /tmp/meow-v230-tests "$root"/{AdExitRules,AdBackRecovery,PlacementRecovery,PlayableAdFlow,StoreExitRules,HomeScreenRules,SkipNextRules,FastPlayableRules,CaptureFrameRules,CompactAdRules,RapidNextRules,StallWatchdog,CircleSkipRules,ReportNoticeRules,HelpRecoveryRules,FooterCloseRules,PlayablePuzzleExitRules,BoardReadyRules,FirstCatRecovery,FrameRecoveryRules,ExploreNextRules,InMobiRules,KnownPlanRules,AccessibleSkipRules,PuzzleTiming,InfoBadgeRules,StalledAdReveal,PlayoutRevealRules,GoldenFishRules,PlacementSpeedRules,ScreenRecognitionRules,ScreenStateTiming,CatTrayRules,PerformanceDiagnostics,ShoppingCardRules,VideoPillRules,SponsoredCloseRules,WebsiteAdRules,NumericCountdownRules,AdFocusRecovery,LeaderboardRules,RetailCarouselRules,BrowserReturnRules,RecordingRules,PanelAdRules,AdChromeRules,HeaderControls104,PopSelector104,Leaderboard105,TransitionTiming106,SpellAction200,PerfectReward210,CaptureRescue210,RecognitionRequest210,Timing210,RecognitionLiveness220,InputFeedback220,ExitProof230}.java tests/*.java
+          for test in tests/*Test.java; do
+            java -Djava.awt.headless=true -cp /tmp/meow-v230-tests com.meowdoku.helper."$(basename "$test" .java)"
           done
 
       - name: Build APK
