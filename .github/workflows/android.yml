@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper 2.4
+name: Build Meowdoku Helper 2.5
 
 on:
   workflow_dispatch:
@@ -5935,6 +5935,726 @@ jobs:
           javac -d /tmp/meow-v240-tests "$root"/{AdExitRules,AdBackRecovery,PlacementRecovery,PlayableAdFlow,StoreExitRules,HomeScreenRules,SkipNextRules,FastPlayableRules,CaptureFrameRules,CompactAdRules,RapidNextRules,StallWatchdog,CircleSkipRules,ReportNoticeRules,HelpRecoveryRules,FooterCloseRules,PlayablePuzzleExitRules,BoardReadyRules,FirstCatRecovery,FrameRecoveryRules,ExploreNextRules,InMobiRules,KnownPlanRules,AccessibleSkipRules,PuzzleTiming,InfoBadgeRules,StalledAdReveal,PlayoutRevealRules,GoldenFishRules,PlacementSpeedRules,ScreenRecognitionRules,ScreenStateTiming,CatTrayRules,PerformanceDiagnostics,ShoppingCardRules,VideoPillRules,SponsoredCloseRules,WebsiteAdRules,NumericCountdownRules,AdFocusRecovery,LeaderboardRules,RetailCarouselRules,BrowserReturnRules,RecordingRules,PanelAdRules,AdChromeRules,HeaderControls104,PopSelector104,Leaderboard105,TransitionTiming106,SpellAction200,PerfectReward210,CaptureRescue210,RecognitionRequest210,Timing210,RecognitionLiveness220,InputFeedback220,ExitProof230,SpellRoute240}.java tests/*.java
           for test in tests/*Test.java; do
             java -Djava.awt.headless=true -cp /tmp/meow-v240-tests com.meowdoku.helper.$(basename "$test" .java)
+          done
+      - name: "2.5 overnight recovery, safe rewards, immediate spell impact"
+        run: |
+          set -euo pipefail
+          mkdir -p patches
+          cat > patches/kitty-250.patch <<'V250PATCH'
+          --- a/app/build.gradle
+          +++ b/app/build.gradle
+          @@ -10,8 +10,8 @@
+                   applicationId 'com.meowdoku.helper'
+                   minSdk 26
+                   targetSdk 35
+          -        versionCode 240
+          -        versionName '2.4'
+          +        versionCode 250
+          +        versionName '2.5'
+                   testInstrumentationRunner 'com.meowdoku.helper.RecordingSmoke'
+               }
+           }
+          --- a/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+          +++ b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
+          @@ -22,7 +22,8 @@
+                   AdExitRules.Target retailCarousel, cross,redditCloseBadge,playableFinalCross,shoppingCross,next,fastBadge,labeledNext,rapidBadge,circleSkip,quietReveal,playoutNext,playoutBlank;
+                   boolean playoutCard,panelEvidence,fadingAd;
+                   AdExitRules.Target fadingClose,browserClose;
+          -        AdExitRules.Target panelClose;
+          +        AdExitRules.Target panelClose,overnightExit;
+          +        int overnightKind,dailyReward;
+                   VideoPillRules.Reading videoPill;
+                   boolean rapidWrapper,rapidReveal,rapidCountdown,crownHud;
+                   AdExitRules.Target crownBlank;
+          @@ -211,6 +212,17 @@
+                   finally { if(enlarged!=crop) enlarged.recycle(); if(crop!=bitmap) crop.recycle(); }
+                   return scan;
+               }
+          +    static int inspectDailyReward(Bitmap bitmap){
+          +        if(!DailyReward250.buttonCandidate(bitmap.getWidth(),bitmap.getHeight(),bitmap::getPixel))return 0;
+          +        TextRecognizer recognizer=null;
+          +        try{
+          +            recognizer=TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
+          +            Scan scan=new Scan(bitmap.getWidth(),bitmap.getHeight());
+          +            read(recognizer,bitmap,scan);
+          +            return DailyReward250.classify(scan.captions,scan.width,scan.height,CompletionDetector.dim(bitmap),bitmap::getPixel);
+          +        }catch(Exception e){return 0;}
+          +        finally{if(recognizer!=null)recognizer.close();}
+          +    }
+               static Scan inspect(Bitmap bitmap) {
+                   Scan playout=inspectPlayout(bitmap);
+                   if(playout.playoutCard)return playout; // independent current accessibility corroboration is required
+          @@ -221,6 +233,13 @@
+                   try {
+                       recognizer=TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
+                       read(recognizer,bitmap,scan);
+          +            scan.dailyReward=DailyReward250.classify(scan.captions,scan.width,scan.height,CompletionDetector.dim(bitmap),bitmap::getPixel);
+          +            if(scan.dailyReward!=0)return scan;
+          +            scan.overnightKind=OvernightAd250.kind(scan.captions,scan.width,scan.height);
+          +            if(scan.overnightKind!=0){
+          +                scan.overnightExit=OvernightAd250.find(scan.overnightKind,scan.width,scan.height,bitmap::getPixel);
+          +                scan.visualInspected=true;return scan;
+          +            }
+                       scan.panelEvidence=PanelAdRules.evidence(scan.captions,scan.width,scan.height);
+                       if(scan.panelEvidence){
+                           scan.panelClose=PanelAdRules.choose(scan.captions,scan.width,scan.height,bitmap::getPixel);
+          --- a/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+          +++ b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+          @@ -371,7 +371,7 @@
+               }
+           
+               static boolean scopedExit(Target t) {
+          -        return t!=null && (HeaderControls104.scoped(t)||AdChromeRules.target(t)||PanelAdRules.target(t)||BrowserReturnRules.cornerSkip(t)||SkipNextRules.NEXT.equals(t.label) || (ExploreNextRules.NEXT.equals(t.label) && t.identity!=null) || ShoppingCardRules.scoped(t) || VideoPillRules.target(t) || SponsoredCloseRules.target(t) || WebsiteAdRules.target(t) || RetailCarouselRules.target(t));
+          +        return t!=null && (OvernightAd250.target(t)||HeaderControls104.scoped(t)||AdChromeRules.target(t)||PanelAdRules.target(t)||BrowserReturnRules.cornerSkip(t)||SkipNextRules.NEXT.equals(t.label) || (ExploreNextRules.NEXT.equals(t.label) && t.identity!=null) || ShoppingCardRules.scoped(t) || VideoPillRules.target(t) || SponsoredCloseRules.target(t) || WebsiteAdRules.target(t) || RetailCarouselRules.target(t));
+               }
+           
+               /** Two independent captures of the same label/location before each tap.
+          --- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+          +++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+          @@ -291,6 +291,29 @@
+                       DiagnosticReport.event("Website exit touch withheld: "+e.getClass().getSimpleName());
+                       return false;
+                   } finally {root.recycle();}
+          +    }
+          +    static boolean tapVerifiedOvernightExit(AdExitRules.Target target,java.util.function.BooleanSupplier stillActive,
+          +            java.util.function.Consumer<Boolean> callback){
+          +        AutoPlaceService a=active;
+          +        AdExitRules.Evidence frame=ScreenCaptureService.freshAdEvidence();
+          +        if(a==null||frame==null||a.running||!OvernightAd250.target(target)||!stillActive.getAsBoolean()||!a.inGame())return false;
+          +        AccessibilityNodeInfo root=a.getRootInActiveWindow();
+          +        if(root==null)return false;
+          +        try{
+          +            int window=root.getWindowId();
+          +            if(!StoreExitRules.GAME.equals(packageOf(root))||window!=frame.scope.window)return false;
+          +            AdExitDetector.Scan live=new AdExitDetector.Scan(target.width,target.height);
+          +            collectAdCaptions(root,live,new int[]{0},0);
+          +            if(WebsiteAdRules.destinationAt(live.captions,target.width,target.height,target)||
+          +                OvernightAd250.textAt(live.captions,target))return false;
+          +            long t=now(),age=t-frame.at;
+          +            String auth=ExitProof230.authorization(age,frame.scope.same(ScreenCaptureService.adScope())&&
+          +                frame==ScreenCaptureService.freshAdEvidence()&&gameWindowId()==window,
+          +                stillActive.getAsBoolean(),a.running,AdExitRules.hasHeaderCountdown(live.captions,target.width,target.height),
+          +                false,ScreenCaptureService.exitProofFresh230(target,frame,t),ScreenCaptureService.exitProofChanged230(target,frame));
+          +            DiagnosticReport.event("Overnight ad exit "+target.label+" age="+age+" ms; "+auth);
+          +            return ExitProof230.allowed(auth)&&tapOnce(target.x,target.y,callback);
+          +        }catch(RuntimeException e){return false;}finally{root.recycle();}
+               }
+               static boolean tapVerifiedRetailExit(AdExitRules.Target target,java.util.function.Consumer<Boolean> callback){
+                   AutoPlaceService a=active;AdExitRules.Evidence frame=ScreenCaptureService.freshAdEvidence();
+          @@ -799,7 +822,7 @@
+                   int retailStage=RetailCarouselRules.stage(scan.captions,scan.width,scan.height);
+                   boolean embeddedBrowser=AdChromeRules.browserEvidence(scan.captions,scan.width,scan.height);
+                   int headerKind=HeaderControls104.kind(scan.captions,scan.width,scan.height);
+          -        boolean recognizedAd=headerKind!=HeaderControls104.NONE||embeddedBrowser||scan.fadingAd||scan.panelEvidence||retailStage!=0||website||scan.adChoices||scan.rapidWrapper||scan.footerCloseMark||
+          +        boolean recognizedAd=scan.overnightKind!=0||headerKind!=HeaderControls104.NONE||embeddedBrowser||scan.fadingAd||scan.panelEvidence||retailStage!=0||website||scan.adChoices||scan.rapidWrapper||scan.footerCloseMark||
+                       scan.infoBadge||scan.fastBadge!=null||scan.rapidBadge!=null||scan.busPlayable||
+                       scan.playoutCard||scan.videoPill!=null||scan.circleSkip!=null||
+                       AdExitRules.hasEvidence(scan.captions,scan.width,scan.height)||
+          @@ -819,6 +842,13 @@
+                       DiagnosticReport.recognition("Game ad",scan,null,
+                           "Verified ad countdown (including numeric corner control); all exit actions withheld");
+                       return new AdExitRules.Detection(true,null,true,false);
+          +        }
+          +        if(scan.overnightKind!=0){
+          +            AdExitRules.Target exit=OvernightAd250.choose(scan.captions,scan.width,scan.height,scan.overnightExit);
+          +            DiagnosticReport.recognition("Game ad",scan,exit,exit==null?
+          +                "Overnight ad layout recognized; waiting for independently verified exit":
+          +                "Overnight ad layout and isolated exit glyph verified");
+          +            return new AdExitRules.Detection(true,exit,false,false);
+                   }
+                   if(headerKind!=HeaderControls104.NONE){
+                       AdExitRules.Target control=HeaderControls104.choose(scan.captions,scan.width,scan.height,headerKind,scan.header104,scan.next);
+          --- a/app/src/main/java/com/meowdoku/helper/CaptureRescue210.java
+          +++ b/app/src/main/java/com/meowdoku/helper/CaptureRescue210.java
+          @@ -8,22 +8,37 @@
+               private AdExitRules.Scope scope;
+               private long lastAd=-1,firstGap=-1;
+               private int gaps;
+          -    void reset(){scope=null;lastAd=firstGap=-1;gaps=0;}
+          +    private AdExitRules.Evidence unknownFirst;
+          +    private boolean unknownLease;
+          +    boolean unknownLease(){return unknownLease;}
+          +    boolean unknown(AdExitRules.Evidence e,long now){
+          +        if(e==null||e.scope==null||now<e.at||now-e.at>3500)return false;
+          +        // An already recognized ad is stronger than unfamiliar-frame evidence.
+          +        if(scope!=null&&scope.same(e.scope)&&!unknownLease&&lastAd>=0)return false;
+          +        if(scope==null||!scope.same(e.scope)){reset();scope=e.scope;}
+          +        if(unknownFirst==null||e.at-unknownFirst.at>15000){
+          +            unknownFirst=e;return false;
+          +        }
+          +        if(e.timestamp<=unknownFirst.timestamp||e.at-unknownFirst.at<2500)return false;
+          +        unknownFirst=e;lastAd=e.at;unknownLease=true;return true;
+          +    }
+          +    void reset(){scope=null;lastAd=firstGap=-1;gaps=0;unknownFirst=null;unknownLease=false;}
+               void ad(AdExitRules.Evidence e,boolean countdown,long now){
+                   if(countdown){reset();return;}
+                   if(e==null||e.scope==null||now<e.at||now-e.at>3500)return;
+                   if(scope==null||!scope.same(e.scope)){reset();scope=e.scope;}
+          -        lastAd=e.at;
+          +        lastAd=e.at;unknownLease=false;unknownFirst=null;
+               }
+               String gap(AdExitRules.Scope live,long now,long progressAge,boolean active,boolean quiet,boolean idle,int used){
+                   if(!active)return "run not active";
+                   if(scope==null||!scope.same(live)){reset();return "no matching verified ad scope";}
+          +        if(lastAd<0)return "waiting for two fresh unfamiliar observations";
+                   if(now<lastAd||now-lastAd>MAX_AD_AGE_MS){reset();return "verified ad observation expired";}
+                   if(firstGap<0||now-firstGap>GAP_WINDOW_MS){firstGap=now;gaps=0;}
+                   gaps++;
+                   if(!quiet||!idle)return "user interaction or other action active";
+                   if(used>=2)return "focus recovery budget exhausted";
+          -        if(gaps<2||progressAge<MIN_STALL_MS)return "waiting for repeated capture failure and genuine stall";
+          +        if(gaps<2||progressAge<(unknownLease?25000:MIN_STALL_MS))return "waiting for repeated capture failure and genuine stall";
+                   return null;
+               }
+               AdExitRules.Scope scope(){return scope;}
+          --- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+          +++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+          @@ -46,6 +46,7 @@
+               private int seenReportTotal,seenReportFailures;
+               private volatile boolean helpWaiting;
+               private boolean helpManual,helpContinuous,helpProbeInFlight;
+          +    private int helpMissingFrames250;
+               private int helpToken;
+               private String helpReason;
+               private BoardAnalyzer.Result helpBoard;
+          @@ -869,6 +870,9 @@
+                       !active.getAsBoolean()||ScreenCaptureService.captureState()!=2||AutoPlaceService.storeRecoveryPending())return false;
+                   long now=android.os.SystemClock.elapsedRealtime();
+                   AdExitRules.Evidence fresh=ScreenCaptureService.freshUnknownFocusEvidence();
+          +        if(!AutoPlaceService.focusInteractionQuiet())captureRescue210.reset();
+          +        else if(captureRescue210.unknown(fresh,now))
+          +            DiagnosticReport.event("Two independently analyzed unfamiliar frames: lifecycle-only capture recovery lease");
+                   if(fresh!=null&&focusRecovery.stillAdAfterRestore(now,fresh))
+                       DiagnosticReport.event("Focus refresh: returned to game but a fresh scan still shows an unfamiliar screen");
+                   if(!focusRecovery.shouldTryUnknown(now,stallWatchdog.progressAge(levelsCompleted,now),AutoPlaceService.focusInteractionQuiet(),fresh))return false;
+          @@ -883,8 +887,8 @@
+                       AutoPlaceService.focusInteractionQuiet(),!AutoPlaceService.busy()&&!AutoPlaceService.storeRecoveryPending(),
+                       focusRecovery.attempts());
+                   if(reason!=null){DiagnosticReport.event("Capture-gap focus recovery withheld: "+reason);return false;}
+          -        AdExitRules.Scope lease=captureRescue210.scope();captureRescue210.used();
+          -        DiagnosticReport.event("Repeated capture failures on same verified ad window; attempting lifecycle refresh without a touch");
+          +        AdExitRules.Scope lease=captureRescue210.scope();boolean unknown=captureRescue210.unknownLease();captureRescue210.used();
+          +        DiagnosticReport.event("Repeated capture failures on same "+(unknown?"analyzed unfamiliar":"verified ad")+" window; attempting lifecycle refresh without a touch");
+                   return dispatchFocusRecovery(false,active,recheck,stop,lease);
+               }
+               private boolean dispatchFocusRecovery(boolean unknown,java.util.function.BooleanSupplier active,Runnable recheck,Runnable stop){
+          @@ -1111,7 +1115,7 @@
+                       if(ok) { transitionTries=0; verificationChecks=0; adWaitStarted=0; }
+                       if(ok && reveal) watchFastBadge(active,recheck,stop,crownReveal?9:5);
+                       else if(ok && rapid) handler.postDelayed(()->watchFastBadge(active,recheck,stop,4),450);
+          -            else scheduleAdProbe(active,recheck,stop,ok?ScreenRecognitionRules.NAVIGATION_SETTLE_MS:1500,true);
+          +            else scheduleAdProbe(active,recheck,stop,ok?ScreenRecognitionRules.NAVIGATION_SETTLE_MS:OvernightAd250.target(ad)?400:1500,true);
+                   };
+                   if((scoped || delayedClose) && ScreenCaptureService.freshAdEvidence()==null) {
+                       DiagnosticReport.event(ad.label+" withheld: capture or foreground scope changed before dispatch");
+          @@ -1120,6 +1124,10 @@
+                   }
+                   if(!home)DiagnosticReport.adAttempt(actionLabel);
+                   if(bubble!=null)bubble.setVisibility(View.INVISIBLE);
+          +        if(OvernightAd250.target(ad)){
+          +            if(!AutoPlaceService.tapVerifiedOvernightExit(ad,active,afterTap))afterTap.accept(false);
+          +            return;
+          +        }
+                   if(RetailCarouselRules.target(ad)){
+                       if(!AutoPlaceService.tapVerifiedRetailExit(ad,afterTap)){
+                           DiagnosticReport.event("Retail carousel exit withheld: live node or evidence changed");
+          @@ -1423,7 +1431,7 @@
+                       }
+                       if(screen==CompletionDetector.LEVEL || screen==CompletionDetector.LEADERBOARD ||
+                               screen==CompletionDetector.LEADERBOARD_EARLY||
+          -                    ((screen==CompletionDetector.PERFECT_SKIP||screen==CompletionDetector.PERFECT_WAIT)&&
+          +                    ((screen==CompletionDetector.PERFECT_SKIP||screen==CompletionDetector.PERFECT_WAIT||screen==DailyReward250.FIRST)&&
+                                   batchAllDispatched&&!preflightPending&&firstRecovery==null)) {
+                           if(resumingRetained&&(!retainedNavigationAllowed||retainedWindow!=AutoPlaceService.gameWindowId())){
+                               // A long pause or a changed game window cannot prove that
+          @@ -1746,10 +1754,9 @@
+                       autoArmed=false; scanInProgress=false; AutoPlaceService.cancel();
+                   }
+                   helpWaiting=true; helpResumeRequested106=false; helpManual=requireManualReview; helpBoard=null;
+          -        helpReason=reason; helpProbeInFlight=false; int token=++helpToken;
+          +        helpReason=reason; helpProbeInFlight=false; helpMissingFrames250=0; int token=++helpToken;
+                   setCatState(R.drawable.cat_sad);updateTears106();
+          -        showBubble("A little help, please! "+reason+". "+
+          -            (requireManualReview?"Check the board, then tap me.":"Clear the obstacle; I'll watch for the puzzle."));
+          +        showBubble("HELP ME!\nI'm Stuck");
+                   try {
+                       android.os.Vibrator vibrator=(android.os.Vibrator)getSystemService(VIBRATOR_SERVICE);
+                       if(vibrator!=null && vibrator.hasVibrator())vibrator.vibrate(android.os.VibrationEffect.createOneShot(220,android.os.VibrationEffect.DEFAULT_AMPLITUDE));
+          @@ -1831,8 +1838,12 @@
+                       if(helpResumeRequested106){handler.post(()->pollHelp(token));return;}
+                       if(screen==FrameRecoveryRules.FRAME_UNAVAILABLE || screen==CatTrayRules.LOADING_SCREEN) {
+                           helpBoard=null;
+          -                handler.postDelayed(()->pollHelp(token),2500);return;
+          -            }
+          +                if(screen==FrameRecoveryRules.FRAME_UNAVAILABLE)helpMissingFrames250++;
+          +                else helpMissingFrames250=0;
+          +                long delay=helpMissingFrames250>=6?30000:helpMissingFrames250>=3?10000:2500;
+          +                handler.postDelayed(()->pollHelp(token),delay);return;
+          +            }
+          +            helpMissingFrames250=0;
+                       if(screen==CompletionDetector.NONE && !ad.visible && ad.target==null &&
+                               board!=null && board.solution!=null && board.regions!=null) {
+                           if(helpBoard!=null && HelpRecoveryRules.sameBoard(helpBoard.size,helpBoard.regions,board.size,board.regions)) {
+          @@ -1990,7 +2001,7 @@
+                   android.util.DisplayMetrics dm=new android.util.DisplayMetrics();
+                   manager.getDefaultDisplay().getRealMetrics(dm);
+                   float x=dm.widthPixels*(screen==CompletionDetector.RATING?.852f:.5f);
+          -        float y=dm.heightPixels*(screen==CompletionDetector.RATING?.351f:screen==CompletionDetector.COLLECT?.778f:
+          +        float y=dm.heightPixels*(DailyReward250.reward(screen)?DailyReward250.y(screen):screen==CompletionDetector.RATING?.351f:screen==CompletionDetector.COLLECT?.778f:
+                       screen==CompletionDetector.MILESTONE?.791f:
+                       screen==CompletionDetector.PERFECT_SKIP?PerfectReward210.SKIP_Y:
+                       screen==CompletionDetector.LEADERBOARD?.911f:.786f);
+          @@ -2000,7 +2011,7 @@
+                   }
+                   phase=3;
+                   navigationTap200(x,y,()->continuousRunning&&token==continuousToken,
+          -            ()->{if(screen==CompletionDetector.LEADERBOARD)DiagnosticReport.leaderboardTap();if(screen==CompletionDetector.PERFECT_SKIP)DiagnosticReport.perfectTap210();},ok->{
+          +            ()->{if(screen==CompletionDetector.LEADERBOARD)DiagnosticReport.leaderboardTap();if(screen==CompletionDetector.PERFECT_SKIP)DiagnosticReport.perfectTap210();if(DailyReward250.reward(screen))DiagnosticReport.event("Daily reward navigation stage "+screen+" (no multiplier)");},ok->{
+                       if(!continuousRunning || token!=continuousToken) return;
+                       if(!ok) {
+                           if(verifyingPlacement) scheduleVerification(verificationToken,1000);
+          @@ -2079,7 +2090,7 @@
+                           // Already credited once by verifiedComplete; wait for a ready prompt without tapping.
+                           handler.postDelayed(()->checkCompletion(token),Leaderboard105.REPOLL_MS);return;
+                       }
+          -            if(screen==CompletionDetector.RATING || screen==CompletionDetector.COLLECT || screen==CompletionDetector.MILESTONE || screen==CompletionDetector.PERFECT_SKIP) {
+          +            if(screen==CompletionDetector.RATING || screen==CompletionDetector.COLLECT || screen==CompletionDetector.MILESTONE || screen==CompletionDetector.PERFECT_SKIP || DailyReward250.reward(screen)) {
+                           navigateInterstitial(token,screen);
+                           return;
+                       }
+          @@ -2503,7 +2514,10 @@
+                           inputSubmitted[0]=true;
+                           spellRetry240.submitted(target,scope);
+                           DiagnosticReport.spellInput220(target.label,at);
+          -                if(flightShown[0])DiagnosticReport.spellFlight210(flightStart,at);
+          +                if(flightShown[0]){
+          +                    DiagnosticReport.spellFlight210(flightStart,at);
+          +                    DiagnosticReport.event("Spell flight to actual input "+target.label+": "+(at-flightStart)+" ms");
+          +                }
+                       }
+                       @Override public void completed(long submitted,long completed){
+                           inputCompleted[0]=true;
+          @@ -2516,17 +2530,26 @@
+                           // Reserve the effect time before the outer callback schedules
+                           // another probe. No window appears until the input is over.
+                           visualUntil200=android.os.SystemClock.uptimeMillis()+SpellAction200.IMPACT_AFTER_TOUCH_MS+duration+20;
+          -                handler.postDelayed(()->{
+          -                    if(serial!=directedSerial106||destroyed||userPaused||!active.getAsBoolean())return;
+          +                Runnable impact=()->{
+          +                    if(serial!=directedSerial106||destroyed||userPaused||!active.getAsBoolean()){
+          +                        DiagnosticReport.event("Spell impact withheld: run/visual changed");return;
+          +                    }
+                               if(!AutoPlaceService.gameVisible()||cat.getVisibility()!=View.VISIBLE){
+          +                        DiagnosticReport.event("Spell impact withheld: game no longer visible");
+                                   clearDirected106();resumeIdleWand200();return;
+                               }
+                               if(immediate&&!directedCasting106)aimSpell200(g,serial);
+          -                    DiagnosticReport.spellImpact220(target.label,submitted,completed);
+          -                    if(effects104!=null)effects104.play(UiEffects104.IMPACT);
+          -                    if(boltEffect200(g,MagicBolt106.IMPACT,duration))cleanupVisual200(serial,duration,true);
+          -                    else{clearDirected106();resumeIdleWand200();}
+          -                },SpellAction200.IMPACT_AFTER_TOUCH_MS);
+          +                    if(boltEffect200(g,MagicBolt106.IMPACT,duration)){
+          +                        DiagnosticReport.spellImpact220(target.label,submitted,completed);
+          +                        if(effects104!=null)effects104.play(UiEffects104.IMPACT);
+          +                        cleanupVisual200(serial,duration,true);
+          +                    }else{
+          +                        DiagnosticReport.event("Spell impact window failed to attach");
+          +                        clearDirected106();resumeIdleWand200();
+          +                    }
+          +                };
+          +                if(android.os.Looper.myLooper()==handler.getLooper())impact.run();
+          +                else handler.post(impact);
+                       }
+                   });
+                   java.util.function.Consumer<Boolean> finish=ok->{
+          --- a/app/src/main/java/com/meowdoku/helper/ExitProof230.java
+          +++ b/app/src/main/java/com/meowdoku/helper/ExitProof230.java
+          @@ -47,9 +47,9 @@
+                   }
+               }
+               static boolean eligible(AdExitRules.Target t){
+          -        return BrowserReturnRules.eligible(t)&&t.width>0&&t.height>t.width&&
+          +        return (BrowserReturnRules.eligible(t)||OvernightAd250.target(t))&&t.width>0&&t.height>t.width&&
+                       t.y>=t.height*.02&&t.y<=t.height*.14&&
+          -            (t.x<=t.width*.17||t.x>=t.width*.83);
+          +            (OvernightAd250.target(t)||t.x<=t.width*.17||t.x>=t.width*.83);
+               }
+               static boolean matches(Header h,AdExitRules.Target t,Pixel pixel){
+                   if(h==null||!eligible(t)||h.width!=t.width||h.height!=t.height)return false;
+          --- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+          +++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+          @@ -281,6 +281,9 @@
+                   ScreenCheck cb=verificationCallback;
+                   verificationCallback=null; verificationBoard=null; awaitingFrame=false; busy=false;
+                   updateDiagnosticCaptureState();
+          +        if(ad!=null&&DailyReward250.reward(ad.dailyReward)&&screen==CompletionDetector.NONE&&board==null){
+          +            screen=ad.dailyReward;ad=null;
+          +        }
+                   AdExitRules.Detection detection=AutoPlaceService.adDetection(ad);
+                   if(screen!=FrameRecoveryRules.FRAME_UNAVAILABLE)DiagnosticReport.recognitionResult210();
+                   DiagnosticReport.leaderboardFrame(screen,board!=null||screen>CompletionDetector.NONE||
+          @@ -865,6 +868,11 @@
+                           startWorker210(() -> {
+                               try {
+                                   int screen=CompletionDetector.detect(screenshot);
+          +                        int daily=(screen==CompletionDetector.NONE||screen==CompletionDetector.COLLECT||screen==CompletionDetector.LEVEL||screen==CompletionDetector.MILESTONE)?
+          +                            AdExitDetector.inspectDailyReward(screenshot):0;
+          +                        if(DailyReward250.reward(daily)){
+          +                            handler.post(()->{if(ownsRequest210(frameRequest)&&currentGeometry(frameGeometry))deliverVerification(daily,null,null);});return;
+          +                        }
+                                   long recognitionStart=now();
+                                   boolean playable=screen==CompletionDetector.NONE && screenshot.getHeight()>screenshot.getWidth() && !CompletionDetector.dim(screenshot);
+                                   CatTrayRules.Reading tray=playable && relocate?inspectTray(screenshot):CatTrayRules.Reading.NONE;
+          @@ -1040,7 +1048,7 @@
+                   } finally {DiagnosticReport.screenWork(ScreenStateTiming.Work.BOARD_ANALYSIS,now()-started);}
+               }
+               private static boolean knownAd(AdExitDetector.Scan ad) {
+          -        return ad!=null && (HeaderControls104.kind(ad.captions,ad.width,ad.height)!=HeaderControls104.NONE || ad.panelEvidence || ad.fastBadge!=null || ad.rapidBadge!=null || ad.rapidCountdown || ad.rapidWrapper || ad.labeledNext!=null || ad.busPlayable ||
+          +        return ad!=null && (ad.overnightKind!=0 || HeaderControls104.kind(ad.captions,ad.width,ad.height)!=HeaderControls104.NONE || ad.panelEvidence || ad.fastBadge!=null || ad.rapidBadge!=null || ad.rapidCountdown || ad.rapidWrapper || ad.labeledNext!=null || ad.busPlayable ||
+                       ad.playoutCard || ad.circleSkip!=null || RetailCarouselRules.stage(ad.captions,ad.width,ad.height)!=0 ||
+                       CompactAdRules.endCardEvidence(ad.captions,ad.width,ad.height,ad.cross,ad.compactEndCard) || AdExitRules.hasEvidence(ad.captions,ad.width,ad.height) ||
+                       AdExitRules.cornerAdCross(ad.captions,ad.width,ad.height,ad.cross)!=null ||
+          @@ -1060,6 +1068,10 @@
+                   // Completion and warning checks remain authoritative. The sparse
+                   // puzzle hint is a scheduling hint, not a new solver or tap rule.
+                   out.screen=lookForAd?CompletionDetector.detect(frame):CompletionDetector.NONE;
+          +        if(lookForAd&&(out.screen==CompletionDetector.NONE||out.screen==CompletionDetector.COLLECT||out.screen==CompletionDetector.LEVEL||out.screen==CompletionDetector.MILESTONE)){
+          +            int daily=AdExitDetector.inspectDailyReward(frame);
+          +            if(DailyReward250.reward(daily))out.screen=daily;
+          +        }
+                   if(out.screen!=CompletionDetector.NONE) {
+                       clearPreparedTray();lastLoadingAt=-1;clearTrayTiming240();
+                       DiagnosticReport.screenWork(ScreenStateTiming.Work.QUICK_SCREEN_CHECK,now()-started);
+          @@ -1101,6 +1113,9 @@
+                   }
+                   if(lookForAd && !ready && (preferAd || !hint)) {
+                       out.ad=inspectAd(frame);
+          +            if(out.ad!=null&&DailyReward250.reward(out.ad.dailyReward)){
+          +                out.screen=out.ad.dailyReward;out.ad=null;clearTrayTiming240();return out;
+          +            }
+                       if(knownAd(out.ad)){clearTrayTiming240();return out;}
+                   }
+                   if(lookForAd && hint && out.ad==null) {
+          @@ -1117,6 +1132,9 @@
+                       if(out.board!=null){out.ad=null;return out;}
+                   }
+                   if(lookForAd && out.ad==null)out.ad=inspectAd(frame);
+          +        if(out.ad!=null&&DailyReward250.reward(out.ad.dailyReward)){
+          +            out.screen=out.ad.dailyReward;out.ad=null;clearTrayTiming240();return out;
+          +        }
+                   // A failed hint/ready-tray board scan is NOT an unfamiliar screen.
+                   // Leave such puzzles to the ordinary verification/watchdog path.
+                   out.unknownEligible=lookForAd&&!hint&&!ready&&out.ad!=null;
+          --- a/app/src/main/java/com/meowdoku/helper/SpellAction200.java
+          +++ b/app/src/main/java/com/meowdoku/helper/SpellAction200.java
+          @@ -7,7 +7,7 @@
+               static final int NAV_HALF_MS=480, NAV_FRAMES=16;
+               static final float NAV_MAX_SCALE=1.05f;
+               static final float NAV_OUTLINE=.06f;
+          -    static final long IMPACT_AFTER_TOUCH_MS=10L;
+          +    static final long IMPACT_AFTER_TOUCH_MS=0L;
+               static boolean dispatchFirst(boolean priorInterference,boolean scoped,boolean close,boolean fast,boolean rapid){
+                   return priorInterference||scoped||close||fast||rapid;
+               }
+          --- /dev/null
+          +++ b/app/src/main/java/com/meowdoku/helper/OvernightAd250.java
+          @@ -0,0 +1,146 @@
+          +package com.meowdoku.helper;
+          +
+          +import java.util.List;
+          +
+          +/** Independent OCR context plus an isolated header glyph; never click ad artwork,
+          + * a CTA, or a bare X merely because it is in a corner. */
+          +final class OvernightAd250 {
+          +    static final int NONE=0, SHOP=1, VIDEO=2, CAROUSEL=3;
+          +    static final String CLOSE="overnight-sdk-close", NEXT="overnight-retail-next";
+          +    static boolean target(AdExitRules.Target t){
+          +        return t!=null&&t.identity!=null&&
+          +            ((CLOSE.equals(t.label)&&("shop".equals(t.identity)||"letterbox".equals(t.identity)))||
+          +             (NEXT.equals(t.label)&&"three-button-retail".equals(t.identity)));
+          +    }
+          +    static boolean valid(AdExitRules.Caption c,int w,int h){
+          +        return !c.accessible&&c.left>=0&&c.top>=0&&c.right<=w&&c.bottom<=h&&c.right>c.left&&c.bottom>c.top;
+          +    }
+          +    static int kind(List<AdExitRules.Caption> captions,int w,int h){
+          +        if(w<300||h<=w)return NONE;
+          +        boolean shop=false,shopWord=false,nowWord=false,sale=false,ralph=false,rog=false,claim=false,
+          +            ad=false,more=false,view=false,learn=false;
+          +        for(AdExitRules.Caption c:captions){
+          +            if(!valid(c,w,h))continue;
+          +            String t=AdExitRules.normalize(c.text);
+          +            float x=(c.left+c.right)*.5f/w,y=(c.top+c.bottom)*.5f/h;
+          +            if(x<.35&&y>.63&&y<.9){
+          +                if(t.equals("shop now"))shop=true;
+          +                if(t.equals("shop"))shopWord=true;
+          +                if(t.equals("now"))nowWord=true;
+          +            }
+          +            if(t.contains("designer sale")&&y>.65&&y<.85)sale=true;
+          +            if(t.contains("ralph lauren")&&y>.035&&y<.16)ralph=true;
+          +            if(t.contains("rogaine")&&y>.35&&y<.64)rog=true;
+          +            if((t.contains("recommended brand")||t.contains("hair loss treatment"))&&y>.35&&y<.66)claim=true;
+          +            if(t.equals("ad")&&x<.13&&y>.93)ad=true;
+          +            if(t.contains("you may also like")&&x<.60&&y>.43&&y<.62)more=true;
+          +            if(t.equals("view now")&&x>.66&&y>.38&&y<.55)view=true;
+          +            if(t.equals("learn more")&&x>.74&&y>.035&&y<.12)learn=true;
+          +        }
+          +        if(ad&&more&&view&&learn)return CAROUSEL;
+          +        if(rog&&claim)return VIDEO;
+          +        if(ralph&&sale&&(shop||shopWord&&nowWord))return SHOP;
+          +        return NONE;
+          +    }
+          +    interface Pixel {int at(int x,int y);}
+          +    private static int l(Pixel p,double x,double y){
+          +        int a=p.at((int)Math.round(x),(int)Math.round(y));
+          +        return ((a>>16&255)*77+(a>>8&255)*150+(a&255)*29)>>8;
+          +    }
+          +    private static int orb(Pixel p,int x,int y,int r,double dx,double dy){
+          +        return l(p,x+r*dx,y+r*dy);
+          +    }
+          +    private static boolean cross(Pixel p,int x,int y,int r,boolean dark){
+          +        if(l(p,x,y)>105)return false;
+          +        int arms=0,blank=0,disc=0,out=0;
+          +        for(int sx:new int[]{-1,1})for(int sy:new int[]{-1,1})
+          +            for(double f:new double[]{.15,.23,.30})if(orb(p,x,y,r,sx*f,sy*f)<125)arms++;
+          +        if(arms<11)return false;
+          +        for(int sign:new int[]{-1,1}){
+          +            for(double f:new double[]{.36,.48}){
+          +                if(orb(p,x,y,r,sign*f,0)>220)blank++;
+          +                if(orb(p,x,y,r,0,sign*f)>220)blank++;
+          +            }
+          +        }
+          +        if(blank<8)return false;
+          +        for(int i=0;i<12;i++){
+          +            double a=i*Math.PI/6,dx=Math.cos(a),dy=Math.sin(a);
+          +            if(orb(p,x,y,r,.65*dx,.65*dy)>210)disc++;
+          +            int b=orb(p,x,y,r,1.2*dx,1.2*dy);
+          +            if(dark?b<65:b>210)out++;
+          +        }
+          +        return disc>=10&&out>=10;
+          +    }
+          +    private static boolean chevrons(Pixel p,int x,int y,int r){
+          +        int ring=0,hits=0;
+          +        for(int i=0;i<12;i++){
+          +            double a=i*Math.PI/6,dx=Math.cos(a),dy=Math.sin(a);
+          +            int inside=orb(p,x,y,r,.73*dx,.73*dy),outside=orb(p,x,y,r,1.18*dx,1.18*dy);
+          +            if(inside<85&&outside<55&&inside-outside>=14)ring++;
+          +        }
+          +        if(ring<10)return false;
+          +        for(double left:new double[]{-.44,.07})for(int sign:new int[]{-1,1}){
+          +            for(double t:new double[]{0,.25,.5,.75,1}){
+          +                double dx=left+.35*t,dy=sign*.35*(1-t);
+          +                int peak=0;
+          +                for(int i=-1;i<=1;i++)for(int j=-1;j<=1;j++)
+          +                    peak=Math.max(peak,l(p,x+r*dx+i*r*.045,y+r*dy+j*r*.045));
+          +                if(peak>=180)hits++;
+          +            }
+          +        }
+          +        return hits>=18&&orb(p,x,y,r,0,.57)<95&&orb(p,x,y,r,0,-.57)<95;
+          +    }
+          +    static AdExitRules.Target find(int kind,int w,int h,Pixel p){
+          +        if(kind==NONE||w<300||h<=w)return null;
+          +        // Search radii may reach past the physical right edge.
+          +        Pixel source=p;
+          +        p=(x,y)->source.at(Math.max(0,Math.min(w-1,x)),Math.max(0,Math.min(h-1,y)));
+          +        if(kind==VIDEO){
+          +            // Black letterbox above/below the central video, not a game board.
+          +            for(double x:new double[]{.1,.3,.5,.7,.9})
+          +                for(double y:new double[]{.18,.27,.72,.83})
+          +                    if(l(p,w*x,h*y)>65)return null;
+          +        }
+          +        if(kind==CAROUSEL){
+          +            // The row contains chat, sound, then advance; never confuse
+          +            // the separate Learn More button with an exit.
+          +            for(double x:new double[]{.078,.183,.286})
+          +                for(double y:new double[]{.058,.122})
+          +                    if(l(p,w*x,h*y)>60)return null;
+          +        }
+          +        boolean advance=kind==CAROUSEL;
+          +        int sx=(int)(w*(advance?.266:.916)),ex=(int)(w*(advance?.306:.960));
+          +        int sy=(int)(h*(advance?.077:.056)),ey=(int)(h*(advance?.103:.087));
+          +        int step=Math.max(1,w/720),bestX=0,bestY=0;double best=Double.MAX_VALUE;
+          +        for(int y=sy;y<=ey;y+=step)for(int x=sx;x<=ex;x+=step)
+          +            for(int r=(int)(w*(advance?.030:.023));r<=w*.041;r+=step){
+          +                if(advance?chevrons(p,x,y,r):cross(p,x,y,r,kind==VIDEO)){
+          +                    // Prefer the true center of the expected SDK control,
+          +                    // only after its independent glyph samples match.
+          +                    double d=Math.abs(x-w*(advance?.286:.9375))+Math.abs(y-h*(advance?.0895:.0715))+
+          +                        .25*Math.abs(r-w*(advance?.036:.030));
+          +                    if(d<best){best=d;bestX=x;bestY=y;}
+          +                }
+          +            }
+          +        if(best==Double.MAX_VALUE)return null;
+          +        return new AdExitRules.Target(advance?NEXT:CLOSE,bestX,bestY,w,h,138,
+          +            advance?"three-button-retail":kind==VIDEO?"letterbox":"shop");
+          +    }
+          +    static boolean textAt(List<AdExitRules.Caption> captions,AdExitRules.Target t){
+          +        java.util.ArrayList<AdExitRules.Caption> narrow=new java.util.ArrayList<>();
+          +        for(AdExitRules.Caption c:captions){
+          +            if(c.accessible&&"shop".equals(t.identity)&&AdExitRules.normalize(c.text).equals("ralph lauren canada")&&
+          +                    c.right-c.left>t.width*.8&&c.bottom-c.top<t.height*.06)continue;
+          +            narrow.add(c);
+          +        }
+          +        return HeaderControls104.textAt(narrow,t);
+          +    }
+          +    static AdExitRules.Target choose(List<AdExitRules.Caption> captions,int w,int h,AdExitRules.Target t){
+          +        if(!target(t)||t.width!=w||t.height!=h||AdExitRules.hasHeaderCountdown(captions,w,h)||
+          +                WebsiteAdRules.destinationAt(captions,w,h,t)||textAt(captions,t))return null;
+          +        int k=kind(captions,w,h);
+          +        if(k==NONE||(k==CAROUSEL)!=NEXT.equals(t.label))return null;
+          +        if(k==SHOP&&!"shop".equals(t.identity)||k==VIDEO&&!"letterbox".equals(t.identity))return null;
+          +        return t;
+          +    }
+          +}
+          --- /dev/null
+          +++ b/app/src/main/java/com/meowdoku/helper/DailyReward250.java
+          @@ -0,0 +1,46 @@
+          +package com.meowdoku.helper;
+          +import java.util.List;
+          +
+          +/** Three observed post-puzzle reward dialogs. Never select a multiplier or video CTA. */
+          +final class DailyReward250 {
+          +    static final int FIRST=10, SINGLE=11, LEAGUE=12;
+          +    interface Pixel {int at(int x,int y);}
+          +    static boolean reward(int screen){return screen==FIRST||screen==SINGLE||screen==LEAGUE;}
+          +    static float y(int screen){return screen==FIRST?.75f:screen==SINGLE?.834f:.94f;}
+          +    private static boolean colored(int w,int h,Pixel p,double y,boolean pale){
+          +        int hits=0;
+          +        for(double x:new double[]{.21,.25,.30,.70,.75,.79})for(double dy:new double[]{-.012,0,.012}){
+          +            int v=p.at((int)(x*w),(int)((y+dy)*h)),r=v>>16&255,g=v>>8&255,b=v&255;
+          +            if(r>220&&(pale?g>165&&b>95&&g>b:r>g+35&&g>85&&g<195&&b<100))hits++;
+          +        }
+          +        return hits>=13;
+          +    }
+          +    static boolean buttonCandidate(int w,int h,Pixel p){
+          +        return w>=240&&h>w&&colored(w,h,p,.75,false);
+          +    }
+          +    static int classify(List<AdExitRules.Caption> captions,int w,int h,boolean dim,Pixel p){
+          +        if(w<240||h<=w)return 0;
+          +        boolean level=false,score=false,won=false,plainFirst=false,plainLower=false,doubleCollect=false,multiplier=false,league=false,continueBottom=false;
+          +        for(AdExitRules.Caption c:captions){
+          +            if(!OvernightAd250.valid(c,w,h))continue;
+          +            String s=AdExitRules.normalize(c.text);
+          +            float x=(c.left+c.right)*.5f/w,y=(c.top+c.bottom)*.5f/h;
+          +            if(y<.096&&x>.22&&x<.47&&s.contains("level"))level=true;
+          +            if(y<.096&&x>.49&&x<.75&&s.contains("score"))score=true;
+          +            if(y>.08&&y<.18&&s.contains("won")&&s.contains("1st place"))won=true;
+          +            if(x>.30&&x<.70&&s.equals("collect")){
+          +                if(y>.71&&y<.79)plainFirst=true;
+          +                if(y>.805&&y<.865)plainLower=true;
+          +            }
+          +            if(x>.30&&x<.70&&s.matches("collect\\s*[x×]\\s*2")&&y>.71&&y<.79)doubleCollect=true;
+          +            if(x>.45&&x<.82&&y>.71&&y<.79&&s.matches("[x×]\\s*2"))multiplier=true;
+          +            if(y>.13&&y<.23&&s.matches(".*(gold|silver|bronze|diamond|platinum|master|crystal|legend|elite) league.*"))league=true;
+          +            if(x>.28&&x<.72&&y>.908&&y<.97&&s.equals("tap to continue"))continueBottom=true;
+          +        }
+          +        if(!dim&&!(level&&score))return 0;
+          +        if((doubleCollect||plainFirst&&multiplier)&&plainLower&&colored(w,h,p,.75,false)&&colored(w,h,p,.834,true))return SINGLE;
+          +        if(won&&plainFirst&&!doubleCollect&&!multiplier&&colored(w,h,p,.75,false))return FIRST;
+          +        if(league&&continueBottom)return LEAGUE;
+          +        return 0;
+          +    }
+          +}
+          --- /dev/null
+          +++ b/tests/Version250Test.java
+          @@ -0,0 +1,79 @@
+          +package com.meowdoku.helper;
+          +import java.util.ArrayList;
+          +import java.util.List;
+          +
+          +/** Synthetic control geometry, OCR positions and lifecycle lease safety. */
+          +public final class Version250Test {
+          +    static final int W=1440,H=3120;
+          +    static void check(boolean b,String m){if(!b)throw new AssertionError(m);}
+          +    static AdExitRules.Caption o(String s,int l,int t,int r,int b){return new AdExitRules.Caption(s,l,t,r,b,false,false);}
+          +    static int gray(int v){return 0xff000000|v<<16|v<<8|v;}
+          +    static OvernightAd250.Pixel cross(boolean dark){
+          +        return (x,y)->{
+          +            double dx=(x-W*.9375)/(W*.030),dy=(y-H*.0715)/(W*.030);
+          +            if(Math.hypot(dx,dy)>1)return gray(dark?0:255);
+          +            if(Math.abs(Math.abs(dx)-Math.abs(dy))<.11&&Math.abs(dx)<.40&&Math.abs(dy)<.40)return gray(35);
+          +            return gray(255);
+          +        };
+          +    }
+          +    static OvernightAd250.Pixel chevrons(){
+          +        return (x,y)->{
+          +            double dx=(x-W*.286)/(W*.036),dy=(y-H*.0895)/(W*.036);
+          +            if(Math.hypot(dx,dy)>1)return gray(0);
+          +            for(double start:new double[]{-.44,.07})
+          +                if(Math.abs(dy)<=.4&&Math.abs(dx-(start+.35-Math.abs(dy)))<.075)return gray(255);
+          +            return gray(35);
+          +        };
+          +    }
+          +    static DailyReward250.Pixel rewardPixels=(x,y)->{
+          +        if(x>W*.15&&x<W*.85&&Math.abs(y-H*.75)<H*.035)return 0xfff49a1f;
+          +        if(x>W*.15&&x<W*.85&&Math.abs(y-H*.834)<H*.035)return 0xffffd097;
+          +        return 0xff292522;
+          +    };
+          +    public static void main(String[] args){
+          +        var shop=new ArrayList<>(List.of(o("Ralph Lauren Canada",205,225,743,283),
+          +            o("The Designer Sale ls Here",63,2371,717,2417),o("Shop",80,2452,190,2509),o("now",152,2454,297,2511)));
+          +        int k=OvernightAd250.kind(shop,W,H);
+          +        check(k==OvernightAd250.SHOP,"split CTA from actual OCR");
+          +        var t=OvernightAd250.find(k,W,H,cross(false));
+          +        check(t!=null&&Math.abs(t.x-W*.9375)<12&&Math.abs(t.y-H*.0715)<12,"white-header X");
+          +        check(OvernightAd250.choose(shop,W,H,t)==t&&AdExitRules.scopedExit(t)&&ExitProof230.eligible(t),"two fresh observations plus local recheck route");
+          +        shop.add(new AdExitRules.Caption("Ralph Lauren Canada",56,191,1383,315,true,true));
+          +        check(OvernightAd250.choose(shop,W,H,t)==t,"shallow brand ancestor is not separate target text");
+          +        shop.add(o("Learn More",1220,190,1400,260));
+          +        check(OvernightAd250.choose(shop,W,H,t)==null,"overlapping destination text veto");
+          +        var video=List.of(o("Rogaine",215,1464,480,1541),o("Recommended Brand",864,1512,1271,1553));
+          +        k=OvernightAd250.kind(video,W,H);
+          +        check(k==OvernightAd250.VIDEO&&OvernightAd250.find(k,W,H,cross(true))!=null,"letterboxed cross");
+          +        check(OvernightAd250.find(k,W,H,cross(false))==null,"no false black-letterbox proof");
+          +        check(OvernightAd250.find(k,W,H,(x,y)->gray(0))==null,"no blank corner hit");
+          +        var retail=List.of(o("AD",55,3029,105,3059),o("You May Also Like",92,1628,615,1692),
+          +            o("Learn More",1136,258,1358,289),o("View now",1046,1468,1267,1505));
+          +        k=OvernightAd250.kind(retail,W,H);
+          +        check(k==OvernightAd250.CAROUSEL,"third header button context");
+          +        t=OvernightAd250.find(k,W,H,chevrons());
+          +        check(t!=null&&OvernightAd250.choose(retail,W,H,t)==t&&Math.abs(t.x-W*.286)<14,"third glyph not Learn More");
+          +        check(OvernightAd250.kind(List.of(retail.get(1),retail.get(2),retail.get(3)),W,H)==0,"requires independent AD context");
+          +        var first=List.of(o("You've won 1st place 21 times!",90,330,1350,414),o("Collect",560,2300,880,2380));
+          +        var both=List.of(o("Collect x2",450,2300,990,2380),o("Collect",560,2565,880,2635));
+          +        check(DailyReward250.classify(first,W,H,true,rewardPixels)==DailyReward250.FIRST,"first reward");
+          +        check(DailyReward250.classify(both,W,H,true,rewardPixels)==DailyReward250.SINGLE&&DailyReward250.y(DailyReward250.SINGLE)>.80,"only lower Collect");
+          +        check(DailyReward250.classify(List.of(both.get(0)),W,H,true,rewardPixels)==0,"never multiplier alone");
+          +        check(DailyReward250.classify(both,W,H,true,(x,y)->0xff292522)==0,"require actual buttons");
+          +        check(DailyReward250.classify(first,W,H,false,rewardPixels)==0,"unrelated bright screen");
+          +        check(DailyReward250.classify(List.of(o("Gold League",320,490,1120,585),o("Tap to Continue",450,2890,990,2960)),W,H,true,rewardPixels)==DailyReward250.LEAGUE,"league continuation");
+          +        var scope=new AdExitRules.Scope(20,3,8);
+          +        var lease=new CaptureRescue210();
+          +        check(!lease.unknown(new AdExitRules.Evidence(scope,1,10000),10001),"one unfamiliar observation insufficient");
+          +        check(!lease.unknown(new AdExitRules.Evidence(scope,1,14000),14001),"same frame insufficient");
+          +        check(lease.unknown(new AdExitRules.Evidence(scope,2,14000),14001),"second independent fresh observation");
+          +        check(lease.gap(scope,23000,23000,true,true,true,0)!=null,"one gap not enough");
+          +        check(lease.gap(scope,26000,26000,true,true,true,0)==null,"bounded lifecycle-only lease after stall");
+          +        check(lease.gap(new AdExitRules.Scope(21,3,8),27000,27000,true,true,true,0)!=null,"scope changes revoke");
+          +        lease.unknown(new AdExitRules.Evidence(scope,3,28000),28000);
+          +        lease.unknown(new AdExitRules.Evidence(scope,4,32000),32000);
+          +        lease.ad(new AdExitRules.Evidence(scope,5,33000),true,33000);
+          +        check(lease.gap(scope,35000,35000,true,true,true,0)!=null,"countdown revokes unfamiliar lease");
+          +        System.out.println("Version250Test passed.");
+          +    }
+          +}
+          --- a/tests/Version220Test.java
+          +++ b/tests/Version220Test.java
+          @@ -33,7 +33,7 @@
+                   check(events[0]==1&&events[1]==1,"exactly one input event and completion");
+                   check(SpellAction200.NAV_FRAMES==16&&SpellAction200.NAV_HALF_MS==480,"16 frames each direction");
+                   check(Math.abs(SpellAction200.NAV_MAX_SCALE/.84f-1.25f)<.0001,"25 percent larger");
+          -        check(SpellAction200.IMPACT_AFTER_TOUCH_MS==10,"near immediate impact");
+          +        check(SpellAction200.IMPACT_AFTER_TOUCH_MS==0,"near immediate impact");
+                   var timing=new Timing210();
+                   timing.silentAttempt();timing.silentResult();timing.silentResult();
+                   timing.inputSubmitted();timing.inputCompleted(100,145);timing.impact220(145,155);
+          V250PATCH
+          patch --batch --forward --fuzz=0 -p1 < patches/kitty-250.patch
+          mkdir -p /tmp/meow-v250-tests
+          root=app/src/main/java/com/meowdoku/helper
+          javac -d /tmp/meow-v250-tests "$root"/{AdExitRules,AdBackRecovery,PlacementRecovery,PlayableAdFlow,StoreExitRules,HomeScreenRules,SkipNextRules,FastPlayableRules,CaptureFrameRules,CompactAdRules,RapidNextRules,StallWatchdog,CircleSkipRules,ReportNoticeRules,HelpRecoveryRules,FooterCloseRules,PlayablePuzzleExitRules,BoardReadyRules,FirstCatRecovery,FrameRecoveryRules,ExploreNextRules,InMobiRules,KnownPlanRules,AccessibleSkipRules,PuzzleTiming,InfoBadgeRules,StalledAdReveal,PlayoutRevealRules,GoldenFishRules,PlacementSpeedRules,ScreenRecognitionRules,ScreenStateTiming,CatTrayRules,PerformanceDiagnostics,ShoppingCardRules,VideoPillRules,SponsoredCloseRules,WebsiteAdRules,NumericCountdownRules,AdFocusRecovery,LeaderboardRules,RetailCarouselRules,BrowserReturnRules,RecordingRules,PanelAdRules,AdChromeRules,HeaderControls104,PopSelector104,Leaderboard105,TransitionTiming106,SpellAction200,PerfectReward210,CaptureRescue210,RecognitionRequest210,Timing210,RecognitionLiveness220,InputFeedback220,ExitProof230,SpellRoute240,OvernightAd250,DailyReward250}.java tests/*.java
+          for test in tests/*Test.java; do
+            java -Djava.awt.headless=true -cp /tmp/meow-v250-tests com.meowdoku.helper.$(basename "$test" .java)
           done
       - name: Build APK
         run: |
