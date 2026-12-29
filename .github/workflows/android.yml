@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper 2.3
+name: Build Meowdoku Helper 2.4
 
 on:
   workflow_dispatch:
@@ -5464,6 +5464,478 @@ jobs:
             java -Djava.awt.headless=true -cp /tmp/meow-v230-tests com.meowdoku.helper."$(basename "$test" .java)"
           done
 
+      - name: "2.4 target-scoped magic, faster preplaced recognition and short victory"
+        run: |
+          set -euo pipefail
+          patch --batch --forward --fuzz=0 -p1 <<'V240PATCH'
+          --- a/app/build.gradle
+          +++ b/app/build.gradle
+          @@ -10,8 +10,8 @@
+                   applicationId 'com.meowdoku.helper'
+                   minSdk 26
+                   targetSdk 35
+          -        versionCode 230
+          -        versionName '2.3'
+          +        versionCode 240
+          +        versionName '2.4'
+                   testInstrumentationRunner 'com.meowdoku.helper.RecordingSmoke'
+               }
+           }
+          --- a/app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java
+          +++ b/app/src/main/java/com/meowdoku/helper/BoardAnalyzer.java
+          @@ -8,7 +8,7 @@
+           public class BoardAnalyzer {
+               public static class Result {
+                   public long mathNanos;
+          -        long analysisStartMs=-1, recognitionMs, mathMs;
+          +        long analysisStartMs=-1, recognitionMs, mathMs, trayLeadMs=-1;
+                   public int size;
+                   public int[] solution;
+                   public int[] regions, fixedColumns;
+          @@ -61,6 +61,23 @@
+                   Result fallback=locate(bitmap,message->{},previous);
+                   if(fallback!=null)fallback.trayReady=fallback.size==tray.size;
+                   return fallback;
+          +    }
+          +    // For a completed-face tray, try prepared geometry against a fresh
+          +    // fully validated partition and fixed-cat count. The independent
+          +    // preflight still uses the full locator, never this shortcut.
+          +    static Result analyzePrepared240(Bitmap bitmap,CatTrayRules.Reading tray,Result previous) {
+          +        if(previous!=null&&tray.state==CatTrayRules.State.READY&&tray.completed>0&&previous.size==tray.size) {
+          +            Result result=recheckKnown(bitmap,previous);
+          +            if(result!=null&&result.fixedColumns!=null&&result.solution!=null){
+          +                int fixed=0;for(int col:result.fixedColumns)if(col>=0)fixed++;
+          +                if(fixed==tray.completed){
+          +                    result.trayReady=true;result.trayDirect=true;
+          +                    DiagnosticReport.event("Preplaced tray: prepared geometry revalidated ("+fixed+" existing cats)");
+          +                    return result;
+          +                }
+          +            }
+          +        }
+          +        return analyzeTray(bitmap,tray,previous);
+               }
+               // Speculative math/geometry only; this result is never delivered to the
+               // overlay, and is reusable only after fresh region/fixed-cat validation.
+          --- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+          +++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+          @@ -328,6 +328,7 @@
+                               board.trayReady=intent.getBooleanExtra("trayReady",false);
+                               board.trayDirect=intent.getBooleanExtra("trayDirect",false);
+                               board.analysisStartMs=intent.getLongExtra("analysisStarted",-1);
+          +                    board.trayLeadMs=intent.getLongExtra("trayLeadMs",-1);
+                               board.recognitionMs=intent.getLongExtra("recognitionMs",0);
+                               board.mathMs=intent.getLongExtra("mathMs",0);
+                               board.leftFraction=left; board.topFraction=top; board.sideFraction=side;
+          @@ -695,7 +696,7 @@
+                   adGate.reset(); homeGate.reset();
+                   AutoPlaceService.cancelStoreRecovery();
+                   adBack.reset(); stalledReveal.reset(); playoutGate.reset(); playoutWindow=-1; adProbeCount=0; tastyPlayable=false;
+          -        adWaitStarted=0;focusRecovery.reset();captureRescue210.reset();dispatchFirst200=false;navigationDirect200=false;directRetry230=null;browserRedirectedTarget=null;redirectRepeatLogged=false;
+          +        adWaitStarted=0;focusRecovery.reset();captureRescue210.reset();spellRetry240.clear();navigationDirect200=false;browserRedirectedTarget=null;redirectRepeatLogged=false;
+               }
+               private volatile boolean singleAdRecovery;
+               private int singleAdToken;
+          @@ -1059,10 +1060,12 @@
+                   };
+                   if(home)navigationPaw200(confirmed.x,confirmed.y,active,dispatch,invalid);
+                   else {
+          -            if(directRetry230!=null&&!directRetry230.same(confirmed))directRetry230=null;
+          -            boolean retryDirect=directRetry230!=null;
+          -            castTarget106(confirmed,active,retryDirect||SpellAction200.dispatchFirst210(dispatchFirst200,fast,rapid,
+          -                FastPlayableRules.reveal(confirmed)||RapidNextRules.crownReveal(confirmed)),dispatch,invalid,
+          +            AdExitRules.Scope scope=ScreenCaptureService.adScope();
+          +            boolean retryDirect=spellRetry240.forTarget(confirmed,scope);
+          +            String route=SpellRoute240.route(retryDirect,fast,rapid,
+          +                FastPlayableRules.reveal(confirmed)||RapidNextRules.crownReveal(confirmed));
+          +            DiagnosticReport.event("Spell route: "+confirmed.label+" @ "+confirmed.x+","+confirmed.y+"; "+route);
+          +            castTarget106(confirmed,active,!SpellRoute240.FULL.equals(route),dispatch,invalid,
+                           ()->selectedGate.restoreUndispatched200(previousGate),retryDirect);
+                   }
+               }
+          @@ -1348,6 +1351,7 @@
+                   verificationToken++; verificationChecks=0;
+                   verificationBoard=board; changedBoard=null; placementSummary=null;
+                   puzzleTiming=new PuzzleTiming(board.size,board.analysisStartMs,android.os.SystemClock.elapsedRealtime(),board.recognitionMs,board.mathMs);
+          +        puzzleTiming.initial(board.fixedColumns,board.trayLeadMs);
+                   DiagnosticReport.puzzleStart(board,PlacementSpeedSettings.get(this));
+                   recovery=new PlacementRecovery(board.size,board.regions,board.solution,board.fixedColumns);
+                   watchdogBoard(board);
+          @@ -1488,7 +1492,7 @@
+                           if(!BoardReadyRules.stable(verificationBoard.appearance,board.appearance) ||
+                               !BoardReadyRules.samePositions(verificationBoard.fixedColumns,board.fixedColumns)) {
+                               cautiousPreflight=true;
+          -                    DiagnosticReport.event("Board appearance still changing; waiting for animation");
+          +                    DiagnosticReport.event("Board preflight retry: appearance stable="+BoardReadyRules.stable(verificationBoard.appearance,board.appearance)+"; fixed positions stable="+BoardReadyRules.samePositions(verificationBoard.fixedColumns,board.fixedColumns));
+                               verificationBoard=board;
+                               scheduleVerification(token,BoardReadyRules.RETRY_SETTLE_MS);return;
+                           }
+          @@ -1513,6 +1517,7 @@
+                           if(goldenFishBoard)DiagnosticReport.event("Golden Fish: two stable positive header observations");
+                           preflightPending=false;
+                           DiagnosticReport.preflightAccepted(board);
+          +                if(puzzleTiming!=null)puzzleTiming.initial(board.fixedColumns,board.trayLeadMs);
+                           verificationBoard=board;
+                           recovery=new PlacementRecovery(board.size,board.regions,board.solution,board.fixedColumns);
+                           watchdogCats(recovery);
+          @@ -1637,7 +1642,7 @@
+                   if(puzzleTiming!=null) {
+                       DiagnosticReport.puzzleCompleted(puzzleTiming.elapsed(now));
+                       statistics.puzzle(puzzleTiming.elapsed(now),fastBatchLives!=null && !verificationDisabledBatch,verificationDisabledBatch);
+          -            DiagnosticReport.puzzleTiming(puzzleTiming.completed(now));
+          +            DiagnosticReport.puzzleTiming(puzzleTiming,now);
+                   }
+                   invalidateVerification();
+                   scanInProgress=false; autoArmed=false;
+          @@ -2312,8 +2317,8 @@
+               private WindowManager.LayoutParams tearsParams106;
+               private View directedBolt106;
+               private long visualUntil200;
+          -    private boolean dispatchFirst200,navigationDirect200;
+          -    private AdExitRules.Target directRetry230;
+          +    private boolean navigationDirect200;
+          +    private final SpellRoute240.Retry spellRetry240=new SpellRoute240.Retry();
+               private android.graphics.drawable.AnimationDrawable idleWand200;
+               private interface VisualDispatch200 {void run(java.util.function.Consumer<Boolean> finished);}
+               private final class SpellGeometry200 {
+          @@ -2496,7 +2501,7 @@
+                   InputFeedback220 feedback=new InputFeedback220(new InputFeedback220.Listener(){
+                       @Override public void submitted(long at){
+                           inputSubmitted[0]=true;
+          -                if(directRetry230!=null&&directRetry230.same(target))directRetry230=null;
+          +                spellRetry240.submitted(target,scope);
+                           DiagnosticReport.spellInput220(target.label,at);
+                           if(flightShown[0])DiagnosticReport.spellFlight210(flightStart,at);
+                       }
+          @@ -2533,7 +2538,7 @@
+                           // spend a theatrical flight or the first action allowance.
+                           // The next matching attempt is direct, with the same safety gate.
+                           if(!inputSubmitted[0]&&!immediate){
+          -                    directRetry230=target;undispatched.run();
+          +                    spellRetry240.mark(target,scope);undispatched.run();
+                               DiagnosticReport.event("Spell input never submitted; next confirmed target uses direct recovery");
+                           }
+                           clearDirected106();resumeIdleWand200();
+          @@ -2595,19 +2600,19 @@
+                   DiagnosticReport.event("Spell flight started "+target.label);
+                   handler.postDelayed(()->{
+                       if(destroyed||userPaused||!active.getAsBoolean())return;
+          -            if(serial!=directedSerial106){dispatchFirst200=true;DiagnosticReport.event("Spell animation replaced before input; rescanning");invalid.run();return;}
+          +            if(serial!=directedSerial106){spellRetry240.mark(target,scope);DiagnosticReport.event("Spell animation replaced before input; rescanning");invalid.run();return;}
+                       boolean cleared=removeEffectWindow200();
+                       DiagnosticReport.event("Spell flight removed before dispatch: "+cleared);
+                       handler.postDelayed(()->{
+                           if(destroyed||userPaused||!active.getAsBoolean())return;
+          -                if(serial!=directedSerial106){dispatchFirst200=true;DiagnosticReport.event("Spell animation replaced during input settle; rescanning");invalid.run();return;}
+          +                if(serial!=directedSerial106){spellRetry240.mark(target,scope);DiagnosticReport.event("Spell animation replaced during input settle; rescanning");invalid.run();return;}
+                           AdExitRules.Scope live=ScreenCaptureService.adScope();
+                           boolean mapping=ScreenCaptureService.uiActionsAllowed();
+                           String reason=SpellAction200.withheld(true,true,cleared&&directedBolt106==null,
+                               scope.same(live),mapping,mapping&&safeRevealPoint(target));
+                           if(reason!=null){
+          -                    dispatchFirst200=true;clearDirected106();resumeIdleWand200();
+          -                    DiagnosticReport.event("Spell action withheld: "+reason+"; fresh observation required; later exits use overlay-free dispatch");
+          +                    spellRetry240.mark(target,scope);clearDirected106();resumeIdleWand200();
+          +                    DiagnosticReport.event("Spell action withheld: "+reason+"; fresh observation required; matching exit retry uses overlay-free dispatch");
+                               invalid.run();return;
+                           }
+                           DiagnosticReport.event("Overlay-free post-flight dispatch "+target.label+" @ "+target.x+","+target.y);
+          --- a/app/src/main/java/com/meowdoku/helper/CatTrayRules.java
+          +++ b/app/src/main/java/com/meowdoku/helper/CatTrayRules.java
+          @@ -45,7 +45,7 @@
+                   return pixel.applyAsInt(Math.max(0,Math.min(w-1,(int)Math.round(x))),
+                       Math.max(0,Math.min(h-1,(int)Math.round(y))));
+               }
+          -    private static double gridBelow(int w,int h,IntBinaryOperator pixel,int n,double bodyY,double pitch) {
+          +    private static double gridBelow(int w,int h,IntBinaryOperator pixel,int n,double bodyY,double pitch,int completed) {
+                   // Independent corroboration: first full-width row of chromatic
+                   // squares and white vertical gutters at the claimed grid pitch.
+                   double cell=w*.95/n;
+          @@ -54,7 +54,9 @@
+                       int colors=0,gutters=0;
+                       for(int i=0;i<n;i++) {
+                           double x=w*.5+(i-(n-1)*.5)*cell;
+          -                if(colored(at(w,h,pixel,x,y)))colors++;
+          +                if(colored(at(w,h,pixel,x,y)) ||
+          +                    (completed>0 && colored(at(w,h,pixel,x-cell*.27,y)) &&
+          +                    colored(at(w,h,pixel,x+cell*.27,y))))colors++;
+                           if(i<n-1) {
+                               double edge=x+cell*.5;
+                               if(white(at(w,h,pixel,edge,y)) ||
+          @@ -123,6 +125,20 @@
+               // Completed cat has dark ears and face, a pale muzzle and a coloured
+               // region dot at lower right. It is not a plain filled silhouette.
+               private static boolean face(int w,int h,IntBinaryOperator pixel,double x,double y,double pitch) {
+          +        if(faceAt(w,h,pixel,x,y,pitch))return true;
+          +        // A completed face can be a few pixels out of alignment with
+          +        // the silhouettes. Check only near a genuinely dark ear pair;
+          +        // keep the muzzle, eyes, region dot and white gap requirements.
+          +        if(!dark(at(w,h,pixel,x-.18*pitch,y-.35*pitch)) &&
+          +           !dark(at(w,h,pixel,x+.18*pitch,y-.35*pitch)) &&
+          +           !dark(at(w,h,pixel,x-.18*pitch,y-.27*pitch)) &&
+          +           !dark(at(w,h,pixel,x+.18*pitch,y-.27*pitch)))return false;
+          +        return faceAt(w,h,pixel,x,y-.075*pitch,pitch) ||
+          +            faceAt(w,h,pixel,x,y+.075*pitch,pitch) ||
+          +            faceAt(w,h,pixel,x-.045*pitch,y,pitch) ||
+          +            faceAt(w,h,pixel,x+.045*pitch,y,pitch);
+          +    }
+          +    private static boolean faceAt(int w,int h,IntBinaryOperator pixel,double x,double y,double pitch) {
+                   double ey=y-.35*pitch;
+                   if(!dark(at(w,h,pixel,x-.18*pitch,ey)) ||
+                      !dark(at(w,h,pixel,x+.18*pitch,ey)) ||
+          @@ -218,7 +234,7 @@
+                                   if(r.state==State.NONE)continue;
+                                   if(n>largest){largest=n;confirmed=Reading.NONE;}
+                                   if(confirmed.state==State.NONE){
+          -                            double gridY=gridBelow(w,h,pixel,n,y,pitch);
+          +                            double gridY=gridBelow(w,h,pixel,n,y,pitch,r.completed);
+                                       if(gridY>=0)confirmed=refine(w,h,pixel,r,gridY);
+                                   }
+                               }
+          --- a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+          +++ b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+          @@ -172,8 +172,8 @@
+                   for(String e:events)text.append(e).append('\n');
+                   context.getSharedPreferences(HISTORY_PREFS,0).edit().putString(HISTORY_KEY,text.toString()).apply();
+               }
+          -    static synchronized void puzzleTiming(String result) {
+          -        if(sessionOpen)timings.add(result);
+          +    static synchronized void puzzleTiming(PuzzleTiming timing,long end) {
+          +        if(sessionOpen)timings.add(timing,end);
+               }
+               private static boolean monitoring,sessionOpen;
+               private static long reportSerial;
+          --- a/app/src/main/java/com/meowdoku/helper/PuzzleTiming.java
+          +++ b/app/src/main/java/com/meowdoku/helper/PuzzleTiming.java
+          @@ -6,7 +6,16 @@
+               private final int size;
+               private final long start,preflightStart;
+               private long recognition,math,firstStart=-1,firstEnd=-1,batchStart=-1,batchEnd=-1;
+          -    private int scans;
+          +    private int scans,initialCats;
+          +    private long trayLead=-1;
+          +    void initial(int[] fixed,long lead){
+          +        if(fixed!=null){initialCats=0;for(int col:fixed)if(col>=0)initialCats++;}
+          +        if(lead>=0)trayLead=lead;
+          +    }
+          +    long recognitionToPlacement(){
+          +        long t=firstStart>=0?firstStart:batchStart;
+          +        return t<start?-1:t-start;
+          +    }
+               private long pauseSince=-1,pausedMs;
+               PuzzleTiming(int size,long started,long now,long recognition,long math) {
+                   this.size=size;start=started<0?now:Math.min(started,now);preflightStart=now;
+          @@ -26,7 +35,7 @@
+               void resume(long now){if(pauseSince>=0){pausedMs+=Math.max(0,now-pauseSince);pauseSince=-1;}}
+               long elapsed(long now){return Math.max(0,now-start-pausedMs);}
+               String completed(long now) {
+          -        return size+"x"+size+" | verified scans="+scans+
+          +        return size+"x"+size+" | starting cats="+initialCats+" | observed tray to recognized="+(trayLead<0?"n/a":trayLead+" ms")+" | recognition to first placement="+(recognitionToPlacement()<0?"n/a":recognitionToPlacement()+" ms")+" | verified scans="+scans+
+                       " | board recognition="+recognition+" ms | math solver="+math+" ms"+
+                       " | preflight="+duration(preflightStart,firstStart>=0?firstStart:batchStart)+
+                       " | first-cat verification="+duration(firstStart,firstEnd)+
+          @@ -36,14 +45,31 @@
+               }
+               static final class History {
+                   private final ArrayDeque<String> recent=new ArrayDeque<>();
+          +        private final long[][] groups=new long[2][6];
+          +        void add(PuzzleTiming t,long end){
+          +            add(t.completed(end));
+          +            long[] g=groups[t.initialCats>0?1:0];g[0]++;g[1]+=t.elapsed(end);
+          +            long placement=t.recognitionToPlacement();
+          +            if(placement>=0){g[2]++;g[3]+=placement;}
+          +            if(t.trayLead>=0){g[4]++;g[5]+=t.trayLead;}
+          +        }
+          +        private String average(long count,long sum){return count==0?"n/a":(sum/count)+" ms (n="+count+")";}
+          +        private String comparison(int i,String label){
+          +            long[] g=groups[i];
+          +            return label+": "+g[0]+" puzzles; recognition to first placement avg="+average(g[2],g[3])+
+          +                "; observed tray to recognition avg="+average(g[4],g[5])+
+          +                "; recognition to completion avg="+average(g[0],g[1])+"\n";
+          +        }
+                   void add(String s) {
+                       if(recent.size()>=10)recent.removeFirst();
+                       recent.addLast(s);
+                   }
+          -        void clear(){recent.clear();}
+          +        void clear(){recent.clear();for(long[] g:groups)java.util.Arrays.fill(g,0);}
+                   String report() {
+                       if(recent.isEmpty())return "No completed puzzle timings yet.\n";
+                       StringBuilder b=new StringBuilder("Analysis totals overlap phase timings; n/a = phase not reached.\n");
+          +            b.append("Session comparison (mixed board sizes; tray lead measured only when observed):\n");
+          +            b.append(comparison(0,"No preplaced cats")).append(comparison(1,"Preplaced cats"));
+                       for(String entry:recent)b.append(entry).append('\n');
+                       return b.toString();
+                   }
+          --- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+          +++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+          @@ -197,6 +197,19 @@
+               // store a bitmap, return it as a solution, or authorize a gesture from it.
+               private BoardAnalyzer.Result preparedTray;
+               private long preparedAt=-1,prepareAttemptAt=-1,lastLoadingAt=-1;
+          +    private long firstTray240=-1,lastTray240=-1;
+          +    private int traySize240;
+          +    private void clearTrayTiming240(){firstTray240=-1;lastTray240=-1;traySize240=0;}
+          +    private void observeTray240(CatTrayRules.Reading tray,long at){
+          +        if(tray.state==CatTrayRules.State.NONE){
+          +            if(lastTray240>=0&&at-lastTray240>600)clearTrayTiming240();
+          +            return;
+          +        }
+          +        if(firstTray240<0||tray.size!=traySize240||at-lastTray240>2500||at-firstTray240>10000){
+          +            firstTray240=at;traySize240=tray.size;
+          +        }
+          +        lastTray240=at;
+          +    }
+               private void clearPreparedTray(){preparedTray=null;preparedAt=-1;prepareAttemptAt=-1;}
+               private static final long PREPARED_TRAY_MS=3500;
+               private void prepareWhileLoading(Bitmap frame,CatTrayRules.Reading tray) {
+          @@ -454,7 +467,7 @@
+               private void invalidateGeometry(){
+                   geometryEpoch++;mappingReady=false;mappedBounds=null;clearFirstCatReserve();
+                   adCaptureEpoch=++nextAdCaptureEpoch;adFrameEvidence=null;unknownFocusFrame=null;recordingGate.reset();
+          -        unknownFrames.reset();clearPreparedTray();lastLoadingAt=-1;
+          +        unknownFrames.reset();clearPreparedTray();lastLoadingAt=-1;clearTrayTiming240();
+               }
+               // Resize the existing MediaProjection virtual display, not the projection
+               // itself. The real display geometry is authoritative, not the ad aspect ratio.
+          @@ -1013,11 +1026,16 @@
+                           tray.size==preparedTray.size && now()-preparedAt<PREPARED_TRAY_MS?preparedTray:null;
+                       clearPreparedTray();
+                       BoardAnalyzer.Result board=tray.state==CatTrayRules.State.READY?
+          -                BoardAnalyzer.analyzeTray(screenshot,tray,hint):BoardAnalyzer.analyze(screenshot);
+          +                BoardAnalyzer.analyzePrepared240(screenshot,tray,hint):BoardAnalyzer.analyze(screenshot);
+                       if(hint!=null)DiagnosticReport.preparedReuse(board!=null && board.planReused);
+                       DiagnosticReport.boardAttempt(tray,board);
+                       if(tray.state==CatTrayRules.State.READY)DiagnosticReport.trayResult(board!=null && board.trayDirect);
+                       stampTiming(board,started);
+          +            if(board!=null&&board.solution!=null){
+          +                if(firstTray240>=0&&board.size==traySize240&&now()-lastTray240<=2500)
+          +                    board.trayLeadMs=Math.max(0,now()-firstTray240);
+          +                clearTrayTiming240();
+          +            }
+                       return board!=null && board.solution!=null?board:null;
+                   } finally {DiagnosticReport.screenWork(ScreenStateTiming.Work.BOARD_ANALYSIS,now()-started);}
+               }
+          @@ -1043,12 +1061,13 @@
+                   // puzzle hint is a scheduling hint, not a new solver or tap rule.
+                   out.screen=lookForAd?CompletionDetector.detect(frame):CompletionDetector.NONE;
+                   if(out.screen!=CompletionDetector.NONE) {
+          -            clearPreparedTray();lastLoadingAt=-1;
+          +            clearPreparedTray();lastLoadingAt=-1;clearTrayTiming240();
+                       DiagnosticReport.screenWork(ScreenStateTiming.Work.QUICK_SCREEN_CHECK,now()-started);
+                       return out;
+                   }
+                   boolean dim=lookForAd && CompletionDetector.dim(frame);
+                   CatTrayRules.Reading tray=!dim?inspectTray(frame):CatTrayRules.Reading.NONE;
+          +        observeTray240(tray,started);
+                   if(tray.state==CatTrayRules.State.LOADING) {
+                       lastLoadingAt=now();
+                       // Any confirmed loading tray can prepare math against a valid
+          @@ -1082,13 +1101,13 @@
+                   }
+                   if(lookForAd && !ready && (preferAd || !hint)) {
+                       out.ad=inspectAd(frame);
+          -            if(knownAd(out.ad))return out;
+          +            if(knownAd(out.ad)){clearTrayTiming240();return out;}
+                   }
+                   if(lookForAd && hint && out.ad==null) {
+                       long circularStarted=now();
+                       out.ad=AdExitDetector.inspectCircularVideo(frame);
+                       DiagnosticReport.screenWork(ScreenStateTiming.Work.AD_RECOGNITION,now()-circularStarted);
+          -            if(out.ad!=null)return out;
+          +            if(out.ad!=null){clearTrayTiming240();return out;}
+                   }
+                   // Weak/missing grid hints never permanently exclude a real board.
+                   // On repeated unknown frames the fallback is rate-limited; full
+          @@ -1168,6 +1187,7 @@
+                           solution.setPackage(getPackageName());
+                           solution.putExtra("size", result.size);
+                           solution.putExtra("analysisStarted",result.analysisStartMs);
+          +                solution.putExtra("trayLeadMs",result.trayLeadMs);
+                           solution.putExtra("recognitionMs",result.recognitionMs);
+                           solution.putExtra("mathMs",result.mathMs);
+                           solution.putExtra("columns", result.solution);
+          --- /dev/null
+          +++ b/app/src/main/java/com/meowdoku/helper/SpellRoute240.java
+          @@ -0,0 +1,26 @@
+          +package com.meowdoku.helper;
+          +/** Failed visual/proof routes are scoped to a single exit, not an entire ad. */
+          +final class SpellRoute240 {
+          +    static final String FULL="full directional flight";
+          +    static String route(boolean retry,boolean fast,boolean rapid,boolean reveal) {
+          +        if(retry)return "direct retry of this target";
+          +        if(fast)return "immediate: fast playable control";
+          +        if(rapid)return "immediate: rapid control";
+          +        if(reveal)return "immediate: transient reveal";
+          +        return FULL;
+          +    }
+          +    static final class Retry {
+          +        private AdExitRules.Target target;
+          +        private AdExitRules.Scope scope;
+          +        void mark(AdExitRules.Target t,AdExitRules.Scope s){target=t;scope=s;}
+          +        boolean matches(AdExitRules.Target t,AdExitRules.Scope s){
+          +            return target!=null&&target.same(t)&&scope!=null&&scope.same(s);
+          +        }
+          +        boolean forTarget(AdExitRules.Target t,AdExitRules.Scope s){
+          +            if(matches(t,s))return true;
+          +            clear();return false;
+          +        }
+          +        void submitted(AdExitRules.Target t,AdExitRules.Scope s){if(matches(t,s))clear();}
+          +        void clear(){target=null;scope=null;}
+          +    }
+          +}
+          --- /dev/null
+          +++ b/tests/Version240Test.java
+          @@ -0,0 +1,41 @@
+          +package com.meowdoku.helper;
+          +public final class Version240Test {
+          +    static void check(boolean ok,String why){if(!ok)throw new AssertionError(why);}
+          +    public static void main(String[] args){
+          +        var a=new AdExitRules.Target("Next",50,100,1440,3120,1);
+          +        var b=new AdExitRules.Target("Close",50,100,1440,3120,1);
+          +        var same=new AdExitRules.Target("Next",52,102,1440,3120,1);
+          +        var scope=new AdExitRules.Scope(10,4,2);
+          +        var newScope=new AdExitRules.Scope(11,4,2);
+          +        var retry=new SpellRoute240.Retry();
+          +        retry.mark(a,scope);
+          +        check(retry.forTarget(same,scope),"same exit retains fallback");
+          +        check(!retry.forTarget(b,scope),"second distinct exit gets its own flight");
+          +        retry.mark(a,scope);
+          +        check(!retry.forTarget(a,newScope),"changed window resets fallback");
+          +        retry.mark(a,scope);retry.submitted(a,scope);
+          +        check(!retry.forTarget(a,scope),"submitted retry clears");
+          +        check(SpellRoute240.FULL.equals(SpellRoute240.route(false,false,false,false)),"stable new exit full flight");
+          +        check(!SpellRoute240.FULL.equals(SpellRoute240.route(false,false,true,false)),"fleeting exit stays immediate");
+          +        // A preplaced face slightly higher/lower than the other silhouettes.
+          +        int w=1080,h=(int)(w*2.167),n=10;
+          +        var base=CatTray75Test.tray(w,h,n,1,0,false);
+          +        double pitch=w*.064,y0=h*.31,x0=(w-1)*.5-(n-1)*pitch*.5;
+          +        for(int shift:new int[]{-5,5}){
+          +            var tray=CatTrayRules.inspect(w,h,(x,y)->{
+          +                if(Math.abs(x-x0)<pitch*.48&&Math.abs(y-y0)<pitch*.64)
+          +                    return base.applyAsInt(x,y-shift);
+          +                return base.applyAsInt(x,y);
+          +            });
+          +            check(tray.state==CatTrayRules.State.READY&&tray.size==n&&tray.completed==1,"slightly displaced completed face "+shift);
+          +        }
+          +        var t=new PuzzleTiming(8,100,200,80,1);
+          +        t.initial(new int[]{-1,2,-1,-1,-1,-1,-1,-1},150);
+          +        t.remainingBatchStarted(400);t.remainingBatchFinished(700);
+          +        var hist=new PuzzleTiming.History();hist.add(t,1000);
+          +        check(hist.report().contains("starting cats=1")&&hist.report().contains("Preplaced cats: 1 puzzles")&&
+          +            hist.report().contains("recognition to first placement avg=300 ms"),"preplaced timing group");
+          +        hist.clear();check(hist.report().contains("No completed puzzle"),"session reset");
+          +        System.out.println("Version240Test passed.");
+          +    }
+          +}
+          V240PATCH
+          git show 6ea960ac3f6e5e2ff1cd07a178d9707c8e81e561:build-assets/kitty-victory-240.wav.b64 | base64 --decode > app/src/main/res/raw/kitty_puzzle_complete.wav
+          echo "b194296e3a9ddd979c54d8be9a9d7b7f5f5193da43aff477ff0dc6adaf8d5b62  app/src/main/res/raw/kitty_puzzle_complete.wav" | sha256sum -c -
+          mkdir -p /tmp/meow-v240-tests
+          root=app/src/main/java/com/meowdoku/helper
+          javac -d /tmp/meow-v240-tests "$root"/{AdExitRules,AdBackRecovery,PlacementRecovery,PlayableAdFlow,StoreExitRules,HomeScreenRules,SkipNextRules,FastPlayableRules,CaptureFrameRules,CompactAdRules,RapidNextRules,StallWatchdog,CircleSkipRules,ReportNoticeRules,HelpRecoveryRules,FooterCloseRules,PlayablePuzzleExitRules,BoardReadyRules,FirstCatRecovery,FrameRecoveryRules,ExploreNextRules,InMobiRules,KnownPlanRules,AccessibleSkipRules,PuzzleTiming,InfoBadgeRules,StalledAdReveal,PlayoutRevealRules,GoldenFishRules,PlacementSpeedRules,ScreenRecognitionRules,ScreenStateTiming,CatTrayRules,PerformanceDiagnostics,ShoppingCardRules,VideoPillRules,SponsoredCloseRules,WebsiteAdRules,NumericCountdownRules,AdFocusRecovery,LeaderboardRules,RetailCarouselRules,BrowserReturnRules,RecordingRules,PanelAdRules,AdChromeRules,HeaderControls104,PopSelector104,Leaderboard105,TransitionTiming106,SpellAction200,PerfectReward210,CaptureRescue210,RecognitionRequest210,Timing210,RecognitionLiveness220,InputFeedback220,ExitProof230,SpellRoute240}.java tests/*.java
+          for test in tests/*Test.java; do
+            java -Djava.awt.headless=true -cp /tmp/meow-v240-tests com.meowdoku.helper.$(basename "$test" .java)
+          done
       - name: Build APK
         run: |
           set -euo pipefail
