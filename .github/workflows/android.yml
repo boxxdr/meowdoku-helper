@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper 1.06
+name: Build Meowdoku Helper 2.0
 
 on:
   workflow_dispatch:
@@ -3477,6 +3477,983 @@ jobs:
             java -Djava.awt.headless=true -cp /tmp/meow-v106-tests com.meowdoku.helper."$(basename "$test" .java)"
           done
 
+      - name: "2.0 overlay-free taps, magic paw, idle wand, direct dashboard toggles"
+        run: |
+          set -euo pipefail
+          patch --batch --forward --fuzz=0 -p1 <<'V200PATCH'
+          --- a/app/build.gradle
+          +++ b/app/build.gradle
+          @@ -10,8 +10,8 @@
+                   applicationId 'com.meowdoku.helper'
+                   minSdk 26
+                   targetSdk 35
+          -        versionCode 106
+          -        versionName '1.06'
+          +        versionCode 200
+          +        versionName '2.0'
+                   testInstrumentationRunner 'com.meowdoku.helper.RecordingSmoke'
+               }
+           }
+          --- a/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+          +++ b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
+          @@ -524,6 +524,18 @@
+                       if(FastPlayableRules.skip(target)) skipUsed=true;
+                       return TAP;
+                   }
+          +        // Copy the bounded authorization bookkeeping before observing a
+          +        // candidate. Rollback is allowed only when no action was dispatched;
+          +        // even then discard pending frames and demand new observations.
+          +        private void copyState200(Gate o){
+          +            pending=o.pending;last=o.last;pendingEvidence=o.pendingEvidence;closeEvidence=o.closeEvidence;
+          +            lastCloseTapAt=o.lastCloseTapAt;lastPillTapAt=o.lastPillTapAt;
+          +            websiteSkipLast=o.websiteSkipLast;websiteSkipAction=o.websiteSkipAction;websiteAxAttempts=o.websiteAxAttempts;
+          +            websiteTouchUsed=o.websiteTouchUsed;websiteTouchAuthorized=o.websiteTouchAuthorized;
+          +            total=o.total;repeats=o.repeats;revealUsed=o.revealUsed;skipUsed=o.skipUsed;crownReveals=o.crownReveals;
+          +        }
+          +        Gate copy200(){Gate copy=new Gate();copy.copyState200(this);return copy;}
+          +        void restoreUndispatched200(Gate previous){copyState200(previous);forgetPending();websiteTouchAuthorized=false;}
+                   boolean hasTapped() { return total>0; }
+                   void reset() { forgetPending(); last=null; total=0; repeats=0; revealUsed=false; skipUsed=false; crownReveals=0; lastCloseTapAt=-1;lastPillTapAt=-1; websiteSkipLast=null;websiteSkipAction=null;websiteAxAttempts=0;websiteTouchUsed=false;websiteTouchAuthorized=false; }
+                   void forgetPending() { pending=null; pendingEvidence=null; closeEvidence=null; }
+          --- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+          +++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+          @@ -53,6 +53,16 @@
+               private static volatile CatOverlayService current;
+               private static boolean dashboardVisible,showCatOnDashboard;
+               static boolean overlayActive(){return current!=null&&!current.destroyed;}
+          +    static boolean solutionEnabled(Context context){
+          +        return context.getSharedPreferences("detective-overlay-options",0).getBoolean("show-solution",true);
+          +    }
+          +    static void toggleSolution(Context context){
+          +        boolean enabled=!solutionEnabled(context);
+          +        context.getSharedPreferences("detective-overlay-options",0).edit().putBoolean("show-solution",enabled).apply();
+          +        CatOverlayService c=current;
+          +        if(!enabled&&c!=null)c.removeSolutionVisual200();
+          +        // Enabling applies to the next fresh manual scan, never a stale board.
+          +    }
+               static void setDashboardVisible(boolean visible){
+                   dashboardVisible=visible;CatOverlayService c=current;
+                   if(c!=null&&c.cat!=null){
+          @@ -688,6 +698,7 @@
+               // results never authorize any gesture, even if a candidate is found.
+               private void scheduleAdProbe(java.util.function.BooleanSupplier active,Runnable recheck,
+                       Runnable stop,long delay,boolean forceFull) {
+          +        delay=Math.max(delay,visualRemaining200());
+                   handler.postDelayed(()->{
+                       if(!active.getAsBoolean()) return;
+                       if(!AutoPlaceService.gameVisible()) {
+          @@ -717,6 +728,7 @@
+                               stalledReveal.interrupt(); adBack.interrupt(); adGate.forgetPending(); homeGate.forgetPending();
+                               if(board!=null || screen!=CompletionDetector.NONE) {
+                                   playoutGate.reset();playoutWindow=-1;
+          +                        DiagnosticReport.event("Advertisement exit observed on a fresh game/navigation frame");
+                                   showBubble("Advertisement cleared. Resuming...");
+                               }
+                               recheck.run();
+          @@ -798,14 +810,18 @@
+                               scheduleAdProbe(active,recheck,stop,1500,true);return;
+                           }
+                           if(FastPlayableRules.fast(ad.target) || RapidNextRules.rapid(ad.target)) handleAd(ad,active,recheck,stop);
+          -                else {
+          +                else if(ad.target!=null&&!ad.countdown){
+          +                    // A lightweight candidate only requests independent full recognition.
+          +                    // Avoid losing a short-lived Skip/Close in repeated lightweight probes.
+          +                    scheduleAdProbe(active,recheck,stop,80,true);
+          +                }else {
+                               adGate.forgetPending();
+                               if(ad.countdown) scheduleAdProbe(active,recheck,stop,1200,true);
+                               else if(tries>1) watchFastBadge(active,recheck,stop,tries-1);
+                               else scheduleAdProbe(active,recheck,stop,200,true);
+                           }
+                       })) scheduleAdProbe(active,recheck,stop,400,true);
+          -        },100);
+          +        },Math.max(100,visualRemaining200()));
+               }
+               private boolean tryFocusRecovery(AdExitRules.Detection detection,boolean exhausted,
+                       java.util.function.BooleanSupplier active,Runnable recheck,Runnable stop){
+          @@ -915,15 +931,15 @@
+                               if(bubble!=null)bubble.setVisibility(View.INVISIBLE);
+                               DiagnosticReport.event("One-time stalled playable reveal tap at "+reveal.x+","+reveal.y);
+                               DiagnosticReport.adAttempt("Stalled playable reveal");
+          -                    castTarget106(reveal,active,()->{
+          +                    castTarget106(reveal,active,true,visualFinished->{
+                               if(AutoPlaceService.tapOnce(reveal.x,reveal.y,ok->{
+          -                        DiagnosticReport.adResult("Stalled playable reveal",ok);
+          +                        DiagnosticReport.adResult("Stalled playable reveal",ok);visualFinished.accept(ok);
+                                   if(active.getAsBoolean()) {
+                                       if(ok)watchFastBadge(active,recheck,stop,8);
+                                       else scheduleAdProbe(active,recheck,stop,1300,true);
+                                   }
+                               }))return;
+          -                    DiagnosticReport.adResult("Stalled playable reveal",false);scheduleAdProbe(active,recheck,stop,500,true);
+          +                    DiagnosticReport.adResult("Stalled playable reveal",false);visualFinished.accept(false);scheduleAdProbe(active,recheck,stop,500,true);
+                               },()->scheduleAdProbe(active,recheck,stop,100,true));return;
+                           }
+                           DiagnosticReport.event("Stalled playable reveal withheld; point or foreground not safe");
+          @@ -941,6 +957,8 @@
+                   boolean scoped=AdExitRules.scopedExit(ad);
+                   boolean retained=scoped && adGate.scopedPending();
+                   boolean delayedClose=!home && AdExitRules.Gate.delayedClose(ad);
+          +        AdExitRules.Gate selectedGate=home?homeGate:adGate;
+          +        AdExitRules.Gate previousGate=selectedGate.copy200();
+                   int decision=WebsiteAdRules.accessibleTarget(ad)?
+                       adGate.observeWebsiteExit(ad,ScreenCaptureService.freshAdEvidence(),android.os.SystemClock.elapsedRealtime()):
+                       VideoPillRules.target(ad)?
+          @@ -980,25 +998,34 @@
+                       stop.run(); return;
+                   }
+                   final AdExitRules.Target confirmed=ad;
+          -        Runnable dispatch=()->dispatchAuthorizedAd106(confirmed,home,fast,rapid,scoped,delayedClose,active,recheck,stop);
+          -        if(home)dispatch.run();else castTarget106(confirmed,active,dispatch,()->scheduleAdProbe(active,recheck,stop,100,true));
+          +        if(!home)DiagnosticReport.exitConfirmed200();
+          +        VisualDispatch200 dispatch=finished->dispatchAuthorizedAd106(confirmed,home,fast,rapid,scoped,delayedClose,active,recheck,stop,finished);
+          +        Runnable invalid=()->{
+          +            selectedGate.restoreUndispatched200(previousGate); // the animation did not spend an action
+          +            if(!home)DiagnosticReport.exitWithheld200();
+          +            scheduleAdProbe(active,recheck,stop,100,true);
+          +        };
+          +        if(home)navigationPaw200(confirmed.x,confirmed.y,active,dispatch,invalid);
+          +        else castTarget106(confirmed,active,SpellAction200.dispatchFirst(dispatchFirst200,scoped,delayedClose,fast,rapid),dispatch,invalid);
+               }
+               private void dispatchAuthorizedAd106(AdExitRules.Target ad,boolean home,boolean fast,boolean rapid,boolean scoped,boolean delayedClose,
+          -            java.util.function.BooleanSupplier active,Runnable recheck,Runnable stop){
+          -        if(!active.getAsBoolean())return;
+          +            java.util.function.BooleanSupplier active,Runnable recheck,Runnable stop,java.util.function.Consumer<Boolean> visualFinished){
+          +        if(!active.getAsBoolean()){visualFinished.accept(false);return;}
+                   if(PlayableAdFlow.SKIP.equals(ad.label) || fast) {
+                       showBubble("Skipping recognized playable ad...");
+                       final String method=ad.label;
+                       DiagnosticReport.adAttempt(method);
+          +            if(bubble!=null)bubble.setVisibility(View.INVISIBLE);
+                       java.util.function.Consumer<Boolean> done=ok->{
+                           DiagnosticReport.adResult(method,ok);
+          +                visualFinished.accept(ok);
+                           if(active.getAsBoolean()) handler.postDelayed(()->watchExpectedStore(active,recheck,stop),500);
+                           else AutoPlaceService.cancelStoreRecovery();
+                       };
+                       boolean sent=FastPlayableRules.storeBus(ad)?
+                           AutoPlaceService.tapBusSkip(ad.x,ad.y,done):PlayableAdFlow.SKIP.equals(ad.label)?
+                           AutoPlaceService.tapPlayableSkip(ad.x,ad.y,done):AutoPlaceService.tapGenericAdSkip(ad.x,ad.y,done);
+          -            if(!sent)DiagnosticReport.adResult(method,false);
+          +            if(!sent){DiagnosticReport.adResult(method,false);visualFinished.accept(false);}
+                       if(!sent) scheduleAdProbe(active,recheck,stop,1000,true);
+                       return;
+                   }
+          @@ -1016,6 +1043,7 @@
+                   final boolean websiteTouch=WebsiteAdRules.accessibleTarget(ad)&&adGate.websiteTouchAuthorized();
+                   final String actionLabel=websiteTouch?WebsiteAdRules.touchLabel(ad):ad.label;
+                   java.util.function.Consumer<Boolean> afterTap=ok->{
+          +            visualFinished.accept(ok);
+                       if(!active.getAsBoolean()) return;
+                       if(!home)DiagnosticReport.adResult(actionLabel,ok);
+                       if(ok&&(home||reveal||crownReveal))navigationSound105();
+          @@ -1026,9 +1054,11 @@
+                   };
+                   if((scoped || delayedClose) && ScreenCaptureService.freshAdEvidence()==null) {
+                       DiagnosticReport.event(ad.label+" withheld: capture or foreground scope changed before dispatch");
+          +            visualFinished.accept(false);
+                       scheduleAdProbe(active,recheck,stop,1500,true);return;
+                   }
+                   if(!home)DiagnosticReport.adAttempt(actionLabel);
+          +        if(bubble!=null)bubble.setVisibility(View.INVISIBLE);
+                   if(RetailCarouselRules.target(ad)){
+                       if(!AutoPlaceService.tapVerifiedRetailExit(ad,afterTap)){
+                           DiagnosticReport.event("Retail carousel exit withheld: live node or evidence changed");
+          @@ -1067,7 +1097,7 @@
+                       afterTap.accept(true);return;
+                   }
+                   if(crownReveal && !safeRevealPoint(ad)){
+          -            DiagnosticReport.adResult(actionLabel,false);
+          +            DiagnosticReport.adResult(actionLabel,false);visualFinished.accept(false);
+                       scheduleAdProbe(active,recheck,stop,1500,true);return;
+                   }
+                   boolean sent;
+          @@ -1078,7 +1108,7 @@
+                               AutoPlaceService.beginContinuousAdRecovery();forgetFrameEvidence();ScreenCaptureService.resetScreenRecognition();},afterTap);
+                   }else sent=home || reveal || WebsiteAdRules.target(ad) || PanelAdRules.target(ad) || AdChromeRules.target(ad) ? AutoPlaceService.tapOnce(ad.x,ad.y,afterTap):
+                       AutoPlaceService.tapGenericAdSkip(ad.x,ad.y,afterTap);
+          -        if(!sent) {if(!home)DiagnosticReport.adResult(actionLabel,false);scheduleAdProbe(active,recheck,stop,1500,true);}
+          +        if(!sent) {if(!home)DiagnosticReport.adResult(actionLabel,false);visualFinished.accept(false);scheduleAdProbe(active,recheck,stop,1500,true);}
+               }
+               private void watchPlayout(java.util.function.BooleanSupplier active,Runnable recheck,Runnable stop,long deadline) {
+                   handler.postDelayed(()->{
+          @@ -1109,7 +1139,7 @@
+                               scheduleAdProbe(active,recheck,stop,100,true);
+                           }
+                       }))watchPlayout(active,recheck,stop,deadline);
+          -        },80);
+          +        },Math.max(80,visualRemaining200()));
+               }
+               private void handlePlayout(AdExitRules.Detection d,java.util.function.BooleanSupplier active,
+                       Runnable recheck,Runnable stop,long deadline){
+          @@ -1126,14 +1156,14 @@
+                               if(bubble!=null)bubble.setVisibility(View.INVISIBLE);
+                               DiagnosticReport.event("Playout transient arrow confirmed at "+d.target.x+","+d.target.y+"; reveal attempts="+playoutGate.attempts());
+                               DiagnosticReport.adAttempt("Playout transient arrow");
+          -                    castTarget106(d.target,active,()->{
+          +                    castTarget106(d.target,active,true,visualFinished->{
+                               if(AutoPlaceService.tapGenericAdSkip(d.target.x,d.target.y,ok->{
+          -                        DiagnosticReport.adResult("Playout transient arrow",ok);
+          +                        DiagnosticReport.adResult("Playout transient arrow",ok);visualFinished.accept(ok);
+                                   if(!active.getAsBoolean())return;
+                                   if(ok){playoutGate.advanced();DiagnosticReport.event("Playout transient advance dispatched");}
+                                   scheduleAdProbe(active,recheck,stop,ok?500:150,true);
+                               }))return;
+          -                    DiagnosticReport.adResult("Playout transient arrow",false);
+          +                    DiagnosticReport.adResult("Playout transient arrow",false);visualFinished.accept(false);
+                               scheduleAdProbe(active,recheck,stop,100,true);
+                               },()->scheduleAdProbe(active,recheck,stop,100,true));return;
+                           }
+          @@ -1150,15 +1180,15 @@
+                       playoutGate.revealed(now);
+                       DiagnosticReport.event("Playout blank reveal attempt "+playoutGate.attempts()+" at "+d.stalledReveal.x+","+d.stalledReveal.y);
+                       DiagnosticReport.adAttempt("Playout blank reveal");
+          -            castTarget106(d.stalledReveal,active,()->{
+          +            castTarget106(d.stalledReveal,active,true,visualFinished->{
+                       if(AutoPlaceService.tapOnce(d.stalledReveal.x,d.stalledReveal.y,ok->{
+          -                DiagnosticReport.adResult("Playout blank reveal",ok);
+          +                DiagnosticReport.adResult("Playout blank reveal",ok);visualFinished.accept(ok);
+                           if(active.getAsBoolean()){
+                               if(ok)watchPlayout(active,recheck,stop,android.os.SystemClock.elapsedRealtime()+PlayoutRevealRules.WINDOW_MS);
+                               else scheduleAdProbe(active,recheck,stop,500,true);
+                           }
+                       }))return;
+          -            DiagnosticReport.adResult("Playout blank reveal",false);scheduleAdProbe(active,recheck,stop,500,true);
+          +            DiagnosticReport.adResult("Playout blank reveal",false);visualFinished.accept(false);scheduleAdProbe(active,recheck,stop,500,true);
+                       },()->scheduleAdProbe(active,recheck,stop,100,true));return;
+                   }
+                   showBubble(playoutGate.exhausted()?"Playout reveal limit reached. Watching for exit...":"Playout ad detected. Watching for exit...");
+          @@ -1898,8 +1928,8 @@
+                       stopContinuous("Move detective away from button"); return;
+                   }
+                   phase=3;
+          -        if(screen==CompletionDetector.LEADERBOARD)DiagnosticReport.leaderboardTap();
+          -        if(!AutoPlaceService.tapOnce(x,y,ok->{
+          +        navigationTap200(x,y,()->continuousRunning&&token==continuousToken,
+          +            ()->{if(screen==CompletionDetector.LEADERBOARD)DiagnosticReport.leaderboardTap();},ok->{
+                       if(!continuousRunning || token!=continuousToken) return;
+                       if(!ok) {
+                           if(verifyingPlacement) scheduleVerification(verificationToken,1000);
+          @@ -1914,10 +1944,11 @@
+                           phase=0;
+                           handler.postDelayed(()->scanNext(token),ScreenRecognitionRules.NAVIGATION_SETTLE_MS);
+                       }
+          -        })) {
+          -            if(verifyingPlacement) scheduleVerification(verificationToken,1000);
+          -            else stopContinuous("Navigation unavailable");
+          -        }
+          +        },()->{
+          +            navigationTaps=Math.max(0,navigationTaps-1);
+          +            if(verifyingPlacement)scheduleVerification(verificationToken,100);
+          +            else handler.postDelayed(()->checkCompletion(token),100);
+          +        });
+               }
+               private void stopContinuous(String reason) {
+                   if(!continuousRunning) return;
+          @@ -1990,8 +2021,8 @@
+                           if(x>=location[0] && x<location[0]+cat.getWidth() && y>=location[1] && y<location[1]+cat.getHeight()) {
+                               stopContinuous("Move detective away from button"); return;
+                           }
+          -                if(!next)DiagnosticReport.leaderboardTap();
+          -                if(!AutoPlaceService.tapOnce(x,y,ok->{
+          +                navigationTap200(x,y,()->continuousRunning&&token==continuousToken,
+          +                    ()->{if(!next)DiagnosticReport.leaderboardTap();},ok->{
+                               if(!continuousRunning || token!=continuousToken) return;
+                               if(!ok) { stopContinuous("Navigation tap cancelled"); return; }
+                               navigationSound105();
+          @@ -2003,7 +2034,7 @@
+                                   // Observe fresh feedback promptly; retry only if the same leaderboard persists.
+                                   handler.postDelayed(()->checkCompletion(token),300);
+                               }
+          -                })) stopContinuous("Navigation unavailable");
+          +                },()->{navigationTaps=Math.max(0,navigationTaps-1);handler.postDelayed(()->checkCompletion(token),100);});
+                       } else handler.postDelayed(()->checkCompletion(token),ScreenRecognitionRules.POLL_MS);
+                   })) handler.postDelayed(()->checkCompletion(token),ScreenRecognitionRules.POLL_MS);
+               }
+          @@ -2213,7 +2244,19 @@
+               private android.graphics.Bitmap paw106;
+               private android.widget.ImageView tears106;
+               private WindowManager.LayoutParams tearsParams106;
+          -    private MagicBolt106 directedBolt106;
+          +    private View directedBolt106;
+          +    private long visualUntil200;
+          +    private boolean dispatchFirst200,navigationDirect200;
+          +    private android.graphics.drawable.AnimationDrawable idleWand200;
+          +    private interface VisualDispatch200 {void run(java.util.function.Consumer<Boolean> finished);}
+          +    private final class SpellGeometry200 {
+          +        final float sx,sy,tx,ty,size;
+          +        final int pose,mirror,left,top,right,bottom;
+          +        SpellGeometry200(float sx,float sy,float tx,float ty,float size,int pose,int mirror,int left,int top,int right,int bottom){
+          +            this.sx=sx;this.sy=sy;this.tx=tx;this.ty=ty;this.size=size;this.pose=pose;this.mirror=mirror;
+          +            this.left=left;this.top=top;this.right=right;this.bottom=bottom;
+          +        }
+          +    }
+               private Runnable directedCleanup106;
+               private boolean adMode106,helpResumeRequested106;
+               private boolean directedCasting106;
+          @@ -2231,14 +2274,55 @@
+                           aim106[n][1]=new android.graphics.drawable.BitmapDrawable(getResources(),mirror);
+                           for(android.graphics.drawable.Drawable d:aim106[n])d.setBounds(0,0,original.getIntrinsicWidth(),original.getIntrinsicHeight());
+                       }
+          +            // Reuse the original matching character artwork. This loop is
+          +            // independent of ad observation and never makes an input window.
+          +            android.graphics.drawable.AnimationDrawable idle=new android.graphics.drawable.AnimationDrawable();
+          +            String[] loop={"ready","right","up","right","ready","down","ready"};
+          +            int[] ms={420,230,300,210,350,260,400};
+          +            for(int i=0;i<loop.length;i++)try(java.io.InputStream in=getAssets().open("detective/wand_"+loop[i]+".webp")){
+          +                android.graphics.Bitmap b=android.graphics.BitmapFactory.decodeStream(in);
+          +                if(b!=null){android.graphics.drawable.BitmapDrawable d=new android.graphics.drawable.BitmapDrawable(getResources(),b);
+          +                    d.setBounds(0,0,original.getIntrinsicWidth(),original.getIntrinsicHeight());idle.addFrame(d,ms[i]);}
+          +            }
+          +            if(idle.getNumberOfFrames()>0){idle.setOneShot(false);idle.setBounds(0,0,original.getIntrinsicWidth(),original.getIntrinsicHeight());idleWand200=idle;}
+                       try(java.io.InputStream in=getAssets().open("detective/paw_impact.webp")){paw106=android.graphics.BitmapFactory.decodeStream(in);}
+                   }catch(Exception e){android.util.Log.w("MeowdokuHelper","Directional art unavailable",e);}
+               }
+          +    private void stopIdleWand200(){if(idleWand200!=null)idleWand200.stop();}
+          +    private void resumeIdleWand200(){
+          +        if(cat==null||!wandShowing104||casting104||directedCasting106)return;
+          +        if(idleWand200==null){cat.setCompoundDrawables(wandReady104,null,null,null);return;}
+          +        cat.setCompoundDrawables(idleWand200,null,null,null);idleWand200.start();
+          +    }
+          +    private boolean removeEffectWindow200(){
+          +        if(directedCleanup106!=null){handler.removeCallbacks(directedCleanup106);directedCleanup106=null;}
+          +        visualUntil200=0;
+          +        View view=directedBolt106;
+          +        if(view==null)return true;
+          +        try{manager.removeViewImmediate(view);}
+          +        catch(RuntimeException ex){DiagnosticReport.event("Effect window removal error: "+ex.getClass().getSimpleName());}
+          +        if(view.isAttachedToWindow())return false;
+          +        directedBolt106=null;return true;
+          +    }
+               private void clearDirected106(){
+          -        directedSerial106++;
+          -        directedCasting106=false;
+          -        if(directedCleanup106!=null){handler.removeCallbacks(directedCleanup106);directedCleanup106=null;}
+          -        if(directedBolt106!=null){try{if(directedBolt106.isAttachedToWindow())manager.removeViewImmediate(directedBolt106);}catch(RuntimeException ignored){}directedBolt106=null;}
+          +        directedSerial106++;directedCasting106=false;removeEffectWindow200();
+          +    }
+          +    private long visualRemaining200(){return Math.max(0,visualUntil200-android.os.SystemClock.uptimeMillis());}
+          +    private boolean showEffect200(View view,WindowManager.LayoutParams p,int duration){
+          +        if(!removeEffectWindow200())return false;
+          +        try{manager.addView(view,p);directedBolt106=view;visualUntil200=android.os.SystemClock.uptimeMillis()+duration+20;return true;}
+          +        catch(RuntimeException ex){DiagnosticReport.event("Effect window creation failed: "+ex.getClass().getSimpleName());return false;}
+          +    }
+          +    private void cleanupVisual200(int serial,int duration,boolean wand){
+          +        directedCleanup106=()->{
+          +            if(serial!=directedSerial106)return;
+          +            directedCleanup106=null;clearDirected106();
+          +            if(wand&&wandShowing104&&!casting104&&cat!=null){
+          +                if(adMode106&&watchdogActive())resumeIdleWand200();
+          +                else setCatState(R.drawable.cat_scanning);
+          +            }
+          +        };
+          +        handler.postDelayed(directedCleanup106,duration+20);
+               }
+               private int[] artRect106(){
+                   if(cat==null)return null;
+          @@ -2280,46 +2364,160 @@
+                       if(d instanceof android.graphics.drawable.Animatable)((android.graphics.drawable.Animatable)d).start();
+                   }catch(Exception ex){clearTears106();}
+               }
+          -    private void castTarget106(AdExitRules.Target target,java.util.function.BooleanSupplier active,Runnable action,Runnable invalid){
+          -        if(!active.getAsBoolean())return;
+          -        if(cat==null||cat.getVisibility()!=View.VISIBLE){action.run();return;}
+          -        stopWand104();showWand104();adMode106=true;
+          +    private SpellGeometry200 spellGeometry200(AdExitRules.Target target){
+                   final int[] a=artRect106();
+          -        final AdExitRules.Scope scope=ScreenCaptureService.adScope();
+          -        if(a==null||scope==null||paw106==null){action.run();return;}
+          +        if(a==null||paw106==null)return null;
+                   float dx=target.x-(a[0]+a[2]*.5f),dy=target.y-(a[1]+a[3]*.5f);
+          -        final int mirror=dx<0?1:0;
+          -        final int pose=(dy < -Math.abs(dx)*1.8f)?4:dy < -Math.abs(dx)*.45f?1:dy>Math.abs(dx)*.45f?3:2;
+          -        final float[] ux={.26f,.895f,.89f,.86f,.72f},uy={.56f,.27f,.625f,.90f,.235f};
+          -        final float sx=a[0]+a[2]*(mirror==1?1-ux[pose]:ux[pose]),sy=a[1]+a[3]*uy[pose];
+          -        if(aim106[pose][mirror]==null||aim106[0][mirror]==null){action.run();return;}
+          +        int mirror=dx<0?1:0;
+          +        int pose=(dy < -Math.abs(dx)*1.8f)?4:dy < -Math.abs(dx)*.45f?1:dy>Math.abs(dx)*.45f?3:2;
+          +        float[] ux={.26f,.895f,.89f,.86f,.72f},uy={.56f,.27f,.625f,.90f,.235f};
+          +        float sx=a[0]+a[2]*(mirror==1?1-ux[pose]:ux[pose]),sy=a[1]+a[3]*uy[pose];
+          +        if(aim106[pose][mirror]==null||aim106[0][mirror]==null)return null;
+                   android.util.DisplayMetrics dm=new android.util.DisplayMetrics();manager.getDefaultDisplay().getRealMetrics(dm);
+          -        float size=Math.max(a[2],a[3]);int margin=Math.round(size*.55f);
+          +        float size=Math.max(a[2],a[3]);int margin=Math.round(size*.60f);
+                   int left=Math.max(0,(int)Math.floor(Math.min(sx,target.x))-margin),top=Math.max(0,(int)Math.floor(Math.min(sy,target.y))-margin);
+                   int right=Math.min(dm.widthPixels,(int)Math.ceil(Math.max(sx,target.x))+margin),bottom=Math.min(dm.heightPixels,(int)Math.ceil(Math.max(sy,target.y))+margin);
+          -        if(right<=left||bottom<=top){action.run();return;}
+          -        MagicBolt106 v=new MagicBolt106(this,paw106,sx-left,sy-top,target.x-left,target.y-top,size);
+          -        try{manager.addView(v,visualParams106(left,top,right-left,bottom-top));directedBolt106=v;}
+          -        catch(RuntimeException ex){action.run();return;}
+          -        directedCasting106=true;int serial=directedSerial106;
+          -        cat.setCompoundDrawables(aim106[0][mirror],null,null,null);
+          -        handler.postDelayed(()->{if(serial==directedSerial106&&directedCasting106&&active.getAsBoolean())cat.setCompoundDrawables(aim106[pose][mirror],null,null,null);},MagicBolt106.WINDUP_MS);
+          +        return right<=left||bottom<=top?null:new SpellGeometry200(sx,sy,target.x,target.y,size,pose,mirror,left,top,right,bottom);
+          +    }
+          +    private boolean boltEffect200(SpellGeometry200 g,int mode,int duration){
+          +        // Limit the impact-only window to the small burst instead of the
+          +        // entire screen-spanning flight rectangle.
+          +        int l=g.left,t=g.top,r=g.right,b=g.bottom;
+          +        if(mode==MagicBolt106.IMPACT){
+          +            int margin=Math.round(g.size*.60f);
+          +            l=Math.max(l,Math.round(g.tx)-margin);t=Math.max(t,Math.round(g.ty)-margin);
+          +            r=Math.min(r,Math.round(g.tx)+margin);b=Math.min(b,Math.round(g.ty)+margin);
+          +        }
+          +        if(r<=l||b<=t)return false;
+          +        WindowManager.LayoutParams p=visualParams106(l,t,r-l,b-t);
+          +        p.alpha=mode==MagicBolt106.FLIGHT?.60f:1f;
+          +        return showEffect200(new MagicBolt106(this,paw106,g.sx-l,g.sy-t,g.tx-l,g.ty-t,g.size,mode),p,duration);
+          +    }
+          +    private void aimSpell200(SpellGeometry200 g,int serial){
+          +        stopIdleWand200();directedCasting106=true;
+          +        cat.setCompoundDrawables(aim106[0][g.mirror],null,null,null);
+                   handler.postDelayed(()->{
+          -            if(!active.getAsBoolean()||destroyed||userPaused)return;
+          -            if(serial!=directedSerial106||!scope.same(ScreenCaptureService.adScope())||!safeRevealPoint(target)){
+          -                clearDirected106();DiagnosticReport.event("Directed spell action withheld: game scope or target changed");invalid.run();return;
+          -            }
+          +            if(serial==directedSerial106&&directedCasting106&&!destroyed&&!userPaused&&!helpWaiting)
+          +                cat.setCompoundDrawables(aim106[g.pose][g.mirror],null,null,null);
+          +        },MagicBolt106.WINDUP_MS);
+          +    }
+          +    private void castTarget106(AdExitRules.Target target,java.util.function.BooleanSupplier active,
+          +            boolean immediate,VisualDispatch200 action,Runnable invalid){
+          +        if(!active.getAsBoolean()||destroyed||userPaused)return;
+          +        clearDirected106();
+          +        if(!removeEffectWindow200()){DiagnosticReport.event("Spell withheld: previous effect window still attached");invalid.run();return;}
+          +        if(casting104&&!regularCast105){
+          +            // Preserve the powerful spell's complete sequence. It cannot
+          +            // delay a verified control; dispatch without another effect.
+          +            DiagnosticReport.event("Verified "+target.label+" dispatch during strong spell (no new window)");
+          +            action.run(ok->{});return;
+          +        }
+          +        if(cat==null||cat.getVisibility()!=View.VISIBLE){action.run(ok->{});return;}
+          +        showWand104();adMode106=true;
+          +        final SpellGeometry200 g=spellGeometry200(target);
+          +        final AdExitRules.Scope scope=ScreenCaptureService.adScope();
+          +        final int serial=directedSerial106;
+          +        final boolean[] callback={false};
+          +        java.util.function.Consumer<Boolean> finish=ok->{
+          +            if(callback[0])return;callback[0]=true;
+          +            DiagnosticReport.event("Spell action callback "+target.label+": "+(ok?"completed/submitted":"rejected/cancelled")+"; not proof of ad exit");
+          +            if(serial!=directedSerial106||destroyed||userPaused||!active.getAsBoolean())return;
+          +            if(!ok||g==null||!AutoPlaceService.gameVisible()||cat.getVisibility()!=View.VISIBLE){
+          +                clearDirected106();resumeIdleWand200();return;
+          +            }
+          +            int mode=immediate?MagicBolt106.FULL:MagicBolt106.IMPACT;
+          +            int duration=immediate?MagicBolt106.TAP_MS+MagicBolt106.IMPACT_MS:MagicBolt106.IMPACT_MS;
+          +            if(immediate)aimSpell200(g,serial);
+                       if(effects104!=null)effects104.play(UiEffects104.ZAP);
+          -            DiagnosticReport.event("Directed paw spell impact at "+target.x+","+target.y);
+          -            action.run();
+          +            if(boltEffect200(g,mode,duration)){
+          +                DiagnosticReport.event("Paw impact visual after action "+target.label);
+          +                cleanupVisual200(serial,duration,true);
+          +            }else{clearDirected106();resumeIdleWand200();}
+          +        };
+          +        if(immediate||g==null||scope==null){
+          +            // Scope-sensitive/ephemeral exits keep the proven v1.05 route:
+          +            // no application overlay window is created before real dispatch.
+          +            DiagnosticReport.event("Overlay-free immediate dispatch "+target.label+" @ "+target.x+","+target.y);
+          +            action.run(finish);return;
+          +        }
+          +        if(!boltEffect200(g,MagicBolt106.FLIGHT,MagicBolt106.TAP_MS)){
+          +            // The visual itself is optional. No unsafe fallback if a window remains.
+          +            if(!removeEffectWindow200()){invalid.run();return;}
+          +            DiagnosticReport.event("Flight unavailable; using original dispatch");
+          +            action.run(finish);return;
+          +        }
+          +        aimSpell200(g,serial);
+          +        DiagnosticReport.event("Spell flight started "+target.label);
+          +        handler.postDelayed(()->{
+          +            if(serial!=directedSerial106||destroyed||userPaused||!active.getAsBoolean())return;
+          +            boolean cleared=removeEffectWindow200();
+          +            DiagnosticReport.event("Spell flight removed before dispatch: "+cleared);
+          +            handler.postDelayed(()->{
+          +                if(serial!=directedSerial106||destroyed||userPaused||!active.getAsBoolean())return;
+          +                AdExitRules.Scope live=ScreenCaptureService.adScope();
+          +                boolean mapping=ScreenCaptureService.uiActionsAllowed();
+          +                String reason=SpellAction200.withheld(true,true,cleared&&directedBolt106==null,
+          +                    scope.same(live),mapping,mapping&&safeRevealPoint(target));
+          +                if(reason!=null){
+          +                    dispatchFirst200=true;clearDirected106();resumeIdleWand200();
+          +                    DiagnosticReport.event("Spell action withheld: "+reason+"; fresh observation required; later exits use overlay-free dispatch");
+          +                    invalid.run();return;
+          +                }
+          +                DiagnosticReport.event("Overlay-free post-flight dispatch "+target.label+" @ "+target.x+","+target.y);
+          +                action.run(finish);
+          +            },SpellAction200.WINDOW_SETTLE_MS);
+                   },MagicBolt106.TAP_MS);
+          -        directedCleanup106=()->{
+          -            if(serial!=directedSerial106)return;
+          -            directedCleanup106=null;clearDirected106();
+          -            if(wandShowing104&&cat!=null&&adMode106)cat.setCompoundDrawables(wandReady104,null,null,null);
+          -            else if(cat!=null&&currentCatResource==0)setCatState(R.drawable.cat_scanning);
+          +    }
+          +    private boolean showNavigationPaw200(float x,float y,float from,float to,int duration){
+          +        int[] art=artRect106();if(art==null||paw106==null)return false;
+          +        android.util.DisplayMetrics dm=new android.util.DisplayMetrics();manager.getDefaultDisplay().getRealMetrics(dm);
+          +        float size=Math.max(art[2],art[3])*.42f;int margin=Math.round(size*.75f);
+          +        int l=Math.max(0,Math.round(x)-margin),t=Math.max(0,Math.round(y)-margin);
+          +        int r=Math.min(dm.widthPixels,Math.round(x)+margin),b=Math.min(dm.heightPixels,Math.round(y)+margin);
+          +        if(r<=l||b<=t)return false;
+          +        WindowManager.LayoutParams p=visualParams106(l,t,r-l,b-t);
+          +        p.alpha=from==0?.60f:.95f;
+          +        return showEffect200(new NavigationPaw200(this,paw106,x-l,y-t,size,from,to,duration),p,duration);
+          +    }
+          +    private void navigationTap200(float x,float y,java.util.function.BooleanSupplier active,
+          +            Runnable beforeTap,java.util.function.Consumer<Boolean> result,Runnable invalid){
+          +        navigationPaw200(x,y,active,finished->{
+          +            beforeTap.run();
+          +            if(!AutoPlaceService.tapOnce(x,y,ok->{finished.accept(ok);result.accept(ok);})) {
+          +                finished.accept(false);result.accept(false);
+          +            }
+          +        },invalid);
+          +    }
+          +    private void navigationPaw200(float x,float y,java.util.function.BooleanSupplier active,VisualDispatch200 action,Runnable invalid){
+          +        if(!active.getAsBoolean()||destroyed||userPaused)return;
+          +        clearDirected106();
+          +        if(!removeEffectWindow200()){invalid.run();return;}
+          +        AdExitRules.Scope scope=ScreenCaptureService.adScope();
+          +        int serial=directedSerial106;
+          +        boolean animated=cat!=null&&cat.getVisibility()==View.VISIBLE&&paw106!=null&&!casting104;
+          +        boolean firstHalf=animated&&!navigationDirect200&&scope!=null&&showNavigationPaw200(x,y,0,180,SpellAction200.NAV_HALF_MS);
+          +        if(!firstHalf&&!removeEffectWindow200()){invalid.run();return;}
+          +        java.util.function.Consumer<Boolean> completed=ok->{
+          +            if(!ok||!animated||serial!=directedSerial106||destroyed||userPaused||
+          +                !active.getAsBoolean()||!AutoPlaceService.gameVisible())return;
+          +            int duration=firstHalf?SpellAction200.NAV_HALF_MS:2*SpellAction200.NAV_HALF_MS;
+          +            if(showNavigationPaw200(x,y,firstHalf?180:0,360,duration))cleanupVisual200(serial,duration,false);
+                   };
+          -        handler.postDelayed(directedCleanup106,MagicBolt106.TAP_MS+MagicBolt106.IMPACT_MS+20);
+          +        if(!firstHalf){action.run(completed);return;}
+          +        handler.postDelayed(()->{
+          +            if(serial!=directedSerial106||destroyed||userPaused||!active.getAsBoolean())return;
+          +            boolean clear=removeEffectWindow200();
+          +            handler.postDelayed(()->{
+          +                if(serial!=directedSerial106||destroyed||userPaused||!active.getAsBoolean())return;
+          +                if(!clear||!scope.same(ScreenCaptureService.adScope())||!ScreenCaptureService.uiActionsAllowed()){
+          +                    navigationDirect200=true;
+          +                    DiagnosticReport.event("Navigation paw withheld: effect window/capture scope not stable; requesting new screen without pre-touch animation");
+          +                    invalid.run();return;
+          +                }
+          +                DiagnosticReport.event("Navigation paw midpoint: overlay removed before dispatch");
+          +                action.run(completed);
+          +            },SpellAction200.WINDOW_SETTLE_MS);
+          +        },SpellAction200.NAV_HALF_MS);
+               }
+               private void preloadWand104(){
+                   if(Build.VERSION.SDK_INT<28)return;
+          @@ -2371,7 +2569,7 @@
+                   }catch(RuntimeException ignored){bolt105=null;}
+               }
+               private void stopWand104(){
+          -        clearDirected106();
+          +        clearDirected106();stopIdleWand200();
+                   if(zapRelease105!=null){handler.removeCallbacks(zapRelease105);zapRelease105=null;}
+                   clearBolt105();
+                   pendingCatState105=0;regularCast105=false;
+          @@ -2388,10 +2586,11 @@
+                   for(android.graphics.drawable.Drawable d:cat.getCompoundDrawables())
+                       if(d instanceof android.graphics.drawable.Animatable)((android.graphics.drawable.Animatable)d).stop();
+                   currentCatResource=0;wandShowing104=true;
+          -        cat.setCompoundDrawables(wandReady104,null,null,null);
+          +        resumeIdleWand200();
+               }
+               private void castSpell104(boolean strong){
+          -        clearDirected106();adMode106=true;
+          +        if(strong&&casting104&&!regularCast105)return;
+          +        clearDirected106();stopIdleWand200();adMode106=true;
+                   // All actual recovery/tap logic continues immediately. Only the
+                   // visual/audio release is synchronized with the wind-up frames.
+                   if(zapRelease105!=null){handler.removeCallbacks(zapRelease105);zapRelease105=null;}
+          @@ -2424,12 +2623,17 @@
+                       wandFinish104=null;casting104=false;regularCast105=false;
+                       int next=pendingCatState105;pendingCatState105=0;
+                       if(next!=0)setCatState(next);
+          -            else if(wandShowing104&&cat!=null)cat.setCompoundDrawables(wandReady104,null,null,null);
+          +            else if(wandShowing104&&cat!=null)resumeIdleWand200();
+                   };
+                   handler.postDelayed(wandFinish104,strong?3040:MagicBolt105.CAST_MS);
+               }
+               private void setCatState(int resource) {
+                   if(resource!=R.drawable.cat_sad)clearTears106();
+          +        if(casting104&&!regularCast105&&watchdogActive()&&!userPaused&&!helpWaiting&&resource!=R.drawable.cat_sad){
+          +            // Do not truncate the 3.04s strong spell when fresh recognition starts the next puzzle.
+          +            if(resource!=R.drawable.cat_scanning||pendingCatState105==0)pendingCatState105=resource;
+          +            return;
+          +        }
+                   if((resource==R.drawable.cat_ready||resource==R.drawable.cat_scanning)&&watchdogActive()&&!userPaused&&!helpWaiting&&
+                       (directedCasting106||adMode106&&DiagnosticReport.likelyAd106())){if(!directedCasting106)showWand104();return;}
+                   if(resource==R.drawable.cat_sad||resource==R.drawable.cat_triumph)adMode106=false;
+          @@ -2657,12 +2861,13 @@
+                   if (bubble.isAttachedToWindow()) manager.updateViewLayout(bubble, bubbleParams);
+               }
+           
+          +    private void removeSolutionVisual200(){
+          +        if(solutionView!=null&&solutionView.isAttachedToWindow())manager.removeView(solutionView);
+          +        solutionView=null;
+          +    }
+               private void hideSolution() {
+          -        if (solutionView != null && solutionView.isAttachedToWindow()) {
+          -            manager.removeView(solutionView);
+          -        }
+          -        solutionView = null;
+          -        if (cat != null) setCatState(R.drawable.cat_ready);
+          +        removeSolutionVisual200();
+          +        if(cat!=null)setCatState(R.drawable.cat_ready);
+               }
+           
+               private void showSolution(BoardAnalyzer.Result board) {
+          @@ -2679,6 +2884,10 @@
+                       scanInProgress=false;
+                       stopContinuous("Could not start automatic placement");
+                       return;
+          +        }
+          +        if(!solutionEnabled(this)){
+          +            setCatState(R.drawable.cat_solved);
+          +            showBubble("Solution overlay is off.");return;
+                   }
+                   solutionView = new SolutionView(this, n, columns,
+                       left, top, side, screenWidth, screenHeight);
+          --- a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+          +++ b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+          @@ -34,6 +34,8 @@
+               static synchronized boolean likelyAd106(){return sessionOpen&&monitoring&&transitions.likelyAd(SystemClock.elapsedRealtime());}
+               static synchronized void lastCat106(){if(sessionOpen&&monitoring)transitions.lastCat(SystemClock.elapsedRealtime());}
+               static synchronized void exitSeen106(){if(sessionOpen&&monitoring)transitions.exitSeen(SystemClock.elapsedRealtime());}
+          +    static synchronized void exitConfirmed200(){if(sessionOpen&&monitoring)transitions.exitConfirmed(SystemClock.elapsedRealtime());}
+          +    static synchronized void exitWithheld200(){if(sessionOpen&&monitoring)transitions.exitWithheld();}
+               private static PerformanceHistory history;
+               private static long lastPerformanceSave=-1;
+               private static PerformanceHistory history(Context context){
+          @@ -103,7 +105,7 @@
+                   if(sessionOpen&&monitoring){
+                       long now=SystemClock.elapsedRealtime();
+                       lastAdAttemptAt=now;lastAdAttemptLabel=label;
+          -            performance.adAttempt(label,now);transitions.exitTap(now);
+          +            performance.adAttempt(label,now);transitions.exitTap(now);event("Ad action dispatch: "+label);
+                   }
+               }
+               static synchronized void adForegroundChanged(String from,int oldWindow,String to,int newWindow){
+          @@ -114,7 +116,7 @@
+                   event("Foreground after ad action "+lastAdAttemptLabel+" ("+elapsed+" ms): "+
+                       from+"/"+oldWindow+" -> "+to+"/"+newWindow);
+               }
+          -    static synchronized void adResult(String label,boolean ok){if(sessionOpen&&monitoring){performance.adResult(label,ok,SystemClock.elapsedRealtime());savePerformance(true);}}
+          +    static synchronized void adResult(String label,boolean ok){if(sessionOpen&&monitoring){performance.adResult(label,ok,SystemClock.elapsedRealtime());event("Ad action callback: "+label+" "+(ok?"completed/submitted":"rejected/cancelled")+"; awaiting verified game state");savePerformance(true);}}
+           
+               static synchronized void trayResult(boolean direct) {
+                   if(sessionOpen && monitoring)screenTimings.trayResult(direct);
+          --- a/app/src/main/java/com/meowdoku/helper/MagicBolt106.java
+          +++ b/app/src/main/java/com/meowdoku/helper/MagicBolt106.java
+          @@ -5,15 +5,18 @@
+           import android.os.SystemClock;
+           import android.view.View;
+           
+          -/** Short-lived, non-touchable effect. Coordinates are local to its bounded window. */
+          +/** Flight and impact are separate windows. Impact is created only after the
+          + * real dispatch callback, not while Android is processing the touch. */
+           final class MagicBolt106 extends View {
+          -    static final int WINDUP_MS=65, FLIGHT_MS=165, IMPACT_MS=360, TAP_MS=WINDUP_MS+FLIGHT_MS;
+          +    static final int WINDUP_MS=65, FLIGHT_MS=165, IMPACT_MS=500, TAP_MS=WINDUP_MS+FLIGHT_MS;
+          +    static final int FLIGHT=0,IMPACT=1,FULL=2;
+               private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.FILTER_BITMAP_FLAG);
+               private final Bitmap paw;
+               private final float sx,sy,tx,ty,size;
+          +    private final int mode;
+               private final long started=SystemClock.uptimeMillis();
+          -    MagicBolt106(Context context,Bitmap paw,float sx,float sy,float tx,float ty,float size){
+          -        super(context);this.paw=paw;this.sx=sx;this.sy=sy;this.tx=tx;this.ty=ty;this.size=size;
+          +    MagicBolt106(Context context,Bitmap paw,float sx,float sy,float tx,float ty,float size,int mode){
+          +        super(context);this.paw=paw;this.sx=sx;this.sy=sy;this.tx=tx;this.ty=ty;this.size=size;this.mode=mode;
+                   setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+               }
+               private void line(Canvas c,Path path,float width,float alpha){
+          @@ -23,10 +26,11 @@
+                   for(int i=0;i<colors.length;i++){paint.setColor(((int)(255*alpha)<<24)|colors[i]);paint.setStrokeWidth(Math.max(1,width*widths[i]));c.drawPath(path,paint);}
+               }
+               @Override protected void onDraw(Canvas c){
+          -        float age=SystemClock.uptimeMillis()-started;
+          +        float elapsed=SystemClock.uptimeMillis()-started;
+          +        float age=elapsed+(mode==IMPACT?TAP_MS:0);
+                   float q=Math.max(0,Math.min(1,(age-WINDUP_MS)/FLIGHT_MS)),r=size*.48f;
+                   float width=Math.max(2,size*.037f);
+          -        if(age<TAP_MS){
+          +        if(age<TAP_MS&&mode!=IMPACT){
+                       float dx=tx-sx,dy=ty-sy,len=(float)Math.hypot(dx,dy),nx=len==0?0:-dy/len,ny=len==0?0:dx/len;
+                       paint.setStyle(Paint.Style.FILL);paint.setColor(0xBBFFECAA);c.drawCircle(sx,sy,size*.065f*(.7f+q),paint);
+                       if(q>0){
+          @@ -39,29 +43,32 @@
+                           }
+                           line(c,path,width,1);
+                       }
+          -        }else if(age<TAP_MS+IMPACT_MS){
+          +        }else if(mode!=FLIGHT&&age<TAP_MS+IMPACT_MS){
+                       float a=(age-TAP_MS)/IMPACT_MS,fade=Math.min(1,(1-a)*2.8f);
+          +            float w=size*(.37f+.13f*(float)Math.sin(Math.PI*a)),h=paw==null?w:w*paw.getHeight()/paw.getWidth();
+                       paint.setStyle(Paint.Style.FILL);
+                       paint.setColor(((int)(80*fade)<<24)|0x9BD9FF);c.drawCircle(tx,ty,r*(.35f+a*.65f),paint);
+                       for(int i=0;i<12;i++){
+                           double theta=i*Math.PI/6+.13,theta2=theta+((i%2==0)?1:-1)*.16;
+          -                float start=r*.31f,end=r*(.55f+.45f*a);
+          +                // Start near the outer footprint of the pad; rays grow OUTWARD.
+          +                float start=(float)Math.hypot(w*.49f*Math.cos(theta),h*.49f*Math.sin(theta));
+          +                float end=Math.max(start+size*.075f,r*(.68f+.32f*a));
+          +                float delta=end-start;
+                           Path branch=new Path();
+                           branch.moveTo(tx+(float)Math.cos(theta)*start,ty+(float)Math.sin(theta)*start);
+          -                branch.lineTo(tx+(float)Math.cos(theta2)*end*.69f,ty+(float)Math.sin(theta2)*end*.69f);
+          -                branch.lineTo(tx+(float)Math.cos(theta)*end*.82f,ty+(float)Math.sin(theta)*end*.82f);
+          +                branch.lineTo(tx+(float)Math.cos(theta2)*(start+delta*.35f),ty+(float)Math.sin(theta2)*(start+delta*.35f));
+          +                branch.lineTo(tx+(float)Math.cos(theta)*(start+delta*.65f),ty+(float)Math.sin(theta)*(start+delta*.65f));
+                           branch.lineTo(tx+(float)Math.cos(theta2)*end,ty+(float)Math.sin(theta2)*end);
+          -                line(c,branch,width*.62f,fade);
+          +                line(c,branch,width*.75f,fade);
+                           paint.setStyle(Paint.Style.FILL);paint.setColor(((int)(255*fade)<<24)|0xFFDB73);
+          -                c.drawCircle(tx+(float)Math.cos(theta)*end,ty+(float)Math.sin(theta)*end,Math.max(1,size*.017f),paint);
+          +                c.drawCircle(tx+(float)Math.cos(theta2)*end,ty+(float)Math.sin(theta2)*end,Math.max(1,size*.017f),paint);
+                       }
+                       if(paw!=null){
+          -                float w=size*(.37f+.13f*(float)Math.sin(Math.PI*a)),h=w*paw.getHeight()/paw.getWidth();
+                           paint.setStyle(Paint.Style.FILL);paint.setColor(Color.WHITE);paint.setAlpha((int)(255*fade));
+                           c.drawBitmap(paw,null,new RectF(tx-w/2,ty-h/2,tx+w/2,ty+h/2),paint);
+                           paint.setAlpha(255);
+                       }
+                   }
+          -        if(age<TAP_MS+IMPACT_MS)postInvalidateOnAnimation();
+          +        if(age<(mode==FLIGHT?TAP_MS:TAP_MS+IMPACT_MS))postInvalidateOnAnimation();
+               }
+           }
+          --- a/app/src/main/java/com/meowdoku/helper/MainActivity.java
+          +++ b/app/src/main/java/com/meowdoku/helper/MainActivity.java
+          @@ -18,7 +18,7 @@
+               private static final int INK=0xff201813, PANEL=0xff36281f, PANEL2=0xff2c231d,
+                   GOLD=0xffe8c483, PALE=0xffffedcf, MUTED=0xffd3bea3, GOOD=0xffabdfaa, ALERT=0xffffbb9f;
+               private TextView best, current, lifetime, catStatus, readingStatus, reportCount, recordDetail;
+          -    private TextView catLabel,readingLabel,accessLabel,accessStatus,streakLabel;
+          +    private TextView catLabel,solutionLabel,solutionStatus,readingLabel,accessLabel,accessStatus,streakLabel;
+               private ProgressBar goalBar;
+               private long displayedBest=-1;
+               private Boolean lastAccessibilityConnection;
+          @@ -44,9 +44,11 @@
+                       updateText(streakLabel,streak.displayLabel());
+                       updateText(lifetime,String.valueOf(VerificationStatistics.get(MainActivity.this).lifetimePuzzles()));
+                       boolean cat=CatOverlayService.overlayActive();
+          -            updateText(catLabel,cat?"Floating cat":"Enable floating cat");
+          -            updateText(catStatus,cat?"ACTIVE · Tap to manage":Settings.canDrawOverlays(MainActivity.this)?"OFF · Tap to enable":"Permission required");
+          +            updateText(catStatus,cat?"ON":Settings.canDrawOverlays(MainActivity.this)?"OFF":"Permission required");
+                       if(catStatus.getCurrentTextColor()!=(cat?GOOD:MUTED))catStatus.setTextColor(cat?GOOD:MUTED);
+          +            boolean solution=CatOverlayService.solutionEnabled(MainActivity.this);
+          +            updateText(solutionStatus,solution?"ON":"OFF");
+          +            if(solutionStatus.getCurrentTextColor()!=(solution?GOOD:MUTED))solutionStatus.setTextColor(solution?GOOD:MUTED);
+                       int state=ScreenCaptureService.captureState();
+                       updateText(readingLabel,state==2?"Screen reading":"Enable screen reading");
+                       updateText(readingStatus,state==2?"READY":state==1?"Testing capture…":"OFF · Tap to enable");
+          @@ -168,8 +170,17 @@
+                   streakLabel=metric(stats,"LAST STREAK",current,0);metric(stats,"TRACKED LIFETIME",lifetime,1);
+                   put(dashboard,stats,1.25f);
+           
+          -        catLabel=label("Enable floating cat",18,PALE,true,Gravity.START);catStatus=label("Checking…",12,MUTED,false,Gravity.START);
+          -        put(dashboard,action(0,catLabel,catStatus,()->manageCat()),.92f);
+          +        LinearLayout toggles=row();
+          +        catLabel=label("Floating cat",15,PALE,true,Gravity.START);catStatus=label("OFF",12,MUTED,true,Gravity.START);
+          +        solutionLabel=label("Solution overlay",15,PALE,true,Gravity.START);
+          +        solutionStatus=label(CatOverlayService.solutionEnabled(this)?"ON":"OFF",12,MUTED,true,Gravity.START);
+          +        halfToggle(toggles,0,catLabel,catStatus,this::manageCat,0);
+          +        halfToggle(toggles,6,solutionLabel,solutionStatus,()->{
+          +            CatOverlayService.toggleSolution(this);
+          +            boolean enabled=CatOverlayService.solutionEnabled(this);
+          +            updateText(solutionStatus,enabled?"ON":"OFF");solutionStatus.setTextColor(enabled?GOOD:MUTED);
+          +        },1);
+          +        put(dashboard,toggles,.92f);
+                   readingLabel=label("Enable screen reading",18,PALE,true,Gravity.START);readingStatus=label("Checking…",12,MUTED,false,Gravity.START);
+                   put(dashboard,action(1,readingLabel,readingStatus,()->enableCapture()),.92f);
+                   accessLabel=label("Accessibility",18,PALE,true,Gravity.START);accessStatus=label("Checking…",12,MUTED,false,Gravity.START);
+          @@ -298,14 +309,22 @@
+                   c.addView(label(name,15,PALE,true,Gravity.CENTER),new LinearLayout.LayoutParams(-1,0,.8f));
+                   c.addView(sub,new LinearLayout.LayoutParams(-1,0,.65f));c.setFocusable(true);c.setOnClickListener(v->task.run());
+               }
+          +    private void halfToggle(LinearLayout host,int icon,TextView title,TextView status,Runnable task,int index){
+          +        LinearLayout l=row();l.setGravity(Gravity.CENTER_VERTICAL);l.setPadding(dp(8),dp(4),dp(7),dp(4));
+          +        l.setBackground(ripple(PANEL2,0xff735637,15));
+          +        LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,-1,1);
+          +        if(index==0)p.rightMargin=dp(4);else p.leftMargin=dp(4);host.addView(l,p);
+          +        l.addView(new DashboardIcon(this,icon,GOLD),new LinearLayout.LayoutParams(dp(29),dp(29)));
+          +        LinearLayout words=column();words.setPadding(dp(7),0,0,0);
+          +        l.addView(words,new LinearLayout.LayoutParams(0,-1,1));
+          +        title.setAutoSizeTextTypeUniformWithConfiguration(11,15,1,android.util.TypedValue.COMPLEX_UNIT_SP);
+          +        words.addView(title,new LinearLayout.LayoutParams(-1,0,1.1f));
+          +        words.addView(status,new LinearLayout.LayoutParams(-1,0,.9f));
+          +        l.setFocusable(true);l.setOnClickListener(v->task.run());
+          +    }
+               private void manageCat(){
+                   if(CatOverlayService.overlayActive()){
+          -            ThemedDialogs.show(this,"Floating detective",null,
+          -                ThemedDialogs.action("Hide solution overlay","Keep the floating detective active",0,GOLD,()->{
+          -                    Intent cmd=new Intent("com.meowdoku.helper.HIDE_SOLUTION");cmd.setPackage(getPackageName());sendBroadcast(cmd);
+          -                }),
+          -                ThemedDialogs.action("Stop floating cat","End the current overlay session",1,ThemedDialogs.RED,()->stopService(new Intent(this,CatOverlayService.class))));
+          -            return;
+          +            stopService(new Intent(this,CatOverlayService.class));return;
+                   }
+                   if(!Settings.canDrawOverlays(this)){startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,Uri.parse("package:"+getPackageName())));return;}
+                   CatOverlayService.revealCatOnDashboard();startService(new Intent(this,CatOverlayService.class));toast("Cat enabled. Open Meowdoku and tap Start.");
+          @@ -404,6 +423,7 @@
+                       else if(type==1){p.setStyle(Paint.Style.STROKE);for(int x:new int[]{-1,1})for(int y:new int[]{-1,1}){c.drawLine(x*18,y*18,x*9,y*18,p);c.drawLine(x*18,y*18,x*18,y*9,p);}c.drawCircle(0,0,6,p);}
+                       else if(type==2){Path path=new Path();path.moveTo(-10,-16);path.lineTo(17,0);path.lineTo(-10,16);path.close();c.drawPath(path,p);}
+                       else if(type==3){p.setStyle(Paint.Style.STROKE);c.drawRoundRect(-15,-18,15,18,4,4,p);for(int y=-7;y<=9;y+=8)c.drawLine(-8,y,8,y,p);}
+          +            else if(type==6){p.setStyle(Paint.Style.STROKE);p.setStrokeWidth(2.6f);c.drawRoundRect(-17,-17,17,17,4,4,p);for(int i:new int[]{-6,6}){c.drawLine(i,-17,i,17,p);c.drawLine(-17,i,17,i,p);}p.setStyle(Paint.Style.FILL);c.drawCircle(0,0,3.5f,p);}
+                       else if(type==5){c.drawCircle(0,-15,5,p);p.setStyle(Paint.Style.STROKE);c.drawLine(-17,-5,17,-5,p);c.drawLine(0,-5,0,6,p);c.drawLine(0,6,-9,19,p);c.drawLine(0,6,9,19,p);}
+                       else{c.drawRoundRect(-17,1,-8,17,2,2,p);c.drawRoundRect(-4,-8,5,17,2,2,p);c.drawRoundRect(9,-18,18,17,2,2,p);}
+                       c.restore();
+          --- a/app/src/main/java/com/meowdoku/helper/TransitionTiming106.java
+          +++ b/app/src/main/java/com/meowdoku/helper/TransitionTiming106.java
+          @@ -5,7 +5,7 @@
+           /** Observed transitions only. Learned timings change animation, never authorize taps. */
+           final class TransitionTiming106 {
+               private final Map<String,ArrayDeque<Long>> recent=new LinkedHashMap<>();
+          -    private long lastCat=-1,leader=-1,prompt=-1,continued=-1,celebration=-1,loading=-1,ad=-1,exit=-1,unknown=-1;
+          +    private long lastCat=-1,leader=-1,prompt=-1,continued=-1,celebration=-1,loading=-1,ad=-1,exit=-1,confirmed=-1,unknown=-1;
+               private ScreenStateTiming.State state=ScreenStateTiming.State.IDLE;
+               private void sample(String label,long start,long end){
+                   if(start<0||end<start||end-start>120000)return;
+          @@ -25,7 +25,12 @@
+               void ready(long now){if(loading>=0){sample("Tray loading -> ready",loading,now);loading=-1;}}
+               void loading(long now){if(loading<0)loading=now;}
+               void exitSeen(long now){if(ad>=0&&exit<0){exit=now;sample("Ad recognized -> exit candidate",ad,now);}}
+          -    void exitTap(long now){sample("Exit candidate -> authorized action",exit,now);exit=-1;}
+          +    void exitConfirmed(long now){confirmed=now;}
+          +    void exitWithheld(){confirmed=-1;}
+          +    void exitTap(long now){
+          +        sample("Exit candidate -> authorized action",exit,now);exit=-1;
+          +        sample("Exit confirmation -> actual dispatch",confirmed,now);confirmed=-1;
+          +    }
+               void state(ScreenStateTiming.State next,long now){
+                   if(next==state)return;
+                   if(next==ScreenStateTiming.State.UNKNOWN)unknown=now;
+          @@ -34,14 +39,14 @@
+                           sample("Normal unknown transition",unknown,now);
+                       unknown=-1;
+                   }
+          -        if(next==ScreenStateTiming.State.AD&&ad<0){ad=now;exit=-1;}
+          +        if(next==ScreenStateTiming.State.AD&&ad<0){ad=now;exit=-1;confirmed=-1;}
+                   if(next==ScreenStateTiming.State.PUZZLE||next==ScreenStateTiming.State.LOADING||next==ScreenStateTiming.State.AD){
+                       if(celebration>=0){sample("Celebration -> next board/ad",celebration,now);celebration=-1;}
+          -            if(next!=ScreenStateTiming.State.AD&&ad>=0){sample("Ad recognized -> game returned",ad,now);ad=-1;exit=-1;}
+          +            if(next!=ScreenStateTiming.State.AD&&ad>=0){sample("Ad recognized -> game returned",ad,now);ad=-1;exit=-1;confirmed=-1;}
+                       if(next!=ScreenStateTiming.State.AD){leader=prompt=continued=-1;}
+                   }
+                   if(next==ScreenStateTiming.State.IDLE||next==ScreenStateTiming.State.CAPTURE_WAIT||next==ScreenStateTiming.State.WARNING){
+          -            lastCat=leader=prompt=continued=celebration=loading=ad=exit=unknown=-1;
+          +            lastCat=leader=prompt=continued=celebration=loading=ad=exit=confirmed=unknown=-1;
+                   }
+                   state=next;
+               }
+          --- /dev/null
+          +++ b/app/src/main/java/com/meowdoku/helper/NavigationPaw200.java
+          @@ -0,0 +1,29 @@
+          +package com.meowdoku.helper;
+          +import android.content.Context;
+          +import android.graphics.*;
+          +import android.os.SystemClock;
+          +import android.view.View;
+          +
+          +/** Two independently rendered halves; no window covers the target during touch. */
+          +final class NavigationPaw200 extends View {
+          +    private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.FILTER_BITMAP_FLAG);
+          +    private final Bitmap paw;
+          +    private final float x,y,size,from,to;
+          +    private final int duration;
+          +    private final long start=SystemClock.uptimeMillis();
+          +    NavigationPaw200(Context c,Bitmap paw,float x,float y,float size,float from,float to,int duration){
+          +        super(c);this.paw=paw;this.x=x;this.y=y;this.size=size;this.from=from;this.to=to;this.duration=duration;
+          +        setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+          +    }
+          +    @Override protected void onDraw(Canvas c){
+          +        float t=Math.min(1,Math.max(0,(SystemClock.uptimeMillis()-start)/(float)duration));
+          +        float rotation=from+(to-from)*t;
+          +        float fade=Math.min(1,Math.min((rotation/55f),(360-rotation)/55f));
+          +        float w=size*(.86f+.14f*(float)Math.sin(Math.PI*rotation/360)),h=w*paw.getHeight()/paw.getWidth();
+          +        c.save();c.translate(x,y);c.rotate(rotation);
+          +        paint.setAlpha(Math.max(0,Math.min(255,Math.round(255*fade))));
+          +        c.drawBitmap(paw,null,new RectF(-w/2,-h/2,w/2,h/2),paint);
+          +        c.restore();
+          +        if(t<1)postInvalidateOnAnimation();
+          +    }
+          +}
+          --- /dev/null
+          +++ b/app/src/main/java/com/meowdoku/helper/SpellAction200.java
+          @@ -0,0 +1,20 @@
+          +package com.meowdoku.helper;
+          +
+          +/** Drawing must never authorize a gesture. The existing target gate does that.
+          + * Time-sensitive and scoped controls retain the pre-animation dispatch route. */
+          +final class SpellAction200 {
+          +    static final long WINDOW_SETTLE_MS=32L;
+          +    static final int NAV_HALF_MS=100;
+          +    static boolean dispatchFirst(boolean priorInterference,boolean scoped,boolean close,boolean fast,boolean rapid){
+          +        return priorInterference||scoped||close||fast||rapid;
+          +    }
+          +    static String withheld(boolean active,boolean serial,boolean clear,boolean sameScope,boolean mapping,boolean point){
+          +        if(!active)return "run ended or paused";
+          +        if(!serial)return "visual generation replaced";
+          +        if(!clear)return "effect window still attached";
+          +        if(!sameScope)return "foreground/capture epoch or window changed";
+          +        if(!mapping)return "screen capture mapping not ready";
+          +        if(!point)return "target outside current game bounds or under Kitty";
+          +        return null;
+          +    }
+          +}
+          --- /dev/null
+          +++ b/tests/SpellAction200Test.java
+          @@ -0,0 +1,35 @@
+          +package com.meowdoku.helper;
+          +public final class SpellAction200Test {
+          +    private static void check(boolean b,String why){if(!b)throw new AssertionError(why);}
+          +    public static void main(String[] args){
+          +        check(SpellAction200.dispatchFirst(false,true,false,false,false),"Scoped Reddit close has no pre-dispatch window");
+          +        check(SpellAction200.dispatchFirst(false,false,true,false,false),"Close pill dispatches before animation");
+          +        check(SpellAction200.dispatchFirst(false,false,false,true,false),"Short-lived skip is immediate");
+          +        check(SpellAction200.dispatchFirst(false,false,false,false,true),"Rapid playable Next is immediate");
+          +        check(SpellAction200.dispatchFirst(true,false,false,false,false),"Previously blocked animation falls back for session");
+          +        check(!SpellAction200.dispatchFirst(false,false,false,false,false),"Ordinary stable exit permits flight");
+          +        check(SpellAction200.withheld(true,true,true,true,true,true)==null,"Verified clean overlay-free dispatch");
+          +        for(int i=0;i<6;i++){
+          +            boolean[] a={true,true,true,true,true,true};a[i]=false;
+          +            check(SpellAction200.withheld(a[0],a[1],a[2],a[3],a[4],a[5])!=null,"Reject every invalid condition "+i);
+          +        }
+          +        AdExitRules.Target x=new AdExitRules.Target("x",950,110,1000,2200,1);
+          +        AdExitRules.Gate gate=new AdExitRules.Gate();
+          +        check(gate.observe(x)==AdExitRules.Gate.WAIT,"two observations");
+          +        AdExitRules.Gate before=gate.copy200();
+          +        check(gate.observe(x)==AdExitRules.Gate.TAP,"confirmed");
+          +        gate.restoreUndispatched200(before);
+          +        check(!gate.hasTapped(),"withheld animation does not consume bounded tap budget");
+          +        check(gate.observe(x)==AdExitRules.Gate.WAIT,"never reuse old frame after rollback");
+          +        check(gate.observe(x)==AdExitRules.Gate.TAP,"fresh target can dispatch");
+          +        check(gate.observe(x)==AdExitRules.Gate.WAIT,"next retry still requires observation");
+          +        check(gate.observe(x)==AdExitRules.Gate.TAP,"second actual attempt");
+          +        check(gate.observe(x)==AdExitRules.Gate.BLOCKED,"actual action budget still enforced");
+          +        TransitionTiming106 t=new TransitionTiming106();
+          +        t.state(ScreenStateTiming.State.AD,0);
+          +        t.exitSeen(20);t.exitConfirmed(40);t.exitWithheld();
+          +        t.exitConfirmed(100);t.exitTap(105);
+          +        check(t.report().contains("Exit confirmation -> actual dispatch: n=1 avg=5"),t.report());
+          +        System.out.println("v2.0 isolated spell dispatch, full gate rollback and timing tests passed");
+          +    }
+          +}
+          V200PATCH
+          mkdir -p /tmp/meow-v200-tests /tmp/meow-v200-metrics
+          root=app/src/main/java/com/meowdoku/helper
+          javac -d /tmp/meow-v200-tests "$root"/{AdExitRules,AdBackRecovery,PlacementRecovery,PlayableAdFlow,StoreExitRules,HomeScreenRules,SkipNextRules,FastPlayableRules,CaptureFrameRules,CompactAdRules,RapidNextRules,StallWatchdog,CircleSkipRules,ReportNoticeRules,HelpRecoveryRules,FooterCloseRules,PlayablePuzzleExitRules,BoardReadyRules,FirstCatRecovery,FrameRecoveryRules,ExploreNextRules,InMobiRules,KnownPlanRules,AccessibleSkipRules,PuzzleTiming,InfoBadgeRules,StalledAdReveal,PlayoutRevealRules,GoldenFishRules,PlacementSpeedRules,ScreenRecognitionRules,ScreenStateTiming,CatTrayRules,PerformanceDiagnostics,ShoppingCardRules,VideoPillRules,SponsoredCloseRules,WebsiteAdRules,NumericCountdownRules,AdFocusRecovery,LeaderboardRules,RetailCarouselRules,BrowserReturnRules,RecordingRules,PanelAdRules,AdChromeRules,HeaderControls104,PopSelector104,Leaderboard105,TransitionTiming106,SpellAction200}.java tests/*.java
+          for test in tests/*Test.java; do
+            java -Djava.awt.headless=true -cp /tmp/meow-v200-tests com.meowdoku.helper."$(basename "$test" .java)"
+          done
+          javac -d /tmp/meow-v200-metrics tests/metrics/android/content/*.java "$root"/{VerificationStatistics,FirstCatSettings,StreakStatistics,PerformanceHistory,PerformanceDiagnostics,ScreenStateTiming,CatTrayRules,PlacementSpeedRules}.java tests/metrics/{VerificationStatisticsTest,StreakStatisticsTest,PerformanceHistoryTest}.java
+          java -cp /tmp/meow-v200-metrics com.meowdoku.helper.VerificationStatisticsTest
+          java -cp /tmp/meow-v200-metrics com.meowdoku.helper.StreakStatisticsTest
+          java -cp /tmp/meow-v200-metrics com.meowdoku.helper.PerformanceHistoryTest
+
       - name: Build APK
         run: |
           set -euo pipefail
@@ -3535,21 +4512,21 @@ jobs:
           import sys,xml.etree.ElementTree as ET
           root=ET.parse(sys.argv[1]).getroot()
           labels=[v for n in root.iter('node') for v in (n.get('text',''),n.get('content-desc','')) if v]
-          for label in ['Meowdoku Helper','48','0','Enable floating cat','Enable screen reading','Accessibility','Open Meowdoku','Reports','Statistics']:
+          for label in ['Meowdoku Helper','48','0','Floating cat','Solution overlay','Enable screen reading','Accessibility','Open Meowdoku','Reports','Statistics']:
               assert label in labels,(label,labels)
           assert 'ALL-TIME UNASSISTED RECORD' in ' '.join(labels),labels
           assert not any('recovery controls' in label for label in labels),labels
           assert any('DISCONNECTED' in label for label in labels),labels
           print("Fresh-install dashboard rendered; primary controls and restored record visible.")
           PY
-          "$adb" exec-out screencap -p > "$RUNNER_TEMP/dashboard-v105.png"
+          "$adb" exec-out screencap -p > "$RUNNER_TEMP/dashboard-v200.png"
           for cycle in 1 2 3; do
             "$adb" shell input keyevent KEYCODE_HOME
             sleep 1
             launch
           done
-          "$adb" exec-out screencap -p > "$RUNNER_TEMP/dashboard-resume-v105.png"
-          java -cp /tmp/meow-v105-tests com.meowdoku.helper.DashboardPixels102 "$RUNNER_TEMP/dashboard-v105.png" "$RUNNER_TEMP/dashboard-resume-v105.png"
+          "$adb" exec-out screencap -p > "$RUNNER_TEMP/dashboard-resume-v200.png"
+          java -cp /tmp/meow-v200-tests com.meowdoku.helper.DashboardPixels102 "$RUNNER_TEMP/dashboard-v200.png" "$RUNNER_TEMP/dashboard-resume-v200.png"
           tap_label() {
             "$adb" shell uiautomator dump /sdcard/meow-smoke.xml >/dev/null
             "$adb" pull /sdcard/meow-smoke.xml "$RUNNER_TEMP/meow-smoke.xml" >/dev/null
@@ -3570,23 +4547,49 @@ jobs:
             "$adb" pull /sdcard/meow-smoke.xml "$RUNNER_TEMP/meow-smoke.xml" >/dev/null
             grep -Fq "$1" "$RUNNER_TEMP/meow-smoke.xml"
           }
-          # Exercise the helper's actual themed management dialog on the disposable emulator.
+          # Test independent, immediate controls on a disposable device.
+          assert_toggle() {
+            "$adb" shell uiautomator dump /sdcard/meow-smoke.xml >/dev/null
+            "$adb" pull /sdcard/meow-smoke.xml "$RUNNER_TEMP/meow-smoke.xml" >/dev/null
+            python3 - "$RUNNER_TEMP/meow-smoke.xml" "$1" "$2" <<'PY'
+          import sys,xml.etree.ElementTree as ET
+          root=ET.parse(sys.argv[1]).getroot()
+          title,status=sys.argv[2:]
+          parents={c:p for p in root.iter('node') for c in p}
+          node=next((n for n in root.iter('node') if n.get('text')==title),None)
+          assert node is not None,title
+          while node in parents:
+              node=parents[node]
+              labels=[n.get('text') for n in node.iter('node')]
+              if 'ON' in labels or 'OFF' in labels or 'Permission required' in labels:
+                  assert status in labels,(title,status,labels)
+                  print(title,status);break
+          else: raise AssertionError("Status missing: "+title)
+          assert not any(n.get('text')=='Floating detective' for n in root.iter('node')), "Unwanted management dialog"
+          PY
+          }
           "$adb" shell appops set "$pkg" SYSTEM_ALERT_WINDOW allow
-          tap_label "Enable floating cat"
-          sleep 2
+          sleep 1
+          assert_toggle "Floating cat" "OFF"
+          assert_toggle "Solution overlay" "ON"
           tap_label "Floating cat"
-          assert_label "Floating detective"
-          assert_label "Hide solution overlay"
-          assert_label "Stop floating cat"
-          "$adb" exec-out screencap -p > "$RUNNER_TEMP/floating-dialog-v105.png"
-          tap_label "Stop floating cat"
           sleep 2
-          assert_label "Enable floating cat"
+          assert_toggle "Floating cat" "ON"
+          tap_label "Solution overlay"
+          assert_toggle "Solution overlay" "OFF"
+          assert_toggle "Floating cat" "ON"
+          "$adb" exec-out screencap -p > "$RUNNER_TEMP/floating-toggles-v200.png"
+          tap_label "Solution overlay"
+          assert_toggle "Solution overlay" "ON"
+          tap_label "Floating cat"
+          sleep 2
+          assert_toggle "Floating cat" "OFF"
+          assert_toggle "Solution overlay" "ON"
           tap_label "Statistics"
           assert_label "Detective Statistics"
           assert_label "All time"
           assert_label "48 / 100"
-          "$adb" exec-out screencap -p > "$RUNNER_TEMP/statistics-v105.png"
+          "$adb" exec-out screencap -p > "$RUNNER_TEMP/statistics-v200.png"
           tap_label "Puzzles"
           assert_label "Puzzle sizes"
           tap_label "Ads"
@@ -3604,7 +4607,7 @@ jobs:
           tap_label "Back"
           assert_label "Detective's Case Files"
           if grep -Fq "Generate diagnostic report" "$RUNNER_TEMP/meow-smoke.xml"; then exit 1; fi
-          "$adb" exec-out screencap -p > "$RUNNER_TEMP/case-files-v105.png"
+          "$adb" exec-out screencap -p > "$RUNNER_TEMP/case-files-v200.png"
           tap_label "Saved Reports"
           assert_label "No reports saved"
           tap_label "Back"
@@ -3655,11 +4658,11 @@ jobs:
         with:
           name: dashboard-launch-test
           path: |
-            ${{ runner.temp }}/dashboard-v105.png
-            ${{ runner.temp }}/dashboard-resume-v105.png
-            ${{ runner.temp }}/floating-dialog-v105.png
-            ${{ runner.temp }}/statistics-v105.png
-            ${{ runner.temp }}/case-files-v105.png
+            ${{ runner.temp }}/dashboard-v200.png
+            ${{ runner.temp }}/dashboard-resume-v200.png
+            ${{ runner.temp }}/floating-toggles-v200.png
+            ${{ runner.temp }}/statistics-v200.png
+            ${{ runner.temp }}/case-files-v200.png
 
       - name: Sign APK with permanent key
         env:
