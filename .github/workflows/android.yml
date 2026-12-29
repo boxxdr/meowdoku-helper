@@ -1,4 +1,4 @@
-name: Build Meowdoku Helper 2.1
+name: Build Meowdoku Helper 2.2
 
 on:
   workflow_dispatch:
@@ -4469,6 +4469,479 @@ jobs:
           Path("/tmp/meow-v210-apply.sh").write_text("\n".join(out)+"\n")
           PY210
           bash -e -o pipefail /tmp/meow-v210-apply.sh
+
+      - name: "2.2 synchronized impact, larger paw and silent recognition recovery"
+        run: |
+          set -euo pipefail
+          patch --batch --forward --fuzz=0 -p1 <<'V220PATCH'
+          --- a/app/build.gradle
+          +++ b/app/build.gradle
+          @@ -10,8 +10,8 @@
+                   applicationId 'com.meowdoku.helper'
+                   minSdk 26
+                   targetSdk 35
+          -        versionCode 210
+          -        versionName '2.1'
+          +        versionCode 220
+          +        versionName '2.2'
+                   testInstrumentationRunner 'com.meowdoku.helper.RecordingSmoke'
+               }
+           }
+          --- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+          +++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
+          @@ -255,7 +255,10 @@
+                                   gameWindowId()==window && ScreenCaptureService.freshAdEvidence()!=null) {
+                                   if(!dispatch)return true;
+                                   if(!WebsiteAdRules.accessibleTarget(target))storeSession.armPanel(now());
+          +                        InputFeedback220 feedback=InputFeedback220.current();
+          +                        long inputAt=now();
+                                   boolean clicked=node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+          +                        if(clicked&&feedback!=null){feedback.submitted(inputAt);feedback.completed(now());}
+                                   if(!clicked)storeSession.cancel();
+                                   DiagnosticReport.event("Verified game Close AX action submitted="+clicked);
+                                   return clicked;
+          @@ -473,9 +476,12 @@
+                       .addStroke(new GestureDescription.StrokeDescription(path,0,45)).build();
+                   if(mode==3) a.storeSession.armPanel(now());
+                   else if(storeSkip) a.storeSession.arm(now(),mode==2);
+          +        final InputFeedback220 feedback=InputFeedback220.current();
+          +        final long inputAt=now();
+                   boolean accepted=a.dispatchGesture(gesture,new GestureResultCallback() {
+                       @Override public void onCompleted(GestureDescription d) {
+                           if(token!=a.generation || !a.running) return;
+          +                if(feedback!=null)feedback.completed(now());
+                           completed[0]=true;
+                           a.stopRun();
+                       }
+          @@ -483,6 +489,7 @@
+                           if(token==a.generation) a.stopRun();
+                       }
+                   },a.h);
+          +        if(accepted&&feedback!=null)feedback.submitted(inputAt);
+                   if(!accepted) { if(storeSkip) a.storeSession.cancel(); a.stopRun(); }
+                   return true;
+               }
+          --- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+          +++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
+          @@ -113,6 +113,35 @@
+                       handler.post(()->android.widget.Toast.makeText(this,"Diagnostic watchdog error; use Generate report now",android.widget.Toast.LENGTH_LONG).show());
+                   }
+               }
+          +    private final RecognitionLiveness220 liveness220=new RecognitionLiveness220();
+          +    private void silentRecovery220(){
+          +        boolean running=watchdogActive()&&(continuousRunning||verifyingPlacement)&&!menuHeldRun;
+          +        boolean quiet=!AutoPlaceService.busy()&&!casting104&&visualRemaining200()==0;
+          +        boolean fresh=running&&ScreenCaptureService.freshCapture220();
+          +        long now=android.os.SystemClock.elapsedRealtime();
+          +        if(!liveness220.tick(now,DiagnosticReport.recognitionSerial220(),running,quiet,fresh))return;
+          +        String stage=ScreenCaptureService.restartRecognition220();
+          +        if(stage==null)return;
+          +        // Cancel old scheduling generations; retain the puzzle verification
+          +        // plan, completed-cat evidence and progress watchdog deadline.
+          +        // A new scoped observation is required before every action.
+          +        continuousToken++;verificationToken++;
+          +        clearDirected106();forgetFrameEvidence();
+          +        adGate.forgetPending();homeGate.forgetPending();
+          +        discardScan=false;scanInProgress=false;autoArmed=false;
+          +        DiagnosticReport.silentRestart220(stage);
+          +        if(verifyingPlacement){
+          +            verificationChecks=0;
+          +            scheduleVerification(verificationToken,0);
+          +        }else if(continuousRunning){
+          +            int token=continuousToken;
+          +            if(phase==1||phase==2||phase==3){
+          +                phase=1;transitionTries=0;handler.post(()->checkCompletion(token));
+          +            }else{
+          +                phase=0;handler.post(()->scanNext(token));
+          +            }
+          +        }
+          +    }
+               private final Runnable stallCheck=new Runnable() {
+                   @Override public void run() {
+                       if(destroyed)return;
+          @@ -122,6 +151,7 @@
+                           DiagnosticReport.pendingNotices()>0);
+                       refreshReportNotice();
+                       updateTears106();
+          +            silentRecovery220();
+                       if(watchdogActive()&&AutoPlaceService.gameVisible()&&DiagnosticReport.likelyAd106()&&!directedCasting106&&!casting104){adMode106=true;showWand104();}
+                       handler.postDelayed(this,250);
+                   }
+          @@ -2447,50 +2477,78 @@
+                   final SpellGeometry200 g=spellGeometry200(target);
+                   final AdExitRules.Scope scope=ScreenCaptureService.adScope();
+                   final int serial=directedSerial106;
+          -        final boolean[] callback={false};
+          +        final boolean[] callback={false}, inputCompleted={false};
+                   final long flightStart=android.os.SystemClock.elapsedRealtime();
+          -        final long[] dispatched={-1};
+          +        // Actual gesture completion (or successful accessibility click), not
+          +        // the later ad/redirect/foreground verification callback.
+          +        InputFeedback220 feedback=new InputFeedback220(new InputFeedback220.Listener(){
+          +            @Override public void submitted(long at){
+          +                DiagnosticReport.spellInput220(target.label,at);
+          +                if(!immediate&&g!=null&&scope!=null)DiagnosticReport.spellFlight210(flightStart,at);
+          +            }
+          +            @Override public void completed(long submitted,long completed){
+          +                inputCompleted[0]=true;
+          +                DiagnosticReport.spellTouch220(target.label,submitted,completed);
+          +                if(serial!=directedSerial106||destroyed||userPaused||!active.getAsBoolean())return;
+          +                if(g==null||!AutoPlaceService.gameVisible()||cat.getVisibility()!=View.VISIBLE){
+          +                    clearDirected106();resumeIdleWand200();return;
+          +                }
+          +                int duration=MagicBolt106.IMPACT_MS;
+          +                // Reserve the effect time before the outer callback schedules
+          +                // another probe. No window appears until the input is over.
+          +                visualUntil200=android.os.SystemClock.uptimeMillis()+SpellAction200.IMPACT_AFTER_TOUCH_MS+duration+20;
+          +                handler.postDelayed(()->{
+          +                    if(serial!=directedSerial106||destroyed||userPaused||!active.getAsBoolean())return;
+          +                    if(!AutoPlaceService.gameVisible()||cat.getVisibility()!=View.VISIBLE){
+          +                        clearDirected106();resumeIdleWand200();return;
+          +                    }
+          +                    if(immediate&&!directedCasting106)aimSpell200(g,serial);
+          +                    DiagnosticReport.spellImpact220(target.label,submitted,completed);
+          +                    if(effects104!=null)effects104.play(UiEffects104.IMPACT);
+          +                    if(boltEffect200(g,MagicBolt106.IMPACT,duration))cleanupVisual200(serial,duration,true);
+          +                    else{clearDirected106();resumeIdleWand200();}
+          +                },SpellAction200.IMPACT_AFTER_TOUCH_MS);
+          +            }
+          +        });
+                   java.util.function.Consumer<Boolean> finish=ok->{
+                       if(callback[0])return;callback[0]=true;
+                       DiagnosticReport.event("Spell action callback "+target.label+": "+(ok?"completed/submitted":"rejected/cancelled")+"; not proof of ad exit");
+                       if(serial!=directedSerial106||destroyed||userPaused||!active.getAsBoolean())return;
+          -            if(!ok||g==null||!AutoPlaceService.gameVisible()||cat.getVisibility()!=View.VISIBLE){
+          -                clearDirected106();resumeIdleWand200();return;
+          -            }
+          -            int mode=MagicBolt106.IMPACT;
+          -            int duration=MagicBolt106.IMPACT_MS;
+          -            if(immediate&&!directedCasting106)aimSpell200(g,serial);
+          -            DiagnosticReport.spellImpact210(dispatched[0]);
+          -            if(effects104!=null)effects104.play(UiEffects104.IMPACT);
+          -            if(boltEffect200(g,mode,duration)){
+          -                DiagnosticReport.event("Paw impact visual after action "+target.label);
+          -                cleanupVisual200(serial,duration,true);
+          -            }else{clearDirected106();resumeIdleWand200();}
+          +            if(!ok&&!inputCompleted[0]){clearDirected106();resumeIdleWand200();}
+                   };
+          +        Runnable dispatch=()->InputFeedback220.with(feedback,()->action.run(finish));
+                   if(immediate||g==null||scope==null){
+                       // Ephemeral exits keep the proven v1.05 route:
+                       // no application overlay window is created before real dispatch.
+                       DiagnosticReport.event("Overlay-free immediate dispatch "+target.label+" @ "+target.x+","+target.y);
+                       if(g!=null&&immediate)aimSpell200(g,serial);
+                       if(effects104!=null)effects104.play(UiEffects104.ZAP);
+          -            dispatched[0]=android.os.SystemClock.elapsedRealtime();action.run(finish);return;
+          +            dispatch.run();return;
+                   }
+                   if(!boltEffect200(g,MagicBolt106.FLIGHT,MagicBolt106.TAP_MS)){
+                       // The visual itself is optional. No unsafe fallback if a window remains.
+                       if(!removeEffectWindow200()){invalid.run();return;}
+                       DiagnosticReport.event("Flight unavailable; using original dispatch");
+                       if(effects104!=null)effects104.play(UiEffects104.ZAP);
+          -            dispatched[0]=android.os.SystemClock.elapsedRealtime();action.run(finish);return;
+          +            dispatch.run();return;
+                   }
+                   aimSpell200(g,serial);
+          -        if(effects104!=null){effects104.play(UiEffects104.ZAP);effects104.play(UiEffects104.CRACKLE);}
+          +        if(effects104!=null)effects104.play(UiEffects104.ZAP);
+          +        // The approved 615ms crackle begins when the bolt leaves the wand.
+          +        // It then bridges the overlay-free input window up to the impact.
+          +        handler.postDelayed(()->{
+          +            if(serial==directedSerial106&&!destroyed&&!userPaused&&active.getAsBoolean()&&effects104!=null)
+          +                effects104.play(UiEffects104.CRACKLE);
+          +        },MagicBolt106.WINDUP_MS);
+                   DiagnosticReport.event("Spell flight started "+target.label);
+                   handler.postDelayed(()->{
+          -            if(serial!=directedSerial106||destroyed||userPaused||!active.getAsBoolean())return;
+          +            if(destroyed||userPaused||!active.getAsBoolean())return;
+          +            if(serial!=directedSerial106){dispatchFirst200=true;DiagnosticReport.event("Spell animation replaced before input; rescanning");invalid.run();return;}
+                       boolean cleared=removeEffectWindow200();
+                       DiagnosticReport.event("Spell flight removed before dispatch: "+cleared);
+                       handler.postDelayed(()->{
+          -                if(serial!=directedSerial106||destroyed||userPaused||!active.getAsBoolean())return;
+          +                if(destroyed||userPaused||!active.getAsBoolean())return;
+          +                if(serial!=directedSerial106){dispatchFirst200=true;DiagnosticReport.event("Spell animation replaced during input settle; rescanning");invalid.run();return;}
+                           AdExitRules.Scope live=ScreenCaptureService.adScope();
+                           boolean mapping=ScreenCaptureService.uiActionsAllowed();
+                           String reason=SpellAction200.withheld(true,true,cleared&&directedBolt106==null,
+          @@ -2501,16 +2559,14 @@
+                               invalid.run();return;
+                           }
+                           DiagnosticReport.event("Overlay-free post-flight dispatch "+target.label+" @ "+target.x+","+target.y);
+          -                dispatched[0]=android.os.SystemClock.elapsedRealtime();
+          -                DiagnosticReport.spellFlight210(flightStart,dispatched[0]);
+          -                action.run(finish);
+          +                dispatch.run();
+                       },SpellAction200.WINDOW_SETTLE_MS);
+                   },MagicBolt106.TAP_MS);
+               }
+               private boolean showNavigationPaw200(float x,float y,float from,float to,int duration){
+                   int[] art=artRect106();if(art==null||paw106==null)return false;
+                   android.util.DisplayMetrics dm=new android.util.DisplayMetrics();manager.getDefaultDisplay().getRealMetrics(dm);
+          -        float size=Math.max(art[2],art[3])*.56f;int margin=Math.round(size*.75f);
+          +        float size=Math.max(art[2],art[3])*SpellAction200.NAV_MAX_SCALE;int margin=Math.round(size*.75f);
+                   int l=Math.max(0,Math.round(x)-margin),t=Math.max(0,Math.round(y)-margin);
+                   int r=Math.min(dm.widthPixels,Math.round(x)+margin),b=Math.min(dm.heightPixels,Math.round(y)+margin);
+                   if(r<=l||b<=t)return false;
+          @@ -2543,12 +2599,14 @@
+                       if(showNavigationPaw200(x,y,180,360,duration))cleanupVisual200(serial,duration,false);
+                   };
+                   if(!firstHalf){navigationSound105();action.run(completed);return;}
+          -        handler.postDelayed(()->{if(serial==directedSerial106&&active.getAsBoolean()&&!destroyed&&!userPaused)navigationSound105();},90);
+          +        handler.postDelayed(()->{if(serial==directedSerial106&&active.getAsBoolean()&&!destroyed&&!userPaused)navigationSound105();},SpellAction200.NAV_HALF_MS/2);
+                   handler.postDelayed(()->{
+          -            if(serial!=directedSerial106||destroyed||userPaused||!active.getAsBoolean())return;
+          +            if(destroyed||userPaused||!active.getAsBoolean())return;
+          +            if(serial!=directedSerial106){navigationDirect200=true;DiagnosticReport.event("Navigation animation replaced before input; restarting fresh scan");invalid.run();return;}
+                       boolean clear=removeEffectWindow200();
+                       handler.postDelayed(()->{
+          -                if(serial!=directedSerial106||destroyed||userPaused||!active.getAsBoolean())return;
+          +                if(destroyed||userPaused||!active.getAsBoolean())return;
+          +                if(serial!=directedSerial106){navigationDirect200=true;DiagnosticReport.event("Navigation animation replaced during input settle; restarting fresh scan");invalid.run();return;}
+                           if(!clear||!scope.same(ScreenCaptureService.adScope())||!ScreenCaptureService.uiActionsAllowed()){
+                               navigationDirect200=true;
+                               DiagnosticReport.event("Navigation paw withheld: effect window/capture scope not stable; requesting new screen without pre-touch animation");
+          --- a/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+          +++ b/app/src/main/java/com/meowdoku/helper/DiagnosticReport.java
+          @@ -34,7 +34,29 @@
+               private static Timing210 timing210=new Timing210();
+               static synchronized void perfectTap210(){if(sessionOpen&&monitoring)timing210.rewardTap(SystemClock.elapsedRealtime());event("Perfect reward: dispatching Skip to Level");}
+               static synchronized void recognitionTimeout210(String stage){if(sessionOpen&&monitoring)timing210.timeout();event("Recognition request expired: "+stage+"; stale results discarded");}
+          -    static synchronized void recognitionResult210(){if(sessionOpen&&monitoring)timing210.recognized();}
+          +    private static long recognitionSerial220;
+          +    static synchronized long recognitionSerial220(){return recognitionSerial220;}
+          +    static synchronized void recognitionResult210(){
+          +        recognitionSerial220++;
+          +        if(sessionOpen&&monitoring){timing210.recognized();timing210.silentResult();}
+          +    }
+          +    static synchronized void silentRestart220(String stage){
+          +        if(sessionOpen&&monitoring)timing210.silentAttempt();
+          +        event("Silent recognition recovery: "+stage+"; fresh scoped scan, streak retained");
+          +    }
+          +    static synchronized void spellInput220(String label,long submitted){
+          +        if(sessionOpen&&monitoring)timing210.inputSubmitted();
+          +        event("Spell actual input submitted "+label+" @ "+submitted);
+          +    }
+          +    static synchronized void spellTouch220(String label,long submitted,long completed){
+          +        if(sessionOpen&&monitoring)timing210.inputCompleted(submitted,completed);
+          +        event("Spell touch complete "+label+" after "+(completed-submitted)+" ms");
+          +    }
+          +    static synchronized void spellImpact220(String label,long submitted,long completed){
+          +        long at=SystemClock.elapsedRealtime();
+          +        if(sessionOpen&&monitoring){timing210.impact(submitted,at);timing210.impact220(completed,at);}
+          +        event("Spell impact "+label+" after touch "+(at-completed)+" ms");
+          +    }
+               static synchronized void spellFlight210(long start,long dispatch){if(sessionOpen&&monitoring)timing210.flight(start,dispatch);}
+               static synchronized void spellImpact210(long dispatch){if(sessionOpen&&monitoring)timing210.impact(dispatch,SystemClock.elapsedRealtime());}
+               static synchronized boolean likelyAd106(){return sessionOpen&&monitoring&&transitions.likelyAd(SystemClock.elapsedRealtime());}
+          --- /dev/null
+          +++ b/app/src/main/java/com/meowdoku/helper/InputFeedback220.java
+          @@ -0,0 +1,22 @@
+          +package com.meowdoku.helper;
+          +
+          +/** Feedback from the actual Android input path, not from later ad/redirect checks.
+          + * A scoped observer attaches only to the one authorized dispatch call. */
+          +final class InputFeedback220 {
+          +    interface Listener {
+          +        void submitted(long at);
+          +        void completed(long submitted,long completed);
+          +    }
+          +    private static final ThreadLocal<InputFeedback220> CURRENT=new ThreadLocal<>();
+          +    private final Listener listener;
+          +    private long submitted=-1;
+          +    private boolean completed;
+          +    InputFeedback220(Listener listener){this.listener=listener;}
+          +    static InputFeedback220 current(){return CURRENT.get();}
+          +    static void with(InputFeedback220 observer,Runnable action){
+          +        InputFeedback220 prior=CURRENT.get();CURRENT.set(observer);
+          +        try{action.run();}finally{if(prior==null)CURRENT.remove();else CURRENT.set(prior);}
+          +    }
+          +    void submitted(long at){if(submitted>=0)return;submitted=at;listener.submitted(at);}
+          +    void completed(long at){if(completed||submitted<0||at<submitted)return;completed=true;listener.completed(submitted,at);}
+          +}
+          --- a/app/src/main/java/com/meowdoku/helper/NavigationPaw200.java
+          +++ b/app/src/main/java/com/meowdoku/helper/NavigationPaw200.java
+          @@ -17,11 +17,11 @@
+               }
+               @Override protected void onDraw(Canvas c){
+                   float t=Math.min(1,Math.max(0,(SystemClock.uptimeMillis()-start)/(float)duration));
+          -        // Six distinct sizes in each half, no rotation. At peak the actual
+          +        // Twelve distinct sizes in each half, no rotation. At peak the actual
+                   // window is removed by the caller before dispatching the touch.
+                   float progress=from+(to-from)*t;
+                   float fraction=progress<=180?progress/180f:(360-progress)/180f;
+          -        float step=Math.round(Math.max(0,Math.min(1,fraction))*5)/5f;
+          +        float step=Math.round(Math.max(0,Math.min(1,fraction))*(SpellAction200.NAV_FRAMES-1))/(float)(SpellAction200.NAV_FRAMES-1);
+                   float scale=.22f+.78f*step;
+                   float w=size*scale,h=w*paw.getHeight()/paw.getWidth();
+                   int alpha=progress>=360?0:255;
+          --- /dev/null
+          +++ b/app/src/main/java/com/meowdoku/helper/RecognitionLiveness220.java
+          @@ -0,0 +1,17 @@
+          +package com.meowdoku.helper;
+          +
+          +/** Independent loop liveness, not a puzzle progress clock. Never authorizes input. */
+          +final class RecognitionLiveness220 {
+          +    static final long SILENT_MS=5000L;
+          +    private static final int MAX_ATTEMPTS_WITHOUT_RESULT=2;
+          +    private long serial=-1, since=-1;
+          +    private int attempts;
+          +    boolean tick(long now,long resultSerial,boolean active,boolean quiet,boolean freshCapture) {
+          +        if(!active){serial=resultSerial;since=-1;attempts=0;return false;}
+          +        if(serial!=resultSerial){serial=resultSerial;since=now;attempts=0;}
+          +        if(!quiet||!freshCapture){since=now;return false;}
+          +        if(since<0||now<since){since=now;return false;}
+          +        if(now-since<SILENT_MS||attempts>=MAX_ATTEMPTS_WITHOUT_RESULT)return false;
+          +        attempts++;since=now;return true;
+          +    }
+          +}
+          --- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+          +++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
+          @@ -70,6 +70,28 @@
+               private boolean awaitingFrame = false;
+               private final RecognitionRequest210 request210=new RecognitionRequest210();
+               private Thread worker210;
+          +    // Called from the overlay main-handler heartbeat, not from the reader thread.
+          +    static boolean freshCapture220(){
+          +        ScreenCaptureService a=active;
+          +        return a!=null&&!a.finished&&a.frameVerified&&a.captureVisible&&a.reader!=null&&
+          +            a.lastFreshImageAt>=0&&a.now()-a.lastFreshImageAt<=3000L&&AutoPlaceService.gameVisible();
+          +    }
+          +    static String restartRecognition220(){
+          +        ScreenCaptureService a=active;
+          +        if(a==null||a.finished||!freshCapture220()||a.storeCallback!=null)return null;
+          +        String stage=!a.busy?"idle loop":a.awaitingFrame?"frame request":"recognition worker";
+          +        a.request210.invalidate();
+          +        if(a.worker210!=null&&a.worker210.isAlive())a.worker210.interrupt();
+          +        a.worker210=null;
+          +        a.verificationCallback=null;a.verificationBoard=null;a.transitionCallback=null;
+          +        a.lightweightAdProbe=false;a.fastBadgeProbe=false;a.playoutProbe=false;
+          +        a.completionMonitor=false;a.scopedAdConfirmation=false;
+          +        a.continuousBoard=false;a.awaitingFrame=false;a.busy=false;
+          +        a.mappingReady=false;a.adFrameEvidence=null;a.unknownFocusFrame=null;
+          +        a.clearFirstCatReserve();a.clearPreparedTray();a.unknownFrames.reset();
+          +        a.updateDiagnosticCaptureState();
+          +        return stage;
+          +    }
+               private void queueRead210(long delay){
+                   final long id=request210.current();
+                   handler.postDelayed(()->{if(request210.owns(id)&&busy&&awaitingFrame&&!finished)readImage();},delay);
+          @@ -200,6 +222,7 @@
+                   if (finished) return;
+                   ScreenCheck cb=verificationCallback;
+                   verificationCallback=null; verificationBoard=null; awaitingFrame=false; busy=false;
+          +        updateDiagnosticCaptureState();
+                   AdExitRules.Detection detection=AutoPlaceService.adDetection(ad);
+                   if(screen!=FrameRecoveryRules.FRAME_UNAVAILABLE)DiagnosticReport.recognitionResult210();
+                   DiagnosticReport.leaderboardFrame(screen,board!=null||screen>CompletionDetector.NONE||
+          @@ -261,6 +284,7 @@
+               private void deliverTransition(int screen,BoardAnalyzer.Result board,AdExitDetector.Scan ad,boolean unknownEligible) {
+                   ScreenCheck cb=transitionCallback;
+                   transitionCallback=null; lightweightAdProbe=false; fastBadgeProbe=false; playoutProbe=false; completionMonitor=false; scopedAdConfirmation=false; awaitingFrame=false; busy=false;
+          +        updateDiagnosticCaptureState();
+                   AdExitRules.Detection detection=AutoPlaceService.adDetection(ad);
+                   noteUnknownFocus(unknownEligible&&screen==CompletionDetector.NONE&&board==null,ad,detection);
+                   if(screen!=FrameRecoveryRules.FRAME_UNAVAILABLE)DiagnosticReport.recognitionResult210();
+          --- a/app/src/main/java/com/meowdoku/helper/SpellAction200.java
+          +++ b/app/src/main/java/com/meowdoku/helper/SpellAction200.java
+          @@ -4,7 +4,9 @@
+            * Time-sensitive and scoped controls retain the pre-animation dispatch route. */
+           final class SpellAction200 {
+               static final long WINDOW_SETTLE_MS=32L;
+          -    static final int NAV_HALF_MS=180;
+          +    static final int NAV_HALF_MS=360, NAV_FRAMES=12;
+          +    static final float NAV_MAX_SCALE=.84f;
+          +    static final long IMPACT_AFTER_TOUCH_MS=10L;
+               static boolean dispatchFirst(boolean priorInterference,boolean scoped,boolean close,boolean fast,boolean rapid){
+                   return priorInterference||scoped||close||fast||rapid;
+               }
+          --- a/app/src/main/java/com/meowdoku/helper/Timing210.java
+          +++ b/app/src/main/java/com/meowdoku/helper/Timing210.java
+          @@ -4,6 +4,14 @@
+               private int rewardScreens,rewardReady,rewardTaps,firstTaps,rewardCleared,timeouts,restarts,flights,impacts;
+               private long seen=-1,ready=-1,tap=-1,readyTotal,clearTotal,flightTotal,impactTotal;
+               private boolean recovering;
+          +    private int silentAttempts,silentResults,inputSubmissions,inputCompletions,effectImpacts;
+          +    private long inputToComplete,completeToImpact;
+          +    private boolean silentPending;
+          +    void silentAttempt(){silentAttempts++;silentPending=true;}
+          +    void silentResult(){if(silentPending){silentResults++;silentPending=false;}}
+          +    void inputSubmitted(){inputSubmissions++;}
+          +    void inputCompleted(long submitted,long completed){if(submitted>=0&&completed>=submitted){inputCompletions++;inputToComplete+=completed-submitted;}}
+          +    void impact220(long completed,long impact){if(completed>=0&&impact>=completed){effectImpacts++;completeToImpact+=impact-completed;}}
+               void frame(boolean reward,boolean skipReady,boolean knownOther,long now){
+                   if(reward){
+                       if(seen<0){seen=now;rewardScreens++;}
+          @@ -22,9 +30,11 @@
+               void flight(long start,long dispatch){if(start>=0&&dispatch>=start){flights++;flightTotal+=dispatch-start;}}
+               void impact(long dispatch,long at){if(dispatch>=0&&at>=dispatch){impacts++;impactTotal+=at-dispatch;}}
+               private static String avg(long sum,int n){return n==0?"n/a":String.valueOf(sum/n)+" ms";}
+          -    String report(){return "v2.1 reward, recognition and spell timing (session)\n"+
+          +    String report(){return "v2.2 reward, recognition and spell timing (session)\n"+
+                   "Perfect/Golden Fish screens="+rewardScreens+"; skip prompt ready="+rewardReady+"; tap attempts="+rewardTaps+"; observed clears="+rewardCleared+
+                   "; ready -> first tap mean="+avg(readyTotal,firstTaps)+"; tap -> clear mean="+avg(clearTotal,rewardCleared)+"\n"+
+                   "Recognition requests timed out="+timeouts+"; subsequent fresh recognition results="+restarts+"\n"+
+          -        "Spell flight -> dispatch: n="+flights+" mean="+avg(flightTotal,flights)+"; dispatch -> impact: n="+impacts+" mean="+avg(impactTotal,impacts)+"\n";}
+          +        "Spell flight -> dispatch: n="+flights+" mean="+avg(flightTotal,flights)+"; dispatch -> impact: n="+impacts+" mean="+avg(impactTotal,impacts)+"\n"+
+          +        "Silent recognition recoveries attempted="+silentAttempts+"; fresh results after recovery="+silentResults+"\n"+
+          +        "Actual input submissions="+inputSubmissions+"; input completions="+inputCompletions+"; submission -> touch completion mean="+avg(inputToComplete,inputCompletions)+"; touch completion -> impact: n="+effectImpacts+" mean="+avg(completeToImpact,effectImpacts)+"\n";}
+           }
+          --- /dev/null
+          +++ b/tests/Version220Test.java
+          @@ -0,0 +1,45 @@
+          +package com.meowdoku.helper;
+          +
+          +public final class Version220Test {
+          +    static void check(boolean condition,String message){if(!condition)throw new AssertionError(message);}
+          +    public static void main(String[] args){
+          +        var live=new RecognitionLiveness220();
+          +        check(!live.tick(0,0,true,true,true),"start quiet interval");
+          +        check(!live.tick(4999,0,true,true,true),"no premature rescue");
+          +        check(live.tick(5000,0,true,true,true),"silent idle loop recovered");
+          +        check(!live.tick(5001,0,true,true,true),"no immediate repeated rescue");
+          +        check(live.tick(10000,0,true,true,true),"one bounded retry");
+          +        check(!live.tick(20000,0,true,true,true),"bounded recovery");
+          +        check(!live.tick(20001,1,true,true,true),"new recognition resets interval");
+          +        check(!live.tick(27000,1,true,false,true),"gesture/effect prevents rescue");
+          +        check(!live.tick(33000,1,true,true,false),"stale capture cannot recover");
+          +        check(!live.tick(34000,1,false,true,true),"paused run cannot recover");
+          +        check(!live.tick(40000,1,true,true,true),"fresh resume");
+          +        check(live.tick(45000,1,true,true,true),"resume interval");
+          +        int[] events={0,0};
+          +        var feedback=new InputFeedback220(new InputFeedback220.Listener(){
+          +            public void submitted(long at){events[0]++;check(at==100,"actual submission");}
+          +            public void completed(long submitted,long completed){
+          +                events[1]++;check(submitted==100&&completed==145,"actual completion separate from later checks");
+          +            }
+          +        });
+          +        check(InputFeedback220.current()==null,"unscoped input");
+          +        InputFeedback220.with(feedback,()->{
+          +            check(InputFeedback220.current()==feedback,"dispatch scope");
+          +            feedback.completed(99);feedback.submitted(100);feedback.submitted(101);
+          +        });
+          +        check(InputFeedback220.current()==null,"scope removed");
+          +        feedback.completed(99);feedback.completed(145);feedback.completed(146);
+          +        check(events[0]==1&&events[1]==1,"exactly one input event and completion");
+          +        check(SpellAction200.NAV_FRAMES==12&&SpellAction200.NAV_HALF_MS==360,"12 frames each direction");
+          +        check(Math.abs(SpellAction200.NAV_MAX_SCALE/.56f-1.5f)<.0001,"50 percent larger");
+          +        check(SpellAction200.IMPACT_AFTER_TOUCH_MS==10,"near immediate impact");
+          +        var timing=new Timing210();
+          +        timing.silentAttempt();timing.silentResult();timing.silentResult();
+          +        timing.inputSubmitted();timing.inputCompleted(100,145);timing.impact220(145,155);
+          +        String report=timing.report();
+          +        check(report.contains("recoveries attempted=1; fresh results after recovery=1"),report);
+          +        check(report.contains("touch completion mean=45 ms")&&report.contains("touch completion -> impact: n=1 mean=10 ms"),report);
+          +        System.out.println("v2.2 silent liveness, exactly-once input feedback, larger paw and impact timing tests passed");
+          +    }
+          +}
+          V220PATCH
+          mkdir -p /tmp/meow-v220-tests
+          root=app/src/main/java/com/meowdoku/helper
+          javac -d /tmp/meow-v220-tests "$root"/{AdExitRules,AdBackRecovery,PlacementRecovery,PlayableAdFlow,StoreExitRules,HomeScreenRules,SkipNextRules,FastPlayableRules,CaptureFrameRules,CompactAdRules,RapidNextRules,StallWatchdog,CircleSkipRules,ReportNoticeRules,HelpRecoveryRules,FooterCloseRules,PlayablePuzzleExitRules,BoardReadyRules,FirstCatRecovery,FrameRecoveryRules,ExploreNextRules,InMobiRules,KnownPlanRules,AccessibleSkipRules,PuzzleTiming,InfoBadgeRules,StalledAdReveal,PlayoutRevealRules,GoldenFishRules,PlacementSpeedRules,ScreenRecognitionRules,ScreenStateTiming,CatTrayRules,PerformanceDiagnostics,ShoppingCardRules,VideoPillRules,SponsoredCloseRules,WebsiteAdRules,NumericCountdownRules,AdFocusRecovery,LeaderboardRules,RetailCarouselRules,BrowserReturnRules,RecordingRules,PanelAdRules,AdChromeRules,HeaderControls104,PopSelector104,Leaderboard105,TransitionTiming106,SpellAction200,PerfectReward210,CaptureRescue210,RecognitionRequest210,Timing210,RecognitionLiveness220,InputFeedback220}.java tests/*.java
+          for test in tests/*Test.java; do
+            java -Djava.awt.headless=true -cp /tmp/meow-v220-tests com.meowdoku.helper."$(basename "$test" .java)"
+          done
 
       - name: Build APK
         run: |
