@@ -5940,714 +5940,229 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p patches
-          cat > patches/kitty-250.patch <<'V250PATCH'
-          --- a/app/build.gradle
-          +++ b/app/build.gradle
-          @@ -10,8 +10,8 @@
-                   applicationId 'com.meowdoku.helper'
-                   minSdk 26
-                   targetSdk 35
-          -        versionCode 240
-          -        versionName '2.4'
-          +        versionCode 250
-          +        versionName '2.5'
-                   testInstrumentationRunner 'com.meowdoku.helper.RecordingSmoke'
-               }
-           }
-          --- a/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
-          +++ b/app/src/main/java/com/meowdoku/helper/AdExitDetector.java
-          @@ -22,7 +22,8 @@
-                   AdExitRules.Target retailCarousel, cross,redditCloseBadge,playableFinalCross,shoppingCross,next,fastBadge,labeledNext,rapidBadge,circleSkip,quietReveal,playoutNext,playoutBlank;
-                   boolean playoutCard,panelEvidence,fadingAd;
-                   AdExitRules.Target fadingClose,browserClose;
-          -        AdExitRules.Target panelClose;
-          +        AdExitRules.Target panelClose,overnightExit;
-          +        int overnightKind,dailyReward;
-                   VideoPillRules.Reading videoPill;
-                   boolean rapidWrapper,rapidReveal,rapidCountdown,crownHud;
-                   AdExitRules.Target crownBlank;
-          @@ -211,6 +212,17 @@
-                   finally { if(enlarged!=crop) enlarged.recycle(); if(crop!=bitmap) crop.recycle(); }
-                   return scan;
-               }
-          +    static int inspectDailyReward(Bitmap bitmap){
-          +        if(!DailyReward250.buttonCandidate(bitmap.getWidth(),bitmap.getHeight(),bitmap::getPixel))return 0;
-          +        TextRecognizer recognizer=null;
-          +        try{
-          +            recognizer=TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
-          +            Scan scan=new Scan(bitmap.getWidth(),bitmap.getHeight());
-          +            read(recognizer,bitmap,scan);
-          +            return DailyReward250.classify(scan.captions,scan.width,scan.height,CompletionDetector.dim(bitmap),bitmap::getPixel);
-          +        }catch(Exception e){return 0;}
-          +        finally{if(recognizer!=null)recognizer.close();}
-          +    }
-               static Scan inspect(Bitmap bitmap) {
-                   Scan playout=inspectPlayout(bitmap);
-                   if(playout.playoutCard)return playout; // independent current accessibility corroboration is required
-          @@ -221,6 +233,13 @@
-                   try {
-                       recognizer=TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
-                       read(recognizer,bitmap,scan);
-          +            scan.dailyReward=DailyReward250.classify(scan.captions,scan.width,scan.height,CompletionDetector.dim(bitmap),bitmap::getPixel);
-          +            if(scan.dailyReward!=0)return scan;
-          +            scan.overnightKind=OvernightAd250.kind(scan.captions,scan.width,scan.height);
-          +            if(scan.overnightKind!=0){
-          +                scan.overnightExit=OvernightAd250.find(scan.overnightKind,scan.width,scan.height,bitmap::getPixel);
-          +                scan.visualInspected=true;return scan;
-          +            }
-                       scan.panelEvidence=PanelAdRules.evidence(scan.captions,scan.width,scan.height);
-                       if(scan.panelEvidence){
-                           scan.panelClose=PanelAdRules.choose(scan.captions,scan.width,scan.height,bitmap::getPixel);
-          --- a/app/src/main/java/com/meowdoku/helper/AdExitRules.java
-          +++ b/app/src/main/java/com/meowdoku/helper/AdExitRules.java
-          @@ -371,7 +371,7 @@
-               }
-           
-               static boolean scopedExit(Target t) {
-          -        return t!=null && (HeaderControls104.scoped(t)||AdChromeRules.target(t)||PanelAdRules.target(t)||BrowserReturnRules.cornerSkip(t)||SkipNextRules.NEXT.equals(t.label) || (ExploreNextRules.NEXT.equals(t.label) && t.identity!=null) || ShoppingCardRules.scoped(t) || VideoPillRules.target(t) || SponsoredCloseRules.target(t) || WebsiteAdRules.target(t) || RetailCarouselRules.target(t));
-          +        return t!=null && (OvernightAd250.target(t)||HeaderControls104.scoped(t)||AdChromeRules.target(t)||PanelAdRules.target(t)||BrowserReturnRules.cornerSkip(t)||SkipNextRules.NEXT.equals(t.label) || (ExploreNextRules.NEXT.equals(t.label) && t.identity!=null) || ShoppingCardRules.scoped(t) || VideoPillRules.target(t) || SponsoredCloseRules.target(t) || WebsiteAdRules.target(t) || RetailCarouselRules.target(t));
-               }
-           
-               /** Two independent captures of the same label/location before each tap.
-          --- a/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
-          +++ b/app/src/main/java/com/meowdoku/helper/AutoPlaceService.java
-          @@ -291,6 +291,29 @@
-                       DiagnosticReport.event("Website exit touch withheld: "+e.getClass().getSimpleName());
-                       return false;
-                   } finally {root.recycle();}
-          +    }
-          +    static boolean tapVerifiedOvernightExit(AdExitRules.Target target,java.util.function.BooleanSupplier stillActive,
-          +            java.util.function.Consumer<Boolean> callback){
-          +        AutoPlaceService a=active;
-          +        AdExitRules.Evidence frame=ScreenCaptureService.freshAdEvidence();
-          +        if(a==null||frame==null||a.running||!OvernightAd250.target(target)||!stillActive.getAsBoolean()||!a.inGame())return false;
-          +        AccessibilityNodeInfo root=a.getRootInActiveWindow();
-          +        if(root==null)return false;
-          +        try{
-          +            int window=root.getWindowId();
-          +            if(!StoreExitRules.GAME.equals(packageOf(root))||window!=frame.scope.window)return false;
-          +            AdExitDetector.Scan live=new AdExitDetector.Scan(target.width,target.height);
-          +            collectAdCaptions(root,live,new int[]{0},0);
-          +            if(WebsiteAdRules.destinationAt(live.captions,target.width,target.height,target)||
-          +                OvernightAd250.textAt(live.captions,target))return false;
-          +            long t=now(),age=t-frame.at;
-          +            String auth=ExitProof230.authorization(age,frame.scope.same(ScreenCaptureService.adScope())&&
-          +                frame==ScreenCaptureService.freshAdEvidence()&&gameWindowId()==window,
-          +                stillActive.getAsBoolean(),a.running,AdExitRules.hasHeaderCountdown(live.captions,target.width,target.height),
-          +                false,ScreenCaptureService.exitProofFresh230(target,frame,t),ScreenCaptureService.exitProofChanged230(target,frame));
-          +            DiagnosticReport.event("Overnight ad exit "+target.label+" age="+age+" ms; "+auth);
-          +            return ExitProof230.allowed(auth)&&tapOnce(target.x,target.y,callback);
-          +        }catch(RuntimeException e){return false;}finally{root.recycle();}
-               }
-               static boolean tapVerifiedRetailExit(AdExitRules.Target target,java.util.function.Consumer<Boolean> callback){
-                   AutoPlaceService a=active;AdExitRules.Evidence frame=ScreenCaptureService.freshAdEvidence();
-          @@ -799,7 +822,7 @@
-                   int retailStage=RetailCarouselRules.stage(scan.captions,scan.width,scan.height);
-                   boolean embeddedBrowser=AdChromeRules.browserEvidence(scan.captions,scan.width,scan.height);
-                   int headerKind=HeaderControls104.kind(scan.captions,scan.width,scan.height);
-          -        boolean recognizedAd=headerKind!=HeaderControls104.NONE||embeddedBrowser||scan.fadingAd||scan.panelEvidence||retailStage!=0||website||scan.adChoices||scan.rapidWrapper||scan.footerCloseMark||
-          +        boolean recognizedAd=scan.overnightKind!=0||headerKind!=HeaderControls104.NONE||embeddedBrowser||scan.fadingAd||scan.panelEvidence||retailStage!=0||website||scan.adChoices||scan.rapidWrapper||scan.footerCloseMark||
-                       scan.infoBadge||scan.fastBadge!=null||scan.rapidBadge!=null||scan.busPlayable||
-                       scan.playoutCard||scan.videoPill!=null||scan.circleSkip!=null||
-                       AdExitRules.hasEvidence(scan.captions,scan.width,scan.height)||
-          @@ -819,6 +842,13 @@
-                       DiagnosticReport.recognition("Game ad",scan,null,
-                           "Verified ad countdown (including numeric corner control); all exit actions withheld");
-                       return new AdExitRules.Detection(true,null,true,false);
-          +        }
-          +        if(scan.overnightKind!=0){
-          +            AdExitRules.Target exit=OvernightAd250.choose(scan.captions,scan.width,scan.height,scan.overnightExit);
-          +            DiagnosticReport.recognition("Game ad",scan,exit,exit==null?
-          +                "Overnight ad layout recognized; waiting for independently verified exit":
-          +                "Overnight ad layout and isolated exit glyph verified");
-          +            return new AdExitRules.Detection(true,exit,false,false);
-                   }
-                   if(headerKind!=HeaderControls104.NONE){
-                       AdExitRules.Target control=HeaderControls104.choose(scan.captions,scan.width,scan.height,headerKind,scan.header104,scan.next);
-          --- a/app/src/main/java/com/meowdoku/helper/CaptureRescue210.java
-          +++ b/app/src/main/java/com/meowdoku/helper/CaptureRescue210.java
-          @@ -8,22 +8,37 @@
-               private AdExitRules.Scope scope;
-               private long lastAd=-1,firstGap=-1;
-               private int gaps;
-          -    void reset(){scope=null;lastAd=firstGap=-1;gaps=0;}
-          +    private AdExitRules.Evidence unknownFirst;
-          +    private boolean unknownLease;
-          +    boolean unknownLease(){return unknownLease;}
-          +    boolean unknown(AdExitRules.Evidence e,long now){
-          +        if(e==null||e.scope==null||now<e.at||now-e.at>3500)return false;
-          +        // An already recognized ad is stronger than unfamiliar-frame evidence.
-          +        if(scope!=null&&scope.same(e.scope)&&!unknownLease&&lastAd>=0)return false;
-          +        if(scope==null||!scope.same(e.scope)){reset();scope=e.scope;}
-          +        if(unknownFirst==null||e.at-unknownFirst.at>15000){
-          +            unknownFirst=e;return false;
-          +        }
-          +        if(e.timestamp<=unknownFirst.timestamp||e.at-unknownFirst.at<2500)return false;
-          +        unknownFirst=e;lastAd=e.at;unknownLease=true;return true;
-          +    }
-          +    void reset(){scope=null;lastAd=firstGap=-1;gaps=0;unknownFirst=null;unknownLease=false;}
-               void ad(AdExitRules.Evidence e,boolean countdown,long now){
-                   if(countdown){reset();return;}
-                   if(e==null||e.scope==null||now<e.at||now-e.at>3500)return;
-                   if(scope==null||!scope.same(e.scope)){reset();scope=e.scope;}
-          -        lastAd=e.at;
-          +        lastAd=e.at;unknownLease=false;unknownFirst=null;
-               }
-               String gap(AdExitRules.Scope live,long now,long progressAge,boolean active,boolean quiet,boolean idle,int used){
-                   if(!active)return "run not active";
-                   if(scope==null||!scope.same(live)){reset();return "no matching verified ad scope";}
-          +        if(lastAd<0)return "waiting for two fresh unfamiliar observations";
-                   if(now<lastAd||now-lastAd>MAX_AD_AGE_MS){reset();return "verified ad observation expired";}
-                   if(firstGap<0||now-firstGap>GAP_WINDOW_MS){firstGap=now;gaps=0;}
-                   gaps++;
-                   if(!quiet||!idle)return "user interaction or other action active";
-                   if(used>=2)return "focus recovery budget exhausted";
-          -        if(gaps<2||progressAge<MIN_STALL_MS)return "waiting for repeated capture failure and genuine stall";
-          +        if(gaps<2||progressAge<(unknownLease?25000:MIN_STALL_MS))return "waiting for repeated capture failure and genuine stall";
-                   return null;
-               }
-               AdExitRules.Scope scope(){return scope;}
-          --- a/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
-          +++ b/app/src/main/java/com/meowdoku/helper/CatOverlayService.java
-          @@ -46,6 +46,7 @@
-               private int seenReportTotal,seenReportFailures;
-               private volatile boolean helpWaiting;
-               private boolean helpManual,helpContinuous,helpProbeInFlight;
-          +    private int helpMissingFrames250;
-               private int helpToken;
-               private String helpReason;
-               private BoardAnalyzer.Result helpBoard;
-          @@ -869,6 +870,9 @@
-                       !active.getAsBoolean()||ScreenCaptureService.captureState()!=2||AutoPlaceService.storeRecoveryPending())return false;
-                   long now=android.os.SystemClock.elapsedRealtime();
-                   AdExitRules.Evidence fresh=ScreenCaptureService.freshUnknownFocusEvidence();
-          +        if(!AutoPlaceService.focusInteractionQuiet())captureRescue210.reset();
-          +        else if(captureRescue210.unknown(fresh,now))
-          +            DiagnosticReport.event("Two independently analyzed unfamiliar frames: lifecycle-only capture recovery lease");
-                   if(fresh!=null&&focusRecovery.stillAdAfterRestore(now,fresh))
-                       DiagnosticReport.event("Focus refresh: returned to game but a fresh scan still shows an unfamiliar screen");
-                   if(!focusRecovery.shouldTryUnknown(now,stallWatchdog.progressAge(levelsCompleted,now),AutoPlaceService.focusInteractionQuiet(),fresh))return false;
-          @@ -883,8 +887,8 @@
-                       AutoPlaceService.focusInteractionQuiet(),!AutoPlaceService.busy()&&!AutoPlaceService.storeRecoveryPending(),
-                       focusRecovery.attempts());
-                   if(reason!=null){DiagnosticReport.event("Capture-gap focus recovery withheld: "+reason);return false;}
-          -        AdExitRules.Scope lease=captureRescue210.scope();captureRescue210.used();
-          -        DiagnosticReport.event("Repeated capture failures on same verified ad window; attempting lifecycle refresh without a touch");
-          +        AdExitRules.Scope lease=captureRescue210.scope();boolean unknown=captureRescue210.unknownLease();captureRescue210.used();
-          +        DiagnosticReport.event("Repeated capture failures on same "+(unknown?"analyzed unfamiliar":"verified ad")+" window; attempting lifecycle refresh without a touch");
-                   return dispatchFocusRecovery(false,active,recheck,stop,lease);
-               }
-               private boolean dispatchFocusRecovery(boolean unknown,java.util.function.BooleanSupplier active,Runnable recheck,Runnable stop){
-          @@ -1111,7 +1115,7 @@
-                       if(ok) { transitionTries=0; verificationChecks=0; adWaitStarted=0; }
-                       if(ok && reveal) watchFastBadge(active,recheck,stop,crownReveal?9:5);
-                       else if(ok && rapid) handler.postDelayed(()->watchFastBadge(active,recheck,stop,4),450);
-          -            else scheduleAdProbe(active,recheck,stop,ok?ScreenRecognitionRules.NAVIGATION_SETTLE_MS:1500,true);
-          +            else scheduleAdProbe(active,recheck,stop,ok?ScreenRecognitionRules.NAVIGATION_SETTLE_MS:OvernightAd250.target(ad)?400:1500,true);
-                   };
-                   if((scoped || delayedClose) && ScreenCaptureService.freshAdEvidence()==null) {
-                       DiagnosticReport.event(ad.label+" withheld: capture or foreground scope changed before dispatch");
-          @@ -1120,6 +1124,10 @@
-                   }
-                   if(!home)DiagnosticReport.adAttempt(actionLabel);
-                   if(bubble!=null)bubble.setVisibility(View.INVISIBLE);
-          +        if(OvernightAd250.target(ad)){
-          +            if(!AutoPlaceService.tapVerifiedOvernightExit(ad,active,afterTap))afterTap.accept(false);
-          +            return;
-          +        }
-                   if(RetailCarouselRules.target(ad)){
-                       if(!AutoPlaceService.tapVerifiedRetailExit(ad,afterTap)){
-                           DiagnosticReport.event("Retail carousel exit withheld: live node or evidence changed");
-          @@ -1423,7 +1431,7 @@
-                       }
-                       if(screen==CompletionDetector.LEVEL || screen==CompletionDetector.LEADERBOARD ||
-                               screen==CompletionDetector.LEADERBOARD_EARLY||
-          -                    ((screen==CompletionDetector.PERFECT_SKIP||screen==CompletionDetector.PERFECT_WAIT)&&
-          +                    ((screen==CompletionDetector.PERFECT_SKIP||screen==CompletionDetector.PERFECT_WAIT||screen==DailyReward250.FIRST)&&
-                                   batchAllDispatched&&!preflightPending&&firstRecovery==null)) {
-                           if(resumingRetained&&(!retainedNavigationAllowed||retainedWindow!=AutoPlaceService.gameWindowId())){
-                               // A long pause or a changed game window cannot prove that
-          @@ -1746,10 +1754,9 @@
-                       autoArmed=false; scanInProgress=false; AutoPlaceService.cancel();
-                   }
-                   helpWaiting=true; helpResumeRequested106=false; helpManual=requireManualReview; helpBoard=null;
-          -        helpReason=reason; helpProbeInFlight=false; int token=++helpToken;
-          +        helpReason=reason; helpProbeInFlight=false; helpMissingFrames250=0; int token=++helpToken;
-                   setCatState(R.drawable.cat_sad);updateTears106();
-          -        showBubble("A little help, please! "+reason+". "+
-          -            (requireManualReview?"Check the board, then tap me.":"Clear the obstacle; I'll watch for the puzzle."));
-          +        showBubble("HELP ME!\nI'm Stuck");
-                   try {
-                       android.os.Vibrator vibrator=(android.os.Vibrator)getSystemService(VIBRATOR_SERVICE);
-                       if(vibrator!=null && vibrator.hasVibrator())vibrator.vibrate(android.os.VibrationEffect.createOneShot(220,android.os.VibrationEffect.DEFAULT_AMPLITUDE));
-          @@ -1831,8 +1838,12 @@
-                       if(helpResumeRequested106){handler.post(()->pollHelp(token));return;}
-                       if(screen==FrameRecoveryRules.FRAME_UNAVAILABLE || screen==CatTrayRules.LOADING_SCREEN) {
-                           helpBoard=null;
-          -                handler.postDelayed(()->pollHelp(token),2500);return;
-          -            }
-          +                if(screen==FrameRecoveryRules.FRAME_UNAVAILABLE)helpMissingFrames250++;
-          +                else helpMissingFrames250=0;
-          +                long delay=helpMissingFrames250>=6?30000:helpMissingFrames250>=3?10000:2500;
-          +                handler.postDelayed(()->pollHelp(token),delay);return;
-          +            }
-          +            helpMissingFrames250=0;
-                       if(screen==CompletionDetector.NONE && !ad.visible && ad.target==null &&
-                               board!=null && board.solution!=null && board.regions!=null) {
-                           if(helpBoard!=null && HelpRecoveryRules.sameBoard(helpBoard.size,helpBoard.regions,board.size,board.regions)) {
-          @@ -1990,7 +2001,7 @@
-                   android.util.DisplayMetrics dm=new android.util.DisplayMetrics();
-                   manager.getDefaultDisplay().getRealMetrics(dm);
-                   float x=dm.widthPixels*(screen==CompletionDetector.RATING?.852f:.5f);
-          -        float y=dm.heightPixels*(screen==CompletionDetector.RATING?.351f:screen==CompletionDetector.COLLECT?.778f:
-          +        float y=dm.heightPixels*(DailyReward250.reward(screen)?DailyReward250.y(screen):screen==CompletionDetector.RATING?.351f:screen==CompletionDetector.COLLECT?.778f:
-                       screen==CompletionDetector.MILESTONE?.791f:
-                       screen==CompletionDetector.PERFECT_SKIP?PerfectReward210.SKIP_Y:
-                       screen==CompletionDetector.LEADERBOARD?.911f:.786f);
-          @@ -2000,7 +2011,7 @@
-                   }
-                   phase=3;
-                   navigationTap200(x,y,()->continuousRunning&&token==continuousToken,
-          -            ()->{if(screen==CompletionDetector.LEADERBOARD)DiagnosticReport.leaderboardTap();if(screen==CompletionDetector.PERFECT_SKIP)DiagnosticReport.perfectTap210();},ok->{
-          +            ()->{if(screen==CompletionDetector.LEADERBOARD)DiagnosticReport.leaderboardTap();if(screen==CompletionDetector.PERFECT_SKIP)DiagnosticReport.perfectTap210();if(DailyReward250.reward(screen))DiagnosticReport.event("Daily reward navigation stage "+screen+" (no multiplier)");},ok->{
-                       if(!continuousRunning || token!=continuousToken) return;
-                       if(!ok) {
-                           if(verifyingPlacement) scheduleVerification(verificationToken,1000);
-          @@ -2079,7 +2090,7 @@
-                           // Already credited once by verifiedComplete; wait for a ready prompt without tapping.
-                           handler.postDelayed(()->checkCompletion(token),Leaderboard105.REPOLL_MS);return;
-                       }
-          -            if(screen==CompletionDetector.RATING || screen==CompletionDetector.COLLECT || screen==CompletionDetector.MILESTONE || screen==CompletionDetector.PERFECT_SKIP) {
-          +            if(screen==CompletionDetector.RATING || screen==CompletionDetector.COLLECT || screen==CompletionDetector.MILESTONE || screen==CompletionDetector.PERFECT_SKIP || DailyReward250.reward(screen)) {
-                           navigateInterstitial(token,screen);
-                           return;
-                       }
-          @@ -2503,7 +2514,10 @@
-                           inputSubmitted[0]=true;
-                           spellRetry240.submitted(target,scope);
-                           DiagnosticReport.spellInput220(target.label,at);
-          -                if(flightShown[0])DiagnosticReport.spellFlight210(flightStart,at);
-          +                if(flightShown[0]){
-          +                    DiagnosticReport.spellFlight210(flightStart,at);
-          +                    DiagnosticReport.event("Spell flight to actual input "+target.label+": "+(at-flightStart)+" ms");
-          +                }
-                       }
-                       @Override public void completed(long submitted,long completed){
-                           inputCompleted[0]=true;
-          @@ -2516,17 +2530,26 @@
-                           // Reserve the effect time before the outer callback schedules
-                           // another probe. No window appears until the input is over.
-                           visualUntil200=android.os.SystemClock.uptimeMillis()+SpellAction200.IMPACT_AFTER_TOUCH_MS+duration+20;
-          -                handler.postDelayed(()->{
-          -                    if(serial!=directedSerial106||destroyed||userPaused||!active.getAsBoolean())return;
-          +                Runnable impact=()->{
-          +                    if(serial!=directedSerial106||destroyed||userPaused||!active.getAsBoolean()){
-          +                        DiagnosticReport.event("Spell impact withheld: run/visual changed");return;
-          +                    }
-                               if(!AutoPlaceService.gameVisible()||cat.getVisibility()!=View.VISIBLE){
-          +                        DiagnosticReport.event("Spell impact withheld: game no longer visible");
-                                   clearDirected106();resumeIdleWand200();return;
-                               }
-                               if(immediate&&!directedCasting106)aimSpell200(g,serial);
-          -                    DiagnosticReport.spellImpact220(target.label,submitted,completed);
-          -                    if(effects104!=null)effects104.play(UiEffects104.IMPACT);
-          -                    if(boltEffect200(g,MagicBolt106.IMPACT,duration))cleanupVisual200(serial,duration,true);
-          -                    else{clearDirected106();resumeIdleWand200();}
-          -                },SpellAction200.IMPACT_AFTER_TOUCH_MS);
-          +                    if(boltEffect200(g,MagicBolt106.IMPACT,duration)){
-          +                        DiagnosticReport.spellImpact220(target.label,submitted,completed);
-          +                        if(effects104!=null)effects104.play(UiEffects104.IMPACT);
-          +                        cleanupVisual200(serial,duration,true);
-          +                    }else{
-          +                        DiagnosticReport.event("Spell impact window failed to attach");
-          +                        clearDirected106();resumeIdleWand200();
-          +                    }
-          +                };
-          +                if(android.os.Looper.myLooper()==handler.getLooper())impact.run();
-          +                else handler.post(impact);
-                       }
-                   });
-                   java.util.function.Consumer<Boolean> finish=ok->{
-          --- a/app/src/main/java/com/meowdoku/helper/ExitProof230.java
-          +++ b/app/src/main/java/com/meowdoku/helper/ExitProof230.java
-          @@ -47,9 +47,9 @@
-                   }
-               }
-               static boolean eligible(AdExitRules.Target t){
-          -        return BrowserReturnRules.eligible(t)&&t.width>0&&t.height>t.width&&
-          +        return (BrowserReturnRules.eligible(t)||OvernightAd250.target(t))&&t.width>0&&t.height>t.width&&
-                       t.y>=t.height*.02&&t.y<=t.height*.14&&
-          -            (t.x<=t.width*.17||t.x>=t.width*.83);
-          +            (OvernightAd250.target(t)||t.x<=t.width*.17||t.x>=t.width*.83);
-               }
-               static boolean matches(Header h,AdExitRules.Target t,Pixel pixel){
-                   if(h==null||!eligible(t)||h.width!=t.width||h.height!=t.height)return false;
-          --- a/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
-          +++ b/app/src/main/java/com/meowdoku/helper/ScreenCaptureService.java
-          @@ -281,6 +281,9 @@
-                   ScreenCheck cb=verificationCallback;
-                   verificationCallback=null; verificationBoard=null; awaitingFrame=false; busy=false;
-                   updateDiagnosticCaptureState();
-          +        if(ad!=null&&DailyReward250.reward(ad.dailyReward)&&screen==CompletionDetector.NONE&&board==null){
-          +            screen=ad.dailyReward;ad=null;
-          +        }
-                   AdExitRules.Detection detection=AutoPlaceService.adDetection(ad);
-                   if(screen!=FrameRecoveryRules.FRAME_UNAVAILABLE)DiagnosticReport.recognitionResult210();
-                   DiagnosticReport.leaderboardFrame(screen,board!=null||screen>CompletionDetector.NONE||
-          @@ -865,6 +868,11 @@
-                           startWorker210(() -> {
-                               try {
-                                   int screen=CompletionDetector.detect(screenshot);
-          +                        int daily=(screen==CompletionDetector.NONE||screen==CompletionDetector.COLLECT||screen==CompletionDetector.LEVEL||screen==CompletionDetector.MILESTONE)?
-          +                            AdExitDetector.inspectDailyReward(screenshot):0;
-          +                        if(DailyReward250.reward(daily)){
-          +                            handler.post(()->{if(ownsRequest210(frameRequest)&&currentGeometry(frameGeometry))deliverVerification(daily,null,null);});return;
-          +                        }
-                                   long recognitionStart=now();
-                                   boolean playable=screen==CompletionDetector.NONE && screenshot.getHeight()>screenshot.getWidth() && !CompletionDetector.dim(screenshot);
-                                   CatTrayRules.Reading tray=playable && relocate?inspectTray(screenshot):CatTrayRules.Reading.NONE;
-          @@ -1040,7 +1048,7 @@
-                   } finally {DiagnosticReport.screenWork(ScreenStateTiming.Work.BOARD_ANALYSIS,now()-started);}
-               }
-               private static boolean knownAd(AdExitDetector.Scan ad) {
-          -        return ad!=null && (HeaderControls104.kind(ad.captions,ad.width,ad.height)!=HeaderControls104.NONE || ad.panelEvidence || ad.fastBadge!=null || ad.rapidBadge!=null || ad.rapidCountdown || ad.rapidWrapper || ad.labeledNext!=null || ad.busPlayable ||
-          +        return ad!=null && (ad.overnightKind!=0 || HeaderControls104.kind(ad.captions,ad.width,ad.height)!=HeaderControls104.NONE || ad.panelEvidence || ad.fastBadge!=null || ad.rapidBadge!=null || ad.rapidCountdown || ad.rapidWrapper || ad.labeledNext!=null || ad.busPlayable ||
-                       ad.playoutCard || ad.circleSkip!=null || RetailCarouselRules.stage(ad.captions,ad.width,ad.height)!=0 ||
-                       CompactAdRules.endCardEvidence(ad.captions,ad.width,ad.height,ad.cross,ad.compactEndCard) || AdExitRules.hasEvidence(ad.captions,ad.width,ad.height) ||
-                       AdExitRules.cornerAdCross(ad.captions,ad.width,ad.height,ad.cross)!=null ||
-          @@ -1060,6 +1068,10 @@
-                   // Completion and warning checks remain authoritative. The sparse
-                   // puzzle hint is a scheduling hint, not a new solver or tap rule.
-                   out.screen=lookForAd?CompletionDetector.detect(frame):CompletionDetector.NONE;
-          +        if(lookForAd&&(out.screen==CompletionDetector.NONE||out.screen==CompletionDetector.COLLECT||out.screen==CompletionDetector.LEVEL||out.screen==CompletionDetector.MILESTONE)){
-          +            int daily=AdExitDetector.inspectDailyReward(frame);
-          +            if(DailyReward250.reward(daily))out.screen=daily;
-          +        }
-                   if(out.screen!=CompletionDetector.NONE) {
-                       clearPreparedTray();lastLoadingAt=-1;clearTrayTiming240();
-                       DiagnosticReport.screenWork(ScreenStateTiming.Work.QUICK_SCREEN_CHECK,now()-started);
-          @@ -1101,6 +1113,9 @@
-                   }
-                   if(lookForAd && !ready && (preferAd || !hint)) {
-                       out.ad=inspectAd(frame);
-          +            if(out.ad!=null&&DailyReward250.reward(out.ad.dailyReward)){
-          +                out.screen=out.ad.dailyReward;out.ad=null;clearTrayTiming240();return out;
-          +            }
-                       if(knownAd(out.ad)){clearTrayTiming240();return out;}
-                   }
-                   if(lookForAd && hint && out.ad==null) {
-          @@ -1117,6 +1132,9 @@
-                       if(out.board!=null){out.ad=null;return out;}
-                   }
-                   if(lookForAd && out.ad==null)out.ad=inspectAd(frame);
-          +        if(out.ad!=null&&DailyReward250.reward(out.ad.dailyReward)){
-          +            out.screen=out.ad.dailyReward;out.ad=null;clearTrayTiming240();return out;
-          +        }
-                   // A failed hint/ready-tray board scan is NOT an unfamiliar screen.
-                   // Leave such puzzles to the ordinary verification/watchdog path.
-                   out.unknownEligible=lookForAd&&!hint&&!ready&&out.ad!=null;
-          --- a/app/src/main/java/com/meowdoku/helper/SpellAction200.java
-          +++ b/app/src/main/java/com/meowdoku/helper/SpellAction200.java
-          @@ -7,7 +7,7 @@
-               static final int NAV_HALF_MS=480, NAV_FRAMES=16;
-               static final float NAV_MAX_SCALE=1.05f;
-               static final float NAV_OUTLINE=.06f;
-          -    static final long IMPACT_AFTER_TOUCH_MS=10L;
-          +    static final long IMPACT_AFTER_TOUCH_MS=0L;
-               static boolean dispatchFirst(boolean priorInterference,boolean scoped,boolean close,boolean fast,boolean rapid){
-                   return priorInterference||scoped||close||fast||rapid;
-               }
-          --- /dev/null
-          +++ b/app/src/main/java/com/meowdoku/helper/OvernightAd250.java
-          @@ -0,0 +1,146 @@
-          +package com.meowdoku.helper;
-          +
-          +import java.util.List;
-          +
-          +/** Independent OCR context plus an isolated header glyph; never click ad artwork,
-          + * a CTA, or a bare X merely because it is in a corner. */
-          +final class OvernightAd250 {
-          +    static final int NONE=0, SHOP=1, VIDEO=2, CAROUSEL=3;
-          +    static final String CLOSE="overnight-sdk-close", NEXT="overnight-retail-next";
-          +    static boolean target(AdExitRules.Target t){
-          +        return t!=null&&t.identity!=null&&
-          +            ((CLOSE.equals(t.label)&&("shop".equals(t.identity)||"letterbox".equals(t.identity)))||
-          +             (NEXT.equals(t.label)&&"three-button-retail".equals(t.identity)));
-          +    }
-          +    static boolean valid(AdExitRules.Caption c,int w,int h){
-          +        return !c.accessible&&c.left>=0&&c.top>=0&&c.right<=w&&c.bottom<=h&&c.right>c.left&&c.bottom>c.top;
-          +    }
-          +    static int kind(List<AdExitRules.Caption> captions,int w,int h){
-          +        if(w<300||h<=w)return NONE;
-          +        boolean shop=false,shopWord=false,nowWord=false,sale=false,ralph=false,rog=false,claim=false,
-          +            ad=false,more=false,view=false,learn=false;
-          +        for(AdExitRules.Caption c:captions){
-          +            if(!valid(c,w,h))continue;
-          +            String t=AdExitRules.normalize(c.text);
-          +            float x=(c.left+c.right)*.5f/w,y=(c.top+c.bottom)*.5f/h;
-          +            if(x<.35&&y>.63&&y<.9){
-          +                if(t.equals("shop now"))shop=true;
-          +                if(t.equals("shop"))shopWord=true;
-          +                if(t.equals("now"))nowWord=true;
-          +            }
-          +            if(t.contains("designer sale")&&y>.65&&y<.85)sale=true;
-          +            if(t.contains("ralph lauren")&&y>.035&&y<.16)ralph=true;
-          +            if(t.contains("rogaine")&&y>.35&&y<.64)rog=true;
-          +            if((t.contains("recommended brand")||t.contains("hair loss treatment"))&&y>.35&&y<.66)claim=true;
-          +            if(t.equals("ad")&&x<.13&&y>.93)ad=true;
-          +            if(t.contains("you may also like")&&x<.60&&y>.43&&y<.62)more=true;
-          +            if(t.equals("view now")&&x>.66&&y>.38&&y<.55)view=true;
-          +            if(t.equals("learn more")&&x>.74&&y>.035&&y<.12)learn=true;
-          +        }
-          +        if(ad&&more&&view&&learn)return CAROUSEL;
-          +        if(rog&&claim)return VIDEO;
-          +        if(ralph&&sale&&(shop||shopWord&&nowWord))return SHOP;
-          +        return NONE;
-          +    }
-          +    interface Pixel {int at(int x,int y);}
-          +    private static int l(Pixel p,double x,double y){
-          +        int a=p.at((int)Math.round(x),(int)Math.round(y));
-          +        return ((a>>16&255)*77+(a>>8&255)*150+(a&255)*29)>>8;
-          +    }
-          +    private static int orb(Pixel p,int x,int y,int r,double dx,double dy){
-          +        return l(p,x+r*dx,y+r*dy);
-          +    }
-          +    private static boolean cross(Pixel p,int x,int y,int r,boolean dark){
-          +        if(l(p,x,y)>105)return false;
-          +        int arms=0,blank=0,disc=0,out=0;
-          +        for(int sx:new int[]{-1,1})for(int sy:new int[]{-1,1})
-          +            for(double f:new double[]{.15,.23,.30})if(orb(p,x,y,r,sx*f,sy*f)<125)arms++;
-          +        if(arms<11)return false;
-          +        for(int sign:new int[]{-1,1}){
-          +            for(double f:new double[]{.36,.48}){
-          +                if(orb(p,x,y,r,sign*f,0)>220)blank++;
-          +                if(orb(p,x,y,r,0,sign*f)>220)blank++;
-          +            }
-          +        }
-          +        if(blank<8)return false;
-          +        for(int i=0;i<12;i++){
-          +            double a=i*Math.PI/6,dx=Math.cos(a),dy=Math.sin(a);
-          +            if(orb(p,x,y,r,.65*dx,.65*dy)>210)disc++;
-          +            int b=orb(p,x,y,r,1.2*dx,1.2*dy);
-          +            if(dark?b<65:b>210)out++;
-          +        }
-          +        return disc>=10&&out>=10;
-          +    }
-          +    private static boolean chevrons(Pixel p,int x,int y,int r){
-          +        int ring=0,hits=0;
-          +        for(int i=0;i<12;i++){
-          +            double a=i*Math.PI/6,dx=Math.cos(a),dy=Math.sin(a);
-          +            int inside=orb(p,x,y,r,.73*dx,.73*dy),outside=orb(p,x,y,r,1.18*dx,1.18*dy);
-          +            if(inside<85&&outside<55&&inside-outside>=14)ring++;
-          +        }
-          +        if(ring<10)return false;
-          +        for(double left:new double[]{-.44,.07})for(int sign:new int[]{-1,1}){
-          +            for(double t:new double[]{0,.25,.5,.75,1}){
-          +                double dx=left+.35*t,dy=sign*.35*(1-t);
-          +                int peak=0;
-          +                for(int i=-1;i<=1;i++)for(int j=-1;j<=1;j++)
-          +                    peak=Math.max(peak,l(p,x+r*dx+i*r*.045,y+r*dy+j*r*.045));
-          +                if(peak>=180)hits++;
-          +            }
-          +        }
-          +        return hits>=18&&orb(p,x,y,r,0,.57)<95&&orb(p,x,y,r,0,-.57)<95;
-          +    }
-          +    static AdExitRules.Target find(int kind,int w,int h,Pixel p){
-          +        if(kind==NONE||w<300||h<=w)return null;
-          +        // Search radii may reach past the physical right edge.
-          +        Pixel source=p;
-          +        p=(x,y)->source.at(Math.max(0,Math.min(w-1,x)),Math.max(0,Math.min(h-1,y)));
-          +        if(kind==VIDEO){
-          +            // Black letterbox above/below the central video, not a game board.
-          +            for(double x:new double[]{.1,.3,.5,.7,.9})
-          +                for(double y:new double[]{.18,.27,.72,.83})
-          +                    if(l(p,w*x,h*y)>65)return null;
-          +        }
-          +        if(kind==CAROUSEL){
-          +            // The row contains chat, sound, then advance; never confuse
-          +            // the separate Learn More button with an exit.
-          +            for(double x:new double[]{.078,.183,.286})
-          +                for(double y:new double[]{.058,.122})
-          +                    if(l(p,w*x,h*y)>60)return null;
-          +        }
-          +        boolean advance=kind==CAROUSEL;
-          +        int sx=(int)(w*(advance?.266:.916)),ex=(int)(w*(advance?.306:.960));
-          +        int sy=(int)(h*(advance?.077:.056)),ey=(int)(h*(advance?.103:.087));
-          +        int step=Math.max(1,w/720),bestX=0,bestY=0;double best=Double.MAX_VALUE;
-          +        for(int y=sy;y<=ey;y+=step)for(int x=sx;x<=ex;x+=step)
-          +            for(int r=(int)(w*(advance?.030:.023));r<=w*.041;r+=step){
-          +                if(advance?chevrons(p,x,y,r):cross(p,x,y,r,kind==VIDEO)){
-          +                    // Prefer the true center of the expected SDK control,
-          +                    // only after its independent glyph samples match.
-          +                    double d=Math.abs(x-w*(advance?.286:.9375))+Math.abs(y-h*(advance?.0895:.0715))+
-          +                        .25*Math.abs(r-w*(advance?.036:.030));
-          +                    if(d<best){best=d;bestX=x;bestY=y;}
-          +                }
-          +            }
-          +        if(best==Double.MAX_VALUE)return null;
-          +        return new AdExitRules.Target(advance?NEXT:CLOSE,bestX,bestY,w,h,138,
-          +            advance?"three-button-retail":kind==VIDEO?"letterbox":"shop");
-          +    }
-          +    static boolean textAt(List<AdExitRules.Caption> captions,AdExitRules.Target t){
-          +        java.util.ArrayList<AdExitRules.Caption> narrow=new java.util.ArrayList<>();
-          +        for(AdExitRules.Caption c:captions){
-          +            if(c.accessible&&"shop".equals(t.identity)&&AdExitRules.normalize(c.text).equals("ralph lauren canada")&&
-          +                    c.right-c.left>t.width*.8&&c.bottom-c.top<t.height*.06)continue;
-          +            narrow.add(c);
-          +        }
-          +        return HeaderControls104.textAt(narrow,t);
-          +    }
-          +    static AdExitRules.Target choose(List<AdExitRules.Caption> captions,int w,int h,AdExitRules.Target t){
-          +        if(!target(t)||t.width!=w||t.height!=h||AdExitRules.hasHeaderCountdown(captions,w,h)||
-          +                WebsiteAdRules.destinationAt(captions,w,h,t)||textAt(captions,t))return null;
-          +        int k=kind(captions,w,h);
-          +        if(k==NONE||(k==CAROUSEL)!=NEXT.equals(t.label))return null;
-          +        if(k==SHOP&&!"shop".equals(t.identity)||k==VIDEO&&!"letterbox".equals(t.identity))return null;
-          +        return t;
-          +    }
-          +}
-          --- /dev/null
-          +++ b/app/src/main/java/com/meowdoku/helper/DailyReward250.java
-          @@ -0,0 +1,46 @@
-          +package com.meowdoku.helper;
-          +import java.util.List;
-          +
-          +/** Three observed post-puzzle reward dialogs. Never select a multiplier or video CTA. */
-          +final class DailyReward250 {
-          +    static final int FIRST=10, SINGLE=11, LEAGUE=12;
-          +    interface Pixel {int at(int x,int y);}
-          +    static boolean reward(int screen){return screen==FIRST||screen==SINGLE||screen==LEAGUE;}
-          +    static float y(int screen){return screen==FIRST?.75f:screen==SINGLE?.834f:.94f;}
-          +    private static boolean colored(int w,int h,Pixel p,double y,boolean pale){
-          +        int hits=0;
-          +        for(double x:new double[]{.21,.25,.30,.70,.75,.79})for(double dy:new double[]{-.012,0,.012}){
-          +            int v=p.at((int)(x*w),(int)((y+dy)*h)),r=v>>16&255,g=v>>8&255,b=v&255;
-          +            if(r>220&&(pale?g>165&&b>95&&g>b:r>g+35&&g>85&&g<195&&b<100))hits++;
-          +        }
-          +        return hits>=13;
-          +    }
-          +    static boolean buttonCandidate(int w,int h,Pixel p){
-          +        return w>=240&&h>w&&colored(w,h,p,.75,false);
-          +    }
-          +    static int classify(List<AdExitRules.Caption> captions,int w,int h,boolean dim,Pixel p){
-          +        if(w<240||h<=w)return 0;
-          +        boolean level=false,score=false,won=false,plainFirst=false,plainLower=false,doubleCollect=false,multiplier=false,league=false,continueBottom=false;
-          +        for(AdExitRules.Caption c:captions){
-          +            if(!OvernightAd250.valid(c,w,h))continue;
-          +            String s=AdExitRules.normalize(c.text);
-          +            float x=(c.left+c.right)*.5f/w,y=(c.top+c.bottom)*.5f/h;
-          +            if(y<.096&&x>.22&&x<.47&&s.contains("level"))level=true;
-          +            if(y<.096&&x>.49&&x<.75&&s.contains("score"))score=true;
-          +            if(y>.08&&y<.18&&s.contains("won")&&s.contains("1st place"))won=true;
-          +            if(x>.30&&x<.70&&s.equals("collect")){
-          +                if(y>.71&&y<.79)plainFirst=true;
-          +                if(y>.805&&y<.865)plainLower=true;
-          +            }
-          +            if(x>.30&&x<.70&&s.matches("collect\\s*[x×]\\s*2")&&y>.71&&y<.79)doubleCollect=true;
-          +            if(x>.45&&x<.82&&y>.71&&y<.79&&s.matches("[x×]\\s*2"))multiplier=true;
-          +            if(y>.13&&y<.23&&s.matches(".*(gold|silver|bronze|diamond|platinum|master|crystal|legend|elite) league.*"))league=true;
-          +            if(x>.28&&x<.72&&y>.908&&y<.97&&s.equals("tap to continue"))continueBottom=true;
-          +        }
-          +        if(!dim&&!(level&&score))return 0;
-          +        if((doubleCollect||plainFirst&&multiplier)&&plainLower&&colored(w,h,p,.75,false)&&colored(w,h,p,.834,true))return SINGLE;
-          +        if(won&&plainFirst&&!doubleCollect&&!multiplier&&colored(w,h,p,.75,false))return FIRST;
-          +        if(league&&continueBottom)return LEAGUE;
-          +        return 0;
-          +    }
-          +}
-          --- /dev/null
-          +++ b/tests/Version250Test.java
-          @@ -0,0 +1,79 @@
-          +package com.meowdoku.helper;
-          +import java.util.ArrayList;
-          +import java.util.List;
-          +
-          +/** Synthetic control geometry, OCR positions and lifecycle lease safety. */
-          +public final class Version250Test {
-          +    static final int W=1440,H=3120;
-          +    static void check(boolean b,String m){if(!b)throw new AssertionError(m);}
-          +    static AdExitRules.Caption o(String s,int l,int t,int r,int b){return new AdExitRules.Caption(s,l,t,r,b,false,false);}
-          +    static int gray(int v){return 0xff000000|v<<16|v<<8|v;}
-          +    static OvernightAd250.Pixel cross(boolean dark){
-          +        return (x,y)->{
-          +            double dx=(x-W*.9375)/(W*.030),dy=(y-H*.0715)/(W*.030);
-          +            if(Math.hypot(dx,dy)>1)return gray(dark?0:255);
-          +            if(Math.abs(Math.abs(dx)-Math.abs(dy))<.11&&Math.abs(dx)<.40&&Math.abs(dy)<.40)return gray(35);
-          +            return gray(255);
-          +        };
-          +    }
-          +    static OvernightAd250.Pixel chevrons(){
-          +        return (x,y)->{
-          +            double dx=(x-W*.286)/(W*.036),dy=(y-H*.0895)/(W*.036);
-          +            if(Math.hypot(dx,dy)>1)return gray(0);
-          +            for(double start:new double[]{-.44,.07})
-          +                if(Math.abs(dy)<=.4&&Math.abs(dx-(start+.35-Math.abs(dy)))<.075)return gray(255);
-          +            return gray(35);
-          +        };
-          +    }
-          +    static DailyReward250.Pixel rewardPixels=(x,y)->{
-          +        if(x>W*.15&&x<W*.85&&Math.abs(y-H*.75)<H*.035)return 0xfff49a1f;
-          +        if(x>W*.15&&x<W*.85&&Math.abs(y-H*.834)<H*.035)return 0xffffd097;
-          +        return 0xff292522;
-          +    };
-          +    public static void main(String[] args){
-          +        var shop=new ArrayList<>(List.of(o("Ralph Lauren Canada",205,225,743,283),
-          +            o("The Designer Sale ls Here",63,2371,717,2417),o("Shop",80,2452,190,2509),o("now",152,2454,297,2511)));
-          +        int k=OvernightAd250.kind(shop,W,H);
-          +        check(k==OvernightAd250.SHOP,"split CTA from actual OCR");
-          +        var t=OvernightAd250.find(k,W,H,cross(false));
-          +        check(t!=null&&Math.abs(t.x-W*.9375)<12&&Math.abs(t.y-H*.0715)<12,"white-header X");
-          +        check(OvernightAd250.choose(shop,W,H,t)==t&&AdExitRules.scopedExit(t)&&ExitProof230.eligible(t),"two fresh observations plus local recheck route");
-          +        shop.add(new AdExitRules.Caption("Ralph Lauren Canada",56,191,1383,315,true,true));
-          +        check(OvernightAd250.choose(shop,W,H,t)==t,"shallow brand ancestor is not separate target text");
-          +        shop.add(o("Learn More",1220,190,1400,260));
-          +        check(OvernightAd250.choose(shop,W,H,t)==null,"overlapping destination text veto");
-          +        var video=List.of(o("Rogaine",215,1464,480,1541),o("Recommended Brand",864,1512,1271,1553));
-          +        k=OvernightAd250.kind(video,W,H);
-          +        check(k==OvernightAd250.VIDEO&&OvernightAd250.find(k,W,H,cross(true))!=null,"letterboxed cross");
-          +        check(OvernightAd250.find(k,W,H,cross(false))==null,"no false black-letterbox proof");
-          +        check(OvernightAd250.find(k,W,H,(x,y)->gray(0))==null,"no blank corner hit");
-          +        var retail=List.of(o("AD",55,3029,105,3059),o("You May Also Like",92,1628,615,1692),
-          +            o("Learn More",1136,258,1358,289),o("View now",1046,1468,1267,1505));
-          +        k=OvernightAd250.kind(retail,W,H);
-          +        check(k==OvernightAd250.CAROUSEL,"third header button context");
-          +        t=OvernightAd250.find(k,W,H,chevrons());
-          +        check(t!=null&&OvernightAd250.choose(retail,W,H,t)==t&&Math.abs(t.x-W*.286)<14,"third glyph not Learn More");
-          +        check(OvernightAd250.kind(List.of(retail.get(1),retail.get(2),retail.get(3)),W,H)==0,"requires independent AD context");
-          +        var first=List.of(o("You've won 1st place 21 times!",90,330,1350,414),o("Collect",560,2300,880,2380));
-          +        var both=List.of(o("Collect x2",450,2300,990,2380),o("Collect",560,2565,880,2635));
-          +        check(DailyReward250.classify(first,W,H,true,rewardPixels)==DailyReward250.FIRST,"first reward");
-          +        check(DailyReward250.classify(both,W,H,true,rewardPixels)==DailyReward250.SINGLE&&DailyReward250.y(DailyReward250.SINGLE)>.80,"only lower Collect");
-          +        check(DailyReward250.classify(List.of(both.get(0)),W,H,true,rewardPixels)==0,"never multiplier alone");
-          +        check(DailyReward250.classify(both,W,H,true,(x,y)->0xff292522)==0,"require actual buttons");
-          +        check(DailyReward250.classify(first,W,H,false,rewardPixels)==0,"unrelated bright screen");
-          +        check(DailyReward250.classify(List.of(o("Gold League",320,490,1120,585),o("Tap to Continue",450,2890,990,2960)),W,H,true,rewardPixels)==DailyReward250.LEAGUE,"league continuation");
-          +        var scope=new AdExitRules.Scope(20,3,8);
-          +        var lease=new CaptureRescue210();
-          +        check(!lease.unknown(new AdExitRules.Evidence(scope,1,10000),10001),"one unfamiliar observation insufficient");
-          +        check(!lease.unknown(new AdExitRules.Evidence(scope,1,14000),14001),"same frame insufficient");
-          +        check(lease.unknown(new AdExitRules.Evidence(scope,2,14000),14001),"second independent fresh observation");
-          +        check(lease.gap(scope,23000,23000,true,true,true,0)!=null,"one gap not enough");
-          +        check(lease.gap(scope,26000,26000,true,true,true,0)==null,"bounded lifecycle-only lease after stall");
-          +        check(lease.gap(new AdExitRules.Scope(21,3,8),27000,27000,true,true,true,0)!=null,"scope changes revoke");
-          +        lease.unknown(new AdExitRules.Evidence(scope,3,28000),28000);
-          +        lease.unknown(new AdExitRules.Evidence(scope,4,32000),32000);
-          +        lease.ad(new AdExitRules.Evidence(scope,5,33000),true,33000);
-          +        check(lease.gap(scope,35000,35000,true,true,true,0)!=null,"countdown revokes unfamiliar lease");
-          +        System.out.println("Version250Test passed.");
-          +    }
-          +}
-          --- a/tests/Version220Test.java
-          +++ b/tests/Version220Test.java
-          @@ -33,7 +33,7 @@
-                   check(events[0]==1&&events[1]==1,"exactly one input event and completion");
-                   check(SpellAction200.NAV_FRAMES==16&&SpellAction200.NAV_HALF_MS==480,"16 frames each direction");
-                   check(Math.abs(SpellAction200.NAV_MAX_SCALE/.84f-1.25f)<.0001,"25 percent larger");
-          -        check(SpellAction200.IMPACT_AFTER_TOUCH_MS==10,"near immediate impact");
-          +        check(SpellAction200.IMPACT_AFTER_TOUCH_MS==0,"near immediate impact");
-                   var timing=new Timing210();
-                   timing.silentAttempt();timing.silentResult();timing.silentResult();
-                   timing.inputSubmitted();timing.inputCompleted(100,145);timing.impact220(145,155);
+          base64 --decode <<'V250PATCH' | gzip -d > patches/kitty-250.patch
+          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
           V250PATCH
           patch --batch --forward --fuzz=0 -p1 < patches/kitty-250.patch
           mkdir -p /tmp/meow-v250-tests
