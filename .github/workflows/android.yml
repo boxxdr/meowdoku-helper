@@ -54,7 +54,7 @@ jobs:
                   subprocess.run(["bash","--noprofile","--norc","-e","-o","pipefail",str(script)],check=True)
               finally:
                   print("::endgroup::",flush=True)
-          assert skipped==322, skipped
+          assert skipped==321, skipped
           print('Restored source; historical test commands skipped:',skipped)
           PY280
 
